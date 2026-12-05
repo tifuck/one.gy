@@ -155,10 +155,11 @@ func (m *Manager) openMaster(ctx context.Context, a *state.Account, mshare, loca
 }
 
 // hasMasterAtRest reports whether a PIN unlock can bring the master key back
-// (only then may a lock wipe it from memory).
-func (m *Manager) hasMasterAtRest(ctx context.Context) bool {
+// (only then may a lock wipe it from memory). On an error it is unknown and
+// callers fail closed.
+func (m *Manager) hasMasterAtRest(ctx context.Context) (bool, error) {
 	sealed, _, err := m.db.GetAtRestMaster(ctx)
-	return err == nil && sealed != ""
+	return err == nil && sealed != "", err
 }
 
 // TreeKey returns a folder key of the scope set (0 = root).

@@ -253,6 +253,18 @@ def gather_extras(card, album):
     return {'cover': cover, 'artist_images': artist_images, 'lyrics': lyrics, 'genres': genres}
 
 
+def _finish_published(job_id, song_id):
+    """Mark a published song's job done. Retried, and never routed into
+    job_retry: the song is in the library, a retry would only end as duplicate."""
+    for attempt in range(3):
+        try:
+            job_finish(job_id, 'done', song_id=song_id)
+            return
+        except Exception as e:
+            log(f'job {job_id}: could not mark done (try {attempt + 1}): {str(e)[:200]}')
+            STOP.wait(2 ** attempt)
+
+
 def acquire(job):
     """Run one leased acquire job to an end state, a retry or a park."""
     payload = job['payload']
@@ -271,11 +283,20 @@ def acquire(job):
         if state != 'new':
             job_finish(job['id'], 'duplicate', song_id=song_id, code=state)
             return
+        # Leases are renewed before each long step; a lost one (reaped) ends the job here.
+        if not job_renew(job['id']):
+            return
         video_id, confidence, strict = find_candidate(card, album, deny)
+        if not job_renew(job['id']):
+            return
         audio = download_and_verify(card, video_id, preview_fp, confidence, strict)
+        if not job_renew(job['id']):
+            return
         extras = gather_extras(card, album)
+        if not job_renew(job['id']):
+            return
         song_id = lib_publish(card, album, audio, extras)
-        job_finish(job['id'], 'done', song_id=song_id)
+        _finish_published(job['id'], song_id)
         ber = f'{audio["fp_ber"]:.3f}' if audio['fp_ber'] is not None else 'n/a'
         log(f'added {card["artist"]["name"]} - {card["title"]} (P{job["bucket"]}, {audio["codec"]} '
             f'{audio["bitrate"] // 1000} kbps, BER {ber})')

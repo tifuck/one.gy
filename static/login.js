@@ -265,7 +265,7 @@ document.getElementById('loginForm').addEventListener('submit', async function(e
           return  // Don't redirect yet — user must acknowledge recovery key
         } catch (keyErr) {
           console.error('[LOGIN] Key setup failed:', keyErr)
-          if (keysSaved) {
+          if (keysSaved || await keysLandedOnServer(keyData)) {
             showFlash('Encryption keys were saved, but recovery setup is incomplete.', 'error')
             showProvisioningRetry(keyData)
             return
@@ -393,7 +393,7 @@ document.getElementById('inlineTwoFactorForm').addEventListener('submit', async 
           return  // Don't redirect yet — user must acknowledge recovery key
         } catch (keyErr) {
           console.error('[LOGIN] Key setup failed after 2FA:', keyErr)
-          if (keysSaved) {
+          if (keysSaved || await keysLandedOnServer(keyData)) {
             pending2FA = null
             showFlash('Encryption keys were saved, but recovery setup is incomplete.', 'error')
             showProvisioningRetry(keyData)
@@ -606,6 +606,21 @@ async function completeFirstTimeProvisioning(keyData) {
   }
   if (sessionReady) showFlash('ENCRYPTION KEYS READY', 'success')
   showRecoveryKeyModal(recoveryKeyB64)
+}
+
+// AUDIT FIX: update-keys can commit while its response is lost. True when the
+// server now holds exactly the keys this page generated, so the recovery key
+// must still be shown (the next sign-in would only unlock them).
+async function keysLandedOnServer(keyData) {
+  if (!keyData) return false
+  try {
+    const resp = await fetch(LOGIN_URLS.updateKeys, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+    if (!resp.ok) return false
+    const kd = await resp.json()
+    return kd.has_e2ee_keys === true && kd.encrypted_master_key === keyData.encryptedMasterKey
+  } catch (e) {
+    return false
+  }
 }
 
 function showProvisioningRetry(keyData) {

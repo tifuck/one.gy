@@ -567,7 +567,14 @@ def _reserve_zip_download_slot(file_obj):
     the X-Incomplete-Archive header. The reason string must now be recorded."""
     if file_obj and file_obj.is_e2e_encrypted:
         return None, 'E2EE FILE: DOWNLOAD INDIVIDUALLY'
-    success, error, reservation = check_and_reserve_download(file_obj)
+    try:
+        success, error, reservation = check_and_reserve_download(file_obj)
+    except Exception as e:
+        # AUDIT FIX: a DB error here is not a decryption failure, and the
+        # failed transaction must not poison the next member's reservation.
+        db.session.rollback()
+        print(f'[ZIP DOWNLOAD] Download check failed for {file_obj.orig_name}: {type(e).__name__}: {e}')
+        return None, 'DOWNLOAD CHECK FAILED'
     if success:
         return reservation, None
     if error == 'limit_reached':

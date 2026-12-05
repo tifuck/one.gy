@@ -13,6 +13,8 @@ const { EventEmitter } = require('events');
 const { RpcClient, RpcError } = require('./rpc');
 
 const STARTUP_TIMEOUT_MS = 20000;
+// Startup may run slow migrations; past this the engine counts as wedged and is restarted.
+const STARTUP_MAX_MS = 10 * 60 * 1000;
 const BACKOFF_MIN_MS = 1000;
 const BACKOFF_MAX_MS = 30000;
 const STABLE_AFTER_MS = 60000;
@@ -112,6 +114,7 @@ class EngineSupervisor extends EventEmitter {
     const client = new RpcClient(child.stdout, { output: child.stdin });
     // Before subscribing: the first events can arrive with its reply.
     client.on('event', (ev) => this.emit('event', ev));
+    const began = Date.now();
     for (;;) {
       try {
         await client.call('engine.subscribe', undefined, { timeoutMs: STARTUP_TIMEOUT_MS });
@@ -120,6 +123,11 @@ class EngineSupervisor extends EventEmitter {
         if (client.closed || this.stopping) return false;
         if (err.code !== 'timeout') {
           console.error(`[ENGINE] did not start (${err.code}): ${err.message}`);
+          child.kill();
+          return false;
+        }
+        if (Date.now() - began >= STARTUP_MAX_MS) {
+          console.error(`[ENGINE] did not answer within ${STARTUP_MAX_MS / 60000} minutes; restarting it`);
           child.kill();
           return false;
         }

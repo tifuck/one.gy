@@ -332,7 +332,9 @@ def _sync_verify_totp(user, code):
         return resp
     if not user.two_factor_secret:
         return _sync_error(401, 'invalid_totp', 'Invalid two-factor code')
-    totp = pyotp.TOTP(_decrypt_totp_secret(user.two_factor_secret, user))
+    totp = _user_totp(user)
+    if totp is None:
+        return _sync_error(503, 'totp_unavailable', '2FA unavailable, contact admin')
     if (_totp_is_replayed(user.id, code) or not totp.verify(code, valid_window=1)
             or not _totp_try_consume(user.id, code)):
         _record_failed_totp(user.id)
@@ -705,7 +707,8 @@ def _sync_iter_range(path, start, length, expected_size):
 def _sync_parse_range(header, size):
     """Single 'bytes=a-b' range -> (start, end), 'unsatisfiable', or None to
     ignore (malformed or multi-range: serve the full body)."""
-    match = re.fullmatch(r'bytes=(\d*)-(\d*)', header.strip())
+    # AUDIT FIX: bounded digits; int() of a >4300-digit string raised ValueError -> 500.
+    match = re.fullmatch(r'bytes=(\d{0,19})-(\d{0,19})', header.strip())
     if not match or not (match.group(1) or match.group(2)):
         return None
     if match.group(1):

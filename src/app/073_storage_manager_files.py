@@ -1,5 +1,14 @@
 class _StorageManagerFiles:
 
+    def _require_local_backend(self):
+        """AUDIT FIX: write paths skipped the lazy init the read paths run, so a
+        worker whose post_fork storage.init() failed 500'd on a None backend."""
+        self._ensure_local_backend_ready()
+        local_backend = self._backend_state_snapshot()[1]
+        if local_backend is None:
+            raise RuntimeError('LOCAL STORAGE BACKEND NOT READY')
+        return local_backend
+
     def store_file(self, filename, source_path):
         """Store a file from source_path (move semantics for local).
         Always writes to local disk first, then replicates asynchronously.
@@ -12,6 +21,7 @@ class _StorageManagerFiles:
         """
         # Uploads intentionally bypass _get_write_node() and land on local disk
         # first; that helper only governs operations that can route writes.
+        self._require_local_backend()
         backends, local_backend, local_node_id, _version = self._backend_state_snapshot()
         local_backend.put_move('files', filename, source_path)
         # Replica tracking
@@ -31,6 +41,7 @@ class _StorageManagerFiles:
         payload out to remote nodes afterward.
         """
         # Upload/regenerate paths intentionally stay local-first; see store_file().
+        self._require_local_backend()
         backends, local_backend, local_node_id, _version = self._backend_state_snapshot()
         local_backend.put('files', filename, source_path)
         # Replica tracking
@@ -47,6 +58,7 @@ class _StorageManagerFiles:
         replace the original, or rollback_staged_file() to discard the staged copy.
         This prevents data loss if the DB commit fails after a destructive overwrite."""
         staged_filename = filename + '.new'
+        self._require_local_backend()
         self._local_backend.put_move('files', staged_filename, source_path)
 
     def mark_staged_file_committed(self, filename):
@@ -54,6 +66,7 @@ class _StorageManagerFiles:
         Call this AFTER db.session.commit() succeeds but BEFORE finalize_staged_file().
         Startup recovery uses this marker to distinguish 'commit succeeded, finalize needed'
         from 'commit failed, discard the .new file'."""
+        self._require_local_backend()
         marker_path = self._local_backend.get_path('files', filename + '.committed')
         try:
             with open(marker_path, 'wb') as f:
@@ -68,6 +81,7 @@ class _StorageManagerFiles:
     def write_staged_file_metadata(self, filename, metadata):
         """Write expected DB metadata for a staged file before committing.
         Startup recovery uses this to recover the DB-committed/window-before-marker case."""
+        self._require_local_backend()
         meta_path = self._local_backend.get_path('files', filename + '.meta')
         tmp_path = meta_path + '.tmp'
         try:
@@ -92,6 +106,7 @@ class _StorageManagerFiles:
 
         Replica-state requeue is intentionally separate so callers can commit
         it explicitly after the on-disk swap succeeds."""
+        self._require_local_backend()
         staged_path = self._local_backend.get_path('files', filename + '.new')
         final_path = self._local_backend.get_path('files', filename)
         os.replace(staged_path, final_path)
@@ -128,6 +143,7 @@ class _StorageManagerFiles:
     def rollback_staged_file(self, filename):
         """Discard the staged .new copy (e.g. on DB commit failure).
         The original file remains untouched."""
+        self._require_local_backend()
         staged_path = self._local_backend.get_path('files', filename + '.new')
         try:
             if os.path.exists(staged_path):
@@ -157,6 +173,7 @@ class _StorageManagerFiles:
         """
         # Always write to local disk first (fast path) — use atomic write to prevent
         # partial-write corruption on crash or disk-full
+        self._require_local_backend()
         backends, local_backend, local_node_id, _version = self._backend_state_snapshot()
         local_backend.put_data_atomic('files', filename, data)
         # Replica tracking
@@ -582,6 +599,7 @@ class _StorageManagerFiles:
         """Save a Flask uploaded file object.
         Always writes to local disk first for speed, then replicates asynchronously."""
         # Always write to local disk first (fast path)
+        self._require_local_backend()
         backends, local_backend, local_node_id, _version = self._backend_state_snapshot()
         local_backend.save_upload('files', filename, uploaded_file)
         # Replica tracking

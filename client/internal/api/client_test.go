@@ -132,6 +132,21 @@ func TestAuthorizeNotRetriedOnTransportError(t *testing.T) {
 	}
 }
 
+type badSigner struct{}
+
+func (badSigner) Sign([]byte) ([]byte, error) { return nil, errors.New("key store locked") }
+
+// A request that cannot be built or signed fails at once: no retries, and
+// not as a connection problem.
+func TestLocalFailureNotRetriedOrOffline(t *testing.T) {
+	var calls int32
+	c, waits := testClient(t, func(w http.ResponseWriter, r *http.Request) { atomic.AddInt32(&calls, 1) })
+	c.SetSigner(badSigner{})
+	if _, err := c.Keys(context.Background()); err == nil || errors.Is(err, ErrOffline) || calls != 0 || len(*waits) != 0 {
+		t.Fatalf("calls=%d waits=%v err=%v", calls, *waits, err)
+	}
+}
+
 func TestRevokedHookAndNoToken(t *testing.T) {
 	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)

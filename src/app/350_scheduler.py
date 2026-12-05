@@ -91,6 +91,9 @@ def cleanup_job():
                     print(f'[CLEANUP] Aborting cycle before {name!r}: scheduler lease lost mid-run')
                     break
                 _run_isolated_task('CLEANUP', name, fn)
+            else:
+                # AUDIT FIX E3: monitoring raises job_overdue when this stops advancing.
+                _persist_job_timestamp('last_cleanup_at', time.time())
         finally:
             _release_cleanup_run_lock(run_lock)
             # Ensure no half-applied session state leaks into the next tick.

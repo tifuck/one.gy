@@ -46,7 +46,8 @@ def _delete_immediately_expired_file(file):
         if not expires_at or expires_at >= datetime.now(timezone.utc):
             return fresh_file, None
         deleted_name = fresh_file.orig_name
-        local_targets = storage.stage_payload_deletes(_file_payload_delete_keys(fresh_file))
+        local_targets = storage.stage_payload_deletes(
+            _file_payload_delete_keys(fresh_file) + _delete_file_versions_of([fresh_file.id]))
         db.session.delete(fresh_file)
         db.session.commit()
         fresh_file = None

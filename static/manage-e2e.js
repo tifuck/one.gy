@@ -224,6 +224,12 @@ window.ManageModalE2E = function(m) {
     }
   }
 
+  // file.size is the plaintext size of a server-encrypted file (the server
+  // checks its own decrypt against it).
+  function _sizeMismatch(plainData, file) {
+    return file.size != null && plainData.size !== Number(file.size)
+  }
+
   async function _encryptFileToE2E(target, t) {
     updateReencryptToast(t, 'DOWNLOADING FILE...', 10)
 
@@ -234,6 +240,8 @@ window.ManageModalE2E = function(m) {
     if (!dlResp.ok) throw new Error('FAILED TO DOWNLOAD FILE')
     // A Blob (not an ArrayBuffer) lets encryptFileData stream it in slices.
     const plainData = await dlResp.blob()
+    // AUDIT FIX: make-private replaces the only copy, so a short download must stop here.
+    if (_sizeMismatch(plainData, target)) throw new Error('DOWNLOADED FILE IS INCOMPLETE. NOTHING WAS CHANGED')
 
     updateReencryptToast(t, 'ENCRYPTING...', 30)
 
@@ -265,8 +273,8 @@ window.ManageModalE2E = function(m) {
     const formData = _makePrivateForm(encryptedData, wrappedKey, encThumb, encNameData, target.name)
     const makeResp = await _postForm(`/f/${target.id}/make-private`, formData)
     if (!makeResp.ok) {
-      const err = await makeResp.json()
-      throw new Error(err.error || 'FAILED TO ENCRYPT FILE')
+      const err = await makeResp.json().catch(() => ({}))
+      throw new Error(err.error || `FAILED TO ENCRYPT FILE (HTTP ${makeResp.status})`)
     }
 
     const makeResult = await makeResp.json()
@@ -619,6 +627,10 @@ window.ManageModalE2E = function(m) {
       return result
     }
     const plainData = await dlResp.blob()
+    if (_sizeMismatch(plainData, fileInfo)) {
+      console.error(`[MANAGE MODAL] Incomplete download of ${fileInfo.name}: ${plainData.size} of ${fileInfo.size} bytes`)
+      return result
+    }
 
     const fileKey = await OneGyCrypto.generateFileKey()
     const encryptedData = await OneGyCrypto.encryptFileData(plainData, fileKey)

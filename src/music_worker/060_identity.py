@@ -29,17 +29,20 @@ def best_ber(short, long):
 
 
 def preview_fingerprint(url):
-    """Fingerprint of a store preview, or None when it is missing or too short."""
+    """Fingerprint of a store preview, or None when there is none (no URL, a 404,
+    too short). A failed fetch (SourceError) or decode (AcquireError) raises, so
+    the job retries instead of skipping the fingerprint checks."""
     if not url:
+        return None
+    data = http_get('preview', url, as_json=False, allow_404=True, timeout=60, max_bytes=5 * 1024 * 1024)
+    if data is None:
         return None
     os.makedirs(TMP_DIR, exist_ok=True)
     fd, path = tempfile.mkstemp(dir=TMP_DIR, suffix='.preview')
     try:
         with os.fdopen(fd, 'wb') as fp:
-            fp.write(fetch_bytes('preview', url, max_bytes=5 * 1024 * 1024))
+            fp.write(data)
         frames = fingerprint(path)
-    except (SourceError, AcquireError):
-        return None
     finally:
         os.unlink(path)
     return frames if len(frames) >= MIN_PREVIEW_FRAMES else None

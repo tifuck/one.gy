@@ -50,6 +50,12 @@
         stats: { pending_up: 0, pending_down: 0, bytes_left: 0, issues: 1, last_synced_at: iso(86400000 * 2) } });
     }
 
+    // opts.busy: a sync in the middle of uploading many small files (churn() below).
+    if (o.signedIn && o.busy) {
+      addSync({ id: 's_busy', name: 'instagram-downloader', type: 'backup', local_path: local('instagram-downloader'), remote_folder_id: 50, remote_path: '/Backups/alice-laptop/instagram-downloader', state: 'syncing',
+        stats: { pending_up: 254, pending_down: 0, bytes_left: 6e8, total_items: 504, total_bytes: 1.2e9, issues: 0, last_synced_at: iso(60000) } });
+    }
+
     const transfers = new Map();
     const addTransfer = (t) => transfers.set(t.id, Object.assign({
       error: null, finished_at: null, manual: false, started_at: iso(30000), phase: t.state === 'active' ? 'transferring' : '', note: null, stalled: false,
@@ -423,7 +429,34 @@
       emit('status', overall());
     }
 
+    // opts.busy: every unfinished file of the busy sync moves on one step (queued, preparing,
+    // transferring, finishing, done) and the sync hands over new ones, four at a time. Call ~8/s.
+    const STEPS = { queued: ['active', 'preparing'], preparing: ['active', 'transferring'], transferring: ['active', 'finishing'], finishing: ['done', ''] };
+    function churn() {
+      const s = syncs.get('s_busy');
+      if (!s || s.paused) return;
+      let live = 0;
+      for (const t of transfers.values()) {
+        if (t.sync_id !== s.id || t.finished_at || t.state === 'paused') continue;
+        [t.state, t.phase] = STEPS[t.phase || t.state];
+        t.done = t.phase === 'preparing' ? 0 : t.size;
+        t.bps = t.phase === 'transferring' ? 2097152 : 0;
+        if (t.state === 'done') {
+          t.finished_at = iso(0);
+          s.stats.pending_up--;
+          emit('sync', s);
+        } else live++;
+        emit('transfer', t);
+      }
+      for (; live < 4 && live < s.stats.pending_up; live++) {
+        const id = `t_${nextId++}`;
+        addTransfer({ id, sync_id: s.id, direction: 'up', path: `posts/IMG_${id.slice(2)}.jpg`, size: 2400000 + (nextId % 7) * 310000, done: 0, bps: 0, state: 'queued', started_at: iso(0) });
+        emit('transfer', transfers.get(id));
+      }
+    }
+
     return {
+      churn,
       call(method, params) {
         const fn = methods[method];
         if (!fn) fail('not_found', `Unknown method ${method}`);

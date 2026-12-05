@@ -207,40 +207,33 @@ def _sync_find_existing(upload_id):
     ).populate_existing().order_by(File.upload_time.desc()).first()
 
 
-def _sync_record_oneshot_replace(spec, file_id):
+def _sync_record_oneshot_replace(spec, file):
     """AUDIT FIX (U4): a replace keeps the file's create upload_id, so a repeat of
     a one-shot replace is answered by a committed session row (until it expires,
-    like session uploads). Best effort; the replace itself is committed."""
-    file = _sync_load_owned_file(file_id)
-    if file is None:
-        return
+    like session uploads). Added to the replace's own transaction (no commit), so
+    a committed replace always has it; a stale row's parts dir is left to the
+    orphan sweep of _cleanup_expired_sync_upload_sessions()."""
     uid = g.api_user.id
-    try:
-        stale = SyncUploadSession.query.filter_by(user_id=uid, upload_id=spec['upload_id']).first()
-        if stale is not None:
-            stale_id = stale.id
-            db.session.delete(stale)
-            db.session.flush()
-            _sync_remove_dir(_sync_session_dir(stale_id))
-        db.session.add(SyncUploadSession(
-            user_id=uid, device_id=g.device.id, upload_id=spec['upload_id'], file_id=file_id,
-            folder_id=file.folder_id, replace_file_id=file_id, base_content_version=spec['base_content_version'],
-            mode=spec['mode'], chunk_count=1, cipher_size=int(file.disk_size or 0),
-            cipher_sha256=(file.payload_checksum or '0' * 64)[:64], parts_received='[]',
-            expires_at=_sync_session_expiry(), state='committed', committed_file_id=file_id))
-        db.session.commit()
-    except Exception as e:
-        db.session.rollback()
-        print(f'[SYNC-UPLOAD] Could not record replace upload {_log_safe(spec["upload_id"])}: {e}')
+    stale = SyncUploadSession.query.filter_by(user_id=uid, upload_id=spec['upload_id']).first()
+    if stale is not None:
+        db.session.delete(stale)
+        db.session.flush()
+    db.session.add(SyncUploadSession(
+        user_id=uid, device_id=g.device.id, upload_id=spec['upload_id'], file_id=file.id,
+        folder_id=file.folder_id, replace_file_id=file.id, base_content_version=spec['base_content_version'],
+        mode=spec['mode'], chunk_count=1, cipher_size=int(file.disk_size or 0),
+        cipher_sha256=(file.payload_checksum or '0' * 64)[:64], parts_received='[]',
+        expires_at=_sync_session_expiry(), state='committed', committed_file_id=file.id))
 
 
 # ─── Commit (create or replace) ──────────────────────────────────────────────
 
 def _sync_commit_upload(spec, staged_path, work_dir, thumbnail_part=None, thumbnail_nonce=None,
-                        payload_sha256=None):
+                        payload_sha256=None, record_replace=None):
     """Validate and commit a staged upload. staged_path is the container (E2EE)
     or the plaintext (standard) and is consumed. The caller holds the upload-key
-    locks and found no existing upload for spec['upload_id'].
+    locks and found no existing upload for spec['upload_id']. record_replace(file)
+    records a replace inside its commit (see _sync_replace_file).
     Returns (response, committed file id or None)."""
     is_e2e = spec['mode'] == 'e2ee'
     if is_e2e:
@@ -258,7 +251,7 @@ def _sync_commit_upload(spec, staged_path, work_dir, thumbnail_part=None, thumbn
         disk_size = os.path.getsize(payload_path)
     sums = (size, disk_size, content_hash, payload_checksum)
     if spec['replace_file_id']:
-        return _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
+        return _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce, record_replace)
     return _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
 
 
@@ -339,7 +332,7 @@ def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
     return resp, row.id
 
 
-def _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce):
+def _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce, record_replace=None):
     """Swap the file's payload through the staged-rewrite pipeline. Keys, names
     and link wraps stay (the client re-encrypted under the existing file key)."""
     size, disk_size, content_hash, payload_checksum = sums
@@ -385,6 +378,10 @@ def _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce
                 db.session.rollback()
                 _file_version_discard(version)
                 return _sync_busy('Could not stage the new content, try again later'), None
+            if record_replace:
+                # AUDIT FIX: the upload is recorded in the replace's transaction; recorded
+                # later, a lost record turned the client's retry of its own write into a 409.
+                record_replace(file)
             db.session.commit()
         except BaseException:
             db.session.rollback()
@@ -478,9 +475,9 @@ def apiv1_sync_upload_file():
             part.save(staged_path)
             if os.path.getsize(staged_path) > SYNC_SMALL_UPLOAD_MAX:
                 return _sync_error(400, 'bad_request', 'File too large for a one-shot upload; use an upload session', field='file')
-            resp, committed_id = _sync_commit_upload(spec, staged_path, work_dir, thumb_part, thumb_nonce)
-            if committed_id and spec['replace_file_id']:
-                _sync_record_oneshot_replace(spec, committed_id)
+            resp, _committed_id = _sync_commit_upload(
+                spec, staged_path, work_dir, thumb_part, thumb_nonce,
+                record_replace=lambda file: _sync_record_oneshot_replace(spec, file))
             return resp
 
         return _sync_with_upload_key(spec['upload_id'], work)
@@ -552,12 +549,15 @@ def _sync_committed_session_response(session):
     return _sync_existing_response(file)
 
 
-def _sync_mark_session(session, state, file_id=None):
-    """Close a session (committed or aborted) and drop its staged parts."""
+def _sync_mark_session(session, state, file_id=None, commit=True):
+    """Close a session (committed or aborted) and drop its staged parts.
+    commit=False only sets the columns for the caller's transaction."""
     session.state = state
     session.committed_file_id = file_id
     session.parts_received = '[]'
     session.updated_at = datetime.now(timezone.utc)
+    if not commit:
+        return
     db.session.commit()
     _sync_remove_dir(_sync_session_dir(session.id))
 
@@ -875,13 +875,20 @@ def apiv1_sync_upload_complete(session_id):
                     _sync_mark_session(session, 'aborted')
                     return _sync_error(400, 'bad_request', f'Not a valid encrypted container: {reason}')
             sid = session.id
-            resp, file_id = _sync_commit_upload(_sync_session_spec(session), assembled, part_dir,
-                                                thumb_part, thumb_nonce,
-                                                payload_sha256=digest if session.mode == 'e2ee' else None)
+            resp, file_id = _sync_commit_upload(
+                _sync_session_spec(session), assembled, part_dir, thumb_part, thumb_nonce,
+                payload_sha256=digest if session.mode == 'e2ee' else None,
+                record_replace=lambda file: _sync_mark_session(session, 'committed', file.id, commit=False))
             if file_id:
                 session = _sync_load_session(sid)
                 if session is not None:
                     _sync_mark_session(session, 'committed', file_id)
+            elif resp.status_code in (400, 404, 409):
+                # AUDIT FIX: no retry of this session can succeed; close it so its
+                # parts and in-flight quota are released now, not after the TTL.
+                session = _sync_load_session(sid)
+                if session is not None and session.state == 'open':
+                    _sync_mark_session(session, 'aborted')
             return resp
         finally:
             for leftover in (assembled, os.path.join(part_dir, 'payload.enc')):

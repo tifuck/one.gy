@@ -46,6 +46,15 @@ def _decrypt_totp_secret(stored_secret, user=None):
                 print(f'[AUTH] Warning: failed to migrate TOTP secret for user {getattr(user, "username", "?")}): {_e}')
         return stored_secret
 
+def _user_totp(user):
+    """pyotp.TOTP for the user's stored secret, or None when it cannot be
+    decrypted (logged; callers answer 503 and still fail closed)."""
+    try:
+        return pyotp.TOTP(_decrypt_totp_secret(user.two_factor_secret, user))
+    except Exception as e:
+        print(f'[ERROR] [AUTH] TOTP secret unusable for user {user.username}: {type(e).__name__}')
+        return None
+
 def _looks_like_base32_totp_secret(value):
     """Heuristic: True if value is a plausible legacy plaintext TOTP secret
     (base32 string, no base64url-only chars). Fernet tokens contain '-_/' and
@@ -284,7 +293,12 @@ def verify_2fa():
             flash(f'TOO MANY INVALID 2FA CODES. TRY AGAIN IN {lock_remaining} SECONDS.', 'error')
             return render_template('verify_2fa.html')
         
-        totp = pyotp.TOTP(_decrypt_totp_secret(user.two_factor_secret, user))
+        totp = _user_totp(user)
+        if totp is None:
+            if is_ajax:
+                return jsonify({'error': '2FA UNAVAILABLE, CONTACT ADMIN'}), 503
+            flash('2FA UNAVAILABLE, CONTACT ADMIN', 'error')
+            return render_template('verify_2fa.html'), 503
         print(f'[AUTH] 2FA verify attempt for {user.username}')
         # Check replay: reject a code that was already accepted in the last 90 s
         if _totp_is_replayed(user.id, totp_code):
@@ -565,7 +579,9 @@ def disable_2fa():
         print(f'[AUTH] 2FA disable blocked by lockout for user: {user.username} ({lock_remaining}s remaining)')
         return jsonify({'error': f'TOO MANY INVALID 2FA CODES. TRY AGAIN IN {lock_remaining} SECONDS.'}), 429
 
-    totp = pyotp.TOTP(_decrypt_totp_secret(user.two_factor_secret, user))
+    totp = _user_totp(user)
+    if totp is None:
+        return jsonify({'error': '2FA UNAVAILABLE, CONTACT ADMIN'}), 503
     if _totp_is_replayed(user.id, totp_code):
         print(f'[AUTH] 2FA disable replay attempt blocked for user: {user.username}')
         _record_failed_totp(user.id)

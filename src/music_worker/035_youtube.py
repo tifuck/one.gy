@@ -28,7 +28,10 @@ def ytm_call(method, *args, **kwargs):
                     src.penalize(text[:120], label=egress.label)
                 except SourcePaused:
                     continue
-            src.note_error(text[:200])
+            if isinstance(e, requests.RequestException) or 'Server returned HTTP 5' in text:
+                src.fail(text[:200], egress.label)
+            else:
+                src.note_error(text[:200])
             raise SourceError(f'ytm {method}: {text[:200]}')
         if egress.proxy:
             egress.worked()
@@ -60,10 +63,16 @@ def ytm_counterpart(video_id):
 
 
 _YTDLP_RATE_LIMIT = ("content isn't available, try again later", 'http error 429', 'too many requests',
-                     'confirm you’re not a bot', "confirm you're not a bot")
+                     'http error 403', 'confirm you’re not a bot', "confirm you're not a bot")
 # yt-dlp error text that means the proxy, not YouTube, failed.
 _YTDLP_PROXY_FAILURE = ('proxy', 'socks', 'tunnel', 'timed out', 'connection refused', 'connection reset',
                         'unable to connect', 'network is unreachable', 'name or service not known')
+# Wall-clock cap on one download; the socket timeout only catches a dead connection.
+YTDLP_MAX_S = 600
+
+
+class _YtdlpTooSlow(Exception):
+    pass
 
 
 def ytdlp_download(video_id, dest_dir):
@@ -72,6 +81,12 @@ def ytdlp_download(video_id, dest_dir):
     egress = pick('youtube')
     src = egress.sources['youtube']
     src.wait()
+    deadline = time.time() + YTDLP_MAX_S
+
+    def too_slow(_status):
+        if time.time() > deadline:
+            raise _YtdlpTooSlow(f'download took over {YTDLP_MAX_S} s')
+
     opts = {
         'proxy': egress.proxy or '',
         'format': '251/140',
@@ -79,10 +94,14 @@ def ytdlp_download(video_id, dest_dir):
         'quiet': True, 'no_warnings': True, 'noprogress': True,
         'noplaylist': True, 'cachedir': False, 'retries': 2,
         'logger': _QuietLogger(),
+        'progress_hooks': [too_slow],
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f'https://music.youtube.com/watch?v={video_id}', download=True)
+    except _YtdlpTooSlow as e:
+        src.fail(e, egress.label)
+        raise AcquireError('download_failed', str(e))
     except yt_dlp.utils.DownloadError as e:
         text = str(e).lower()
         if egress.proxy and any(marker in text for marker in _YTDLP_PROXY_FAILURE):
@@ -90,14 +109,19 @@ def ytdlp_download(video_id, dest_dir):
             raise SourcePaused('youtube', time.time() + 5)
         if any(marker in text for marker in _YTDLP_RATE_LIMIT):
             src.penalize(str(e)[:160], 3600 if 'bot' in text else None, egress.label)
-        src.note_error(str(e)[:200])
+        code, detail = 'download_failed', str(e)[:300]
         if 'requested format is not available' in text:
-            raise AcquireError('no_audio_stream', video_id)
-        if 'country' in text:
-            raise AcquireError('region_locked', video_id)
-        if 'unavailable' in text or 'removed' in text or 'private video' in text:
-            raise AcquireError('removed', video_id)
-        raise AcquireError('download_failed', str(e)[:300])
+            code, detail = 'no_audio_stream', video_id
+        elif 'country' in text:
+            code, detail = 'region_locked', video_id
+        elif 'unavailable' in text or 'removed' in text or 'private video' in text:
+            code, detail = 'removed', video_id
+        if code == 'download_failed':
+            # AUDIT FIX: an unexplained failure may be YouTube's, not this video's.
+            src.fail(str(e)[:200], egress.label)
+        else:
+            src.note_error(str(e)[:200])
+        raise AcquireError(code, detail)
     if egress.proxy:
         egress.worked()
     src.ok()
@@ -132,10 +156,15 @@ def ytdlp_maybe_update():
     import importlib.metadata
     os.makedirs(TMP_DIR, exist_ok=True)
     before = importlib.metadata.version('yt-dlp')
-    result = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-U', 'yt-dlp'],
-                            capture_output=True, text=True, timeout=600)
-    with open(marker, 'w') as fp:
-        fp.write(str(result.returncode))
+    code = 'error'
+    try:
+        result = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-U', 'yt-dlp'],
+                                capture_output=True, text=True, timeout=600)
+        code = str(result.returncode)
+    finally:
+        # AUDIT FIX: a timed-out or crashed pip also waits a day before the next try.
+        with open(marker, 'w') as fp:
+            fp.write(code)
     if result.returncode:
         log(f'yt-dlp update failed: {result.stderr.strip()[-200:]}')
         return

@@ -87,6 +87,63 @@ main:has(.gw-section){ display:flex; flex-direction:column; }
 .gw-prog-speed:empty{ display:none; }
 .gw-prog-pct{ flex:none; min-width:3ch; text-align:right; font-weight:500; color:var(--text); }
 
+/* ---- E2EE download: ring page (no card chrome) ----------------------------
+   Outer arc = download, inner arc = decryption; arcs use pathLength 100 so the
+   script sets stroke-dashoffset to 100 - percent. .is-run on the card swaps the
+   ring centre icon for the percentage and the state text for the live line. */
+.gw-dl{ max-width:400px; background:none; border:0; }
+.gw-ring{ position:relative; width:184px; height:184px; margin:0 auto; color:var(--accent); transition:color .25s; }
+.gw-ring.is-good{ color:var(--good); }
+.gw-ring.is-bad{ color:var(--bad); }
+.gw-ring.is-warn{ color:var(--warn); }
+.gw-ring > svg{ display:block; width:100%; height:100%; transform:rotate(-90deg); }
+.gw-ring circle{ fill:none; }
+.gw-ring-track{ stroke:var(--press); }
+.gw-ring-arc{ stroke:currentColor; stroke-linecap:round; stroke-dasharray:100; stroke-dashoffset:100;
+  transition:stroke-dashoffset .3s cubic-bezier(.2,.9,.3,1), stroke .2s; }
+.gw-ring-arc.is-inner{ stroke:var(--text); }
+.gw-ring.is-good .gw-ring-arc.is-inner{ stroke:var(--good); }
+.gw-ring.is-bad .gw-ring-arc.is-inner{ stroke:var(--bad); }
+.gw-ring-in{ position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; }
+.gw-ring-ico svg{ display:block; width:40px; height:40px; }
+.gw-ring-pct{ font-size:2.25rem; font-weight:600; letter-spacing:-.03em; line-height:1; color:var(--text); font-variant-numeric:tabular-nums; }
+.gw-ring-phase{ margin-top:6px; font-size:.78rem; color:var(--text-dim); }
+.gw-dl:not(.is-run) :is(.gw-ring-pct, .gw-ring-phase){ display:none; }
+.gw-dl.is-run .gw-ring-ico{ display:none; }
+/* Name and every text slot below are fixed to their line count (ellipsis or a
+   2-line clamp, full text in title=""), and state blocks stack in one grid
+   cell and swap by visibility, so state changes never move the layout. */
+.gw-dl-name{ margin-top:24px; font-size:1.15rem; line-height:1.4; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; overflow-wrap:normal; }
+.gw-dl-meta{ margin-top:2px; font-size:.82rem; line-height:1.5; color:var(--text-faint); font-variant-numeric:tabular-nums; }
+.gw-dl-lines{ display:grid; margin-top:16px; }
+.gw-dl-lines > *{ grid-area:1 / 1; min-width:0; }
+/* Motion: one short fade-and-rise for anything that changes state. The
+   outgoing side fades fast (80ms) and the incoming side rises 4px in 200ms
+   just after, so swaps read as one crossfade. Ticking numbers never animate. */
+@keyframes gwEnter{ from{ opacity:0; transform:translateY(4px); } }
+@keyframes gwPop{ from{ opacity:0; transform:scale(.8); } }
+.gw-dl .gw-enter{ animation:gwEnter .2s cubic-bezier(.2,.8,.2,1); }
+.gw-dl .gw-ring-ico.gw-enter{ animation-name:gwPop; }
+.gw-dl-lines > *, .gw-dl-act > *{ transition:opacity .2s cubic-bezier(.2,.8,.2,1) .05s, transform .2s cubic-bezier(.2,.8,.2,1) .05s, visibility 0s; }
+.gw-dl.is-run .gw-dl-view, .gw-dl:not(.is-run) .gw-dl-prog, .gw-dl-act > .is-off{ visibility:hidden; opacity:0; transform:translateY(4px);
+  transition:opacity .08s linear, transform 0s .08s, visibility 0s .08s; }
+.gw-dl-title{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.95rem; font-weight:600; line-height:1.5; color:var(--text);
+  font-variant-numeric:tabular-nums; }
+.gw-dl-sub{ display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; height:3em; margin-top:2px;
+  font-size:.88rem; line-height:1.5; color:var(--text-dim); text-wrap:balance; font-variant-numeric:tabular-nums; }
+.gw-dl-sub.is-bad{ color:var(--bad); }
+.gw-dl-sub.is-bad:empty, .gw-dl-view:has(.gw-dl-sub.is-bad:not(:empty)) #decryptSubtitle{ display:none; }
+.gw-dl-act{ display:grid; height:40px; margin-top:12px; }
+.gw-dl-act > *{ grid-area:1 / 1; min-width:0; }
+.gw-dl-act > .rd-btn{ width:100%; }
+/* .ui-v2 .rd-btn sets its own transition list; keep it and add the fade. */
+.gw-dl .gw-dl-act > .rd-btn{ transition:background .14s, color .14s, opacity .2s cubic-bezier(.2,.8,.2,1) .05s, transform .2s cubic-bezier(.2,.8,.2,1), visibility 0s; }
+.gw-dl .gw-dl-act > .rd-btn.is-off{ transition:opacity .08s linear, transform 0s .08s, visibility 0s .08s; }
+.gw-dl-form{ display:flex; gap:8px; }
+.gw-dl-form .form-input{ flex:1 1 auto; min-width:0; height:40px; }
+.gw-dl-form .rd-btn{ flex:none; min-width:7.5rem; }
+.gw-dl .gw-note{ margin:32px 0 0; padding:14px 4px 0; }
+
 /* ---- Form ---------------------------------------------------------------- */
 .gw-form{ display:flex; flex-direction:column; gap:12px; margin-top:24px; text-align:left; }
 .gw-form .rd-btn{ width:100%; }
@@ -143,6 +200,8 @@ main:has(.gw-section){ display:flex; flex-direction:column; }
   .gw-row-actions .rd-btn{ flex:1 1 0; }
 }
 @media (prefers-reduced-motion:reduce){
-  .gw-prog-fill{ transition:none; }
+  .gw-prog-fill, .gw-ring-arc{ transition:none; }
+  .gw-dl .gw-enter{ animation:none; }
+  .gw-dl-lines > *, .gw-dl-act > *{ transform:none !important; }
   .gw-spin{ animation-duration:2.4s; }
 }

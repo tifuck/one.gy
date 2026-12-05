@@ -227,8 +227,9 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'   # Prevent CSRF via cross-site re
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=6)
 
 
-# Public responses cached for a year (static assets, the ?v= prompts catalog).
-_SESSIONLESS_ENDPOINTS = frozenset({'static', 'prompts_catalog'})
+# Public responses cached for a year (static assets, the ?v= prompts catalog),
+# and music covers (the same for every user, kept by the browser for a week).
+_SESSIONLESS_ENDPOINTS = frozenset({'static', 'prompts_catalog', 'music_cover'})
 
 
 class _NoStaticSessionInterface(SecureCookieSessionInterface):

@@ -629,6 +629,15 @@ def _create_folder_once(user, parent_id, folder_name, folder_is_e2e,
         _release_folder_creation_lock(creation_lock)
 
 
+def _folder_lock_busy_response(user_id, error):
+    """503 + Retry-After when _acquire_folder_creation_lock times out (RuntimeError)."""
+    print(f'[FOLDER] Folder placement lock unavailable for user {user_id}: {error}')
+    resp = jsonify({'error': 'Folders are busy. Please try again.'})
+    resp.status_code = 503
+    resp.headers['Retry-After'] = '5'
+    return resp
+
+
 @app.route('/folder/create', methods=['POST'])
 @limiter.limit(folder_ops_rate_limit)
 @login_required
@@ -1132,9 +1141,13 @@ def rename_folder(folder_id):
     # The check and the commit hold the sibling placement lock folder creation
     # uses, so two concurrent renames (or a rename racing a create) cannot both
     # pass the check.
-    name_lock = None if has_encrypted_name else _acquire_folder_creation_lock(user.id, folder.parent_id)
+    name_lock = None
     try:
         if not has_encrypted_name:
+            try:
+                name_lock = _acquire_folder_creation_lock(user.id, folder.parent_id)
+            except RuntimeError as e:
+                return _folder_lock_busy_response(user.id, e)
             db.session.rollback()  # fresh snapshot: see siblings committed while waiting
             folder = Folder.query.filter_by(id=folder_id, user_id=user.id, is_trashed=False).first()
             if not folder:
@@ -1258,9 +1271,16 @@ def delete_all_files():
         storage.purge_staged_locals(local_targets)
         
         # AUDIT FIX D14: report the ACTUAL scope so the caller cannot believe
-        # notes were removed as well.
-        _remaining_notes = Note.query.filter_by(user_id=user.id).count()
-        _remaining_notebooks = Notebook.query.filter_by(user_id=user.id).count()
+        # notes were removed as well. The delete is committed: a failed count
+        # is only left out of the answer.
+        try:
+            _remaining_notes = Note.query.filter_by(user_id=user.id).count()
+            _remaining_notebooks = Notebook.query.filter_by(user_id=user.id).count()
+        except Exception as e:
+            db.session.rollback()
+            print(f'[DELETE] Warning: drive files deleted but counting retained notes failed: {e}')
+            _remaining_notes = _remaining_notebooks = None
+        _retained = f' ({_remaining_notes} NOTES RETAINED)' if _remaining_notes is not None else ''
         print(f'[DELETE] All drive files deleted for user {user.username}: {file_count} files, {folder_count} folders '
               f'(notes NOT affected: {_remaining_notes} notes in {_remaining_notebooks} notebooks retained)')
         return jsonify({
@@ -1272,7 +1292,7 @@ def delete_all_files():
             'notes_retained': _remaining_notes,
             'notebooks_retained': _remaining_notebooks,
             'message': f'DELETED {file_count} FILES AND {folder_count} FOLDERS. '
-                       f'NOTES AND NOTEBOOKS WERE NOT DELETED ({_remaining_notes} NOTES RETAINED) — '
+                       f'NOTES AND NOTEBOOKS WERE NOT DELETED{_retained} — '
                        f'USE DELETE ACCOUNT TO REMOVE THOSE.',
         })
     except Exception as e:

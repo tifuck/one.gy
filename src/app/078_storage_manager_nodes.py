@@ -593,6 +593,8 @@ class _StorageManagerNodes:
         health_ok = None
         health_error = None
         try:
+            if isinstance(backend, _SSHBackend):
+                backend.ensure_storage_dirs()
             health_ok = bool(backend.health_check())
         except Exception as hc_err:
             health_ok = False

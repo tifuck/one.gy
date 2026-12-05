@@ -155,6 +155,29 @@ func TestLegacyDeviceMigrates(t *testing.T) {
 	}
 }
 
+// When the sealed master key cannot be read, persist leaves the master key
+// out of the key store and a lock still wipes it (fail closed).
+func TestUnreadableAtRestMasterFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	m, srv, db, dir := setup(t, false)
+	if err := m.Authorize(ctx, AuthorizeParams{Server: srv.URL, Username: "alice", Password: password, DeviceName: "PC"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("ALTER TABLE account RENAME COLUMN at_rest_master TO at_rest_master_gone"); err != nil {
+		t.Fatal(err)
+	}
+	m.persist()
+	raw, _ := keystore.New(dir, false).Get(secretsName)
+	var s secrets
+	if err := json.Unmarshal([]byte(raw), &s); err != nil || s.DeviceToken == "" || s.MasterKey != "" {
+		t.Fatalf("key store entry: token %t, master key %t, %v", s.DeviceToken != "", s.MasterKey != "", err)
+	}
+	m.lockLocal(ctx)
+	if _, err := m.MasterKey(); !errors.Is(err, ErrNeedsUnlock) {
+		t.Fatalf("lock kept the master key: %v", err)
+	}
+}
+
 func TestRemovePinReseals(t *testing.T) {
 	ctx := context.Background()
 	m, srv, db, dir := setup(t, false)

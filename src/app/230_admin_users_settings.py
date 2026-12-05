@@ -219,8 +219,13 @@ def admin_delete_user(user_id):
         _release_admin_reduction_lock(admin_reduction_lock)
         admin_reduction_lock = None
 
-        # DB commit succeeded -- now safe to remove local disk payloads
-        _purge_staged_locals_with_note_locks(local_targets)
+        # DB commit succeeded -- now safe to remove local disk payloads. The user
+        # is gone from here on: a failure below must not report otherwise.
+        try:
+            _purge_staged_locals_with_note_locks(local_targets)
+        except Exception as e:
+            print(f'[ERROR] [ADMIN] User {username} deleted but purging its local payloads failed '
+                  f'(orphan cleanup removes them): {e}')
         
         print(f'[ADMIN] Deleted user: {username}')
         if is_ajax:

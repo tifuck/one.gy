@@ -249,7 +249,14 @@ def download_file_logic(file_id):
                 subtitle='THE LINK MAY BE INVALID OR THE FILE MAY HAVE BEEN REMOVED',
                 detail='THE LINK MAY BE INVALID OR THE FILE MAY HAVE BEEN REMOVED'), 404
 
-    encrypted_path = storage.get_file_path(file.filename)
+    try:
+        encrypted_path = storage.get_file_path(file.filename)
+    except OSError as e:
+        print(f'[ERROR] [DOWNLOAD] Payload unreadable for {file.id}: {e}')
+        return render_template('notfound.html',
+            title='FILE UNAVAILABLE',
+            subtitle='THE FILE DATA COULD NOT BE READ ON THE SERVER',
+            detail='PLEASE TRY AGAIN LATER'), 503
     if not encrypted_path or not os.path.exists(encrypted_path):
         print(f'[DOWNLOAD] Encrypted file not found: {encrypted_path}')
         return render_template('notfound.html',
@@ -432,7 +439,19 @@ def download_file_logic(file_id):
         )
 
     except Exception as e:
+        from cryptography.fernet import InvalidToken
         logging.error(f'[DOWNLOAD] Decryption error: {str(e)}', exc_info=True)
+        # AUDIT FIX: only decryption/integrity errors (InvalidToken, the
+        # ValueErrors of decrypt_file_chunked) blame the data or the key.
+        if not isinstance(e, (InvalidToken, ValueError)):
+            try:
+                db.session.rollback()
+            except Exception:
+                pass
+            return render_template('notfound.html',
+                title='DOWNLOAD UNAVAILABLE',
+                subtitle='THIS FILE COULD NOT BE DOWNLOADED AT THIS TIME',
+                detail='A SERVER ERROR OCCURRED. PLEASE TRY AGAIN LATER'), 503
         return render_template('notfound.html',
             title='DECRYPTION FAILED',
             subtitle='THE FILE COULD NOT BE DECRYPTED BY THE SERVER',

@@ -644,11 +644,35 @@ _LARGE_BODY_ENDPOINTS = frozenset({
 _DEFAULT_REQUEST_BODY_CAP = 2 * 1024 * 1024  # _set_request_upload_cap adds 10 MiB framing headroom
 
 
+def _csrf_checked_large_body_cap():
+    """AUDIT FIX: CSRFProtect parses request.form (spooling a multipart body) and
+    binds request.stream before the view runs, so these CSRF-checked views' own
+    caps come too late. Their ceiling is applied here; the views still enforce
+    the exact per-user limit. None for the csrf-exempt routes."""
+    endpoint = request.endpoint
+    if endpoint == 'file_save_content':
+        return MAX_EDIT_SIZE
+    if endpoint == 'file_create_blank':
+        return MAX_BLANK_FILE_BYTES
+    if endpoint in ('make_file_public', 'make_file_private'):
+        user = _current_session_user()
+        file = None
+        if user is not None:
+            file = File.query.filter_by(id=(request.view_args or {}).get('file_id'),
+                                        registered_user_id=user.id, is_trashed=False).first()
+        if file is None:
+            return _DEFAULT_REQUEST_BODY_CAP
+        return _conversion_upload_cap(user, file)
+    return None
+
+
 def _cap_small_request_body():
     """Every other endpoint only parses small JSON/form bodies: bound them so
     get_json()/get_data()/form parsing cannot buffer up to MAX_CONTENT_LENGTH."""
     if request.endpoint not in _LARGE_BODY_ENDPOINTS:
         _set_request_upload_cap(_DEFAULT_REQUEST_BODY_CAP)
+    else:
+        _set_request_upload_cap(_csrf_checked_large_body_cap())
 
 
 # Must run first: CSRFProtect's hook (registered in 010) already parses request.form.

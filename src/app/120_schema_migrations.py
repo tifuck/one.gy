@@ -109,38 +109,47 @@ def _ensure_missing_model_columns():
     return added_columns
 
 
+def _unwidened_longtext_columns():
+    """(table, column) pairs a model declares as LONGTEXT that are still
+    narrower in the live database. Read by monitoring (a failed widen only
+    logs at boot), like _missing_unique_indexes()."""
+    if get_database_backend_name() != 'mysql':
+        return []
+    inspector = inspect(db.engine)
+    table_names = set(inspector.get_table_names())
+    found = []
+    for table in db.metadata.sorted_tables:
+        if table.name not in table_names:
+            continue
+        wanted = [c for c in table.columns if c.type.compile(dialect=db.engine.dialect) == 'LONGTEXT']
+        if not wanted:
+            continue
+        existing = {col['name']: col['type'] for col in inspector.get_columns(table.name)}
+        found.extend((table, column) for column in wanted
+                     if column.name in existing and not isinstance(existing[column.name], LONGTEXT))
+    return found
+
+
 def _widen_longtext_columns():
     """Widen existing TEXT columns that a model now declares as LONGTEXT.
 
     _ensure_missing_model_columns() only ADDs columns, so a type widened on the
     model never reaches an existing database. MODIFY to a wider text type keeps
     every value (same table collation); nothing is ever narrowed."""
-    if get_database_backend_name() != 'mysql':
-        return
-    inspector = inspect(db.engine)
-    table_names = set(inspector.get_table_names())
-    for table in db.metadata.sorted_tables:
-        if table.name not in table_names:
+    for table, column in _unwidened_longtext_columns():
+        sql = (f'ALTER TABLE {_quote_identifier(table.name)} MODIFY COLUMN '
+               f'{_quote_identifier(column.name)} LONGTEXT'
+               f'{"" if column.nullable else " NOT NULL"}')
+        try:
+            db.session.execute(text(sql))
+            db.session.commit()
+        except Exception as e:
+            # A column left as TEXT only caps value size; aborting db-upgrade
+            # would keep the whole service from booting.
+            db.session.rollback()
+            print(f'[WARNING] [DB] Could not widen {table.name}.{column.name} to LONGTEXT: {e}')
             continue
-        existing = {col['name']: col['type'] for col in inspector.get_columns(table.name)}
-        for column in table.columns:
-            if column.type.compile(dialect=db.engine.dialect) != 'LONGTEXT':
-                continue
-            if column.name not in existing or isinstance(existing[column.name], LONGTEXT):
-                continue
-            sql = (f'ALTER TABLE {_quote_identifier(table.name)} MODIFY COLUMN '
-                   f'{_quote_identifier(column.name)} LONGTEXT'
-                   f'{"" if column.nullable else " NOT NULL"}')
-            try:
-                db.session.execute(text(sql))
-                db.session.commit()
-            except Exception as e:
-                # A column left as TEXT only caps value size; aborting db-upgrade
-                # would keep the whole service from booting.
-                db.session.rollback()
-                print(f'[WARNING] [DB] Could not widen {table.name}.{column.name} to LONGTEXT: {e}')
-                continue
-            print(f'[DB] Widened {table.name}.{column.name} to LONGTEXT')
+        print(f'[DB] Widened {table.name}.{column.name} to LONGTEXT')
 
 
 # AUDIT FIX A9/A19: declared on the models (so db.create_all() builds them on a

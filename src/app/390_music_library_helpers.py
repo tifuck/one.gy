@@ -22,6 +22,8 @@ _MUSIC_CATALOG_KEY = None
 # One catalog build at a time: requests that arrive together after a library
 # change wait for the first build instead of each running their own.
 _MUSIC_CATALOG_BUILD_LOCK = threading.Lock()
+# A catalog build (with its wait for the lock) slower than this is logged.
+_MUSIC_CATALOG_SLOW_SECONDS = 0.5
 # Part of every catalog ETag: a restart (new code) changes them all.
 _MUSIC_CATALOG_BOOT = int(time.time())
 
@@ -185,16 +187,22 @@ def _music_catalog(name, build):
     entry = _MUSIC_CATALOG_CACHE.get(name)
     if entry is not None and entry[0] == key:
         return entry
+    asked = time.monotonic()
     with _MUSIC_CATALOG_BUILD_LOCK:
         entry = _MUSIC_CATALOG_CACHE.get(name)
         if entry is not None and entry[0] == key:
             return entry
+        started = time.monotonic()
         conn = _get_music_db(with_available=True)
         try:
             entry = (key, build(conn))
         finally:
             conn.close()
         _MUSIC_CATALOG_CACHE[name] = entry
+        # A slow build keeps every other catalog request waiting on the lock.
+        if time.monotonic() - asked > _MUSIC_CATALOG_SLOW_SECONDS:
+            print(f'[MUSIC] Catalog {name} built in {(time.monotonic() - started) * 1000:.0f} ms '
+                  f'(lock wait {(started - asked) * 1000:.0f} ms)')
     return entry
 
 def _music_catalog_json(name, build):

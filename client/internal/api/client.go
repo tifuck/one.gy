@@ -36,6 +36,12 @@ const (
 
 var errStalled = errors.New("the server stopped responding")
 
+// localError is a failure before anything was sent (building or signing the
+// request): not a connection problem, and a retry cannot help.
+type localError struct{ error }
+
+func (e localError) Unwrap() error { return e.error }
+
 // Observer hears how the requests sent with its context are going (the
 // engine shows it on the transfer they belong to).
 type Observer struct {
@@ -245,6 +251,8 @@ func (c *Client) do(ctx context.Context, r request) (*http.Response, error) {
 		switch {
 		case err != nil && ctx.Err() != nil:
 			return nil, ctx.Err()
+		case errors.As(err, new(localError)):
+			return nil, err
 		case err != nil:
 			if !r.idempotent || attempt >= c.maxRetries {
 				return nil, fmt.Errorf("%w: %v", ErrOffline, err)
@@ -368,7 +376,7 @@ func (c *Client) once(parent context.Context, r request, obs *Observer) (*http.R
 	}
 	req, err := http.NewRequestWithContext(ctx, r.method, u.String(), body)
 	if err != nil {
-		return fail(err)
+		return fail(localError{err})
 	}
 	if len(r.body) > 0 {
 		// ContentLength stays as NewRequest set it; GetBody too, so a request
@@ -409,7 +417,7 @@ func (c *Client) once(parent context.Context, r request, obs *Observer) (*http.R
 			}
 			sig, err := signer.Sign([]byte(ts + "\n" + r.method + "\n" + path))
 			if err != nil {
-				return fail(fmt.Errorf("sign request: %w", err))
+				return fail(localError{fmt.Errorf("sign request: %w", err)})
 			}
 			req.Header.Set("X-Onegy-Pop-Ts", ts)
 			req.Header.Set("X-Onegy-Pop-Sig", base64.StdEncoding.EncodeToString(sig))

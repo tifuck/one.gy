@@ -31,6 +31,7 @@ def upload():
     
     encrypted_filename = f'{file_id}.enc'
     is_e2e = False
+    upload_committed = False
     
     try:
         # AUDIT FIX (upload/download integrity): install the body-byte counter as
@@ -423,6 +424,7 @@ def upload():
                     or bool(committed_row.is_e2e_encrypted) != bool(is_e2e)):
                 return jsonify({'error': 'UPLOAD RETRY CONFLICT. START A NEW UPLOAD.'}), 409
             return _upload_idempotent_reuse_response(committed_row, manager_cookie if is_temp else None)
+        upload_committed = True
         print(f'[UPLOAD] DB saved: {file_id} -> {orig_name}, Size: {total_zip_size} bytes, E2E: {is_e2e}, Legacy: {is_legacy}')
 
         # Generate thumbnail for previewable single files (non-E2E only)
@@ -498,6 +500,8 @@ def upload():
             db.session.rollback()
         except Exception:
             pass
+        if upload_committed:
+            return _upload_saved_response_failed(file_id)
         if getattr(e, 'errno', None) in (_errno.ENOSPC, getattr(_errno, 'EDQUOT', None)):
             return jsonify({'error': 'Storage error. The disk may be full.'}), 507
         return jsonify({'error': 'Upload could not be stored due to a storage I/O error.'}), 500
@@ -510,6 +514,8 @@ def upload():
             db.session.rollback()
         except Exception:
             pass
+        if upload_committed:
+            return _upload_saved_response_failed(file_id)
         return jsonify({'error': 'Upload failed. Please try again.'}), 500
     
     finally:
@@ -533,6 +539,13 @@ def upload():
         # AUDIT FIX H4: release any in-flight guest-temp reservation held for this
         # request so the budget is freed once the body is committed or aborted.
         _release_guest_temp_inflight(guest_temp_reserved)
+
+
+def _upload_saved_response_failed(file_id):
+    """AUDIT FIX: the upload committed but building its answer failed; a plain
+    'Upload failed' would make the user upload it again."""
+    print(f'[ERROR] [UPLOAD] {file_id} was saved but building the response failed')
+    return jsonify({'error': 'UPLOAD SAVED BUT THE RESPONSE FAILED. RELOAD TO SEE IT.'}), 500
 
 
 def _upload_admit_before_body():

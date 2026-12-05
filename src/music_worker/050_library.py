@@ -187,6 +187,46 @@ def lib_add_aliases(song_id, isrc=None, deezer_id=None):
             conn.close()
 
 
+# Leftovers younger than this may belong to a publish or download still running
+# in another worker process on this library.
+SWEEP_MIN_AGE_S = 3600
+
+
+def lib_sweep():
+    """Startup cleanup after a crash or SIGKILL: old work folders and previews in
+    tmp/, and song folders that no committed song owns (a publish that never
+    committed). The worker is the library's only writer."""
+    cutoff = time.time() - SWEEP_MIN_AGE_S
+    removed = 0
+
+    def old(path):
+        try:
+            return os.path.getmtime(path) < cutoff
+        except OSError:
+            return False
+
+    for name in os.listdir(TMP_DIR):
+        path = os.path.join(TMP_DIR, name)
+        if name != '.ytdlp-updated' and old(path):
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.unlink(path)
+            removed += 1
+    conn = lib_connect()
+    try:
+        owned = {r[0] for r in conn.execute('SELECT id FROM songs')} | {r[0] for r in conn.execute('SELECT song_id FROM files')}
+    finally:
+        conn.close()
+    for name in os.listdir(SONGS_DIR):
+        path = os.path.join(SONGS_DIR, name)
+        if name not in owned and os.path.isdir(path) and not os.path.islink(path) and old(path):
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+    if removed:
+        log(f'library: swept {removed} leftovers from tmp/ and songs/')
+
+
 def lib_stats():
     conn = lib_connect()
     try:
@@ -212,7 +252,7 @@ def _write_file(path, data):
     os.replace(tmp, path)
 
 
-def _ensure_artist(conn, dz_id, name, image):
+def _ensure_artist(conn, dz_id, name, image, written):
     row = conn.execute('SELECT id, image_path FROM artists WHERE deezer_id = ?', [int(dz_id)]).fetchone()
     if row:
         artist_id, image_path = row['id'], row['image_path']
@@ -220,12 +260,13 @@ def _ensure_artist(conn, dz_id, name, image):
         artist_id, image_path = _new_id(conn, 'artists'), None
         conn.execute('INSERT INTO artists (id, name, deezer_id) VALUES (?, ?, ?)', [artist_id, name, int(dz_id)])
     if image and not image_path:
-        _write_file(os.path.join(ARTISTS_DIR, f'{artist_id}.jpg'), image)
+        written.append(os.path.join(ARTISTS_DIR, f'{artist_id}.jpg'))
+        _write_file(written[-1], image)
         conn.execute('UPDATE artists SET image_path = ? WHERE id = ?', [f'artists/{artist_id}.jpg', artist_id])
     return artist_id
 
 
-def _ensure_album(conn, album, cover):
+def _ensure_album(conn, album, cover, written):
     row = conn.execute('SELECT id, cover_path FROM albums WHERE deezer_id = ?', [int(album['id'])]).fetchone()
     if row:
         album_id, cover_path = row['id'], row['cover_path']
@@ -239,7 +280,8 @@ def _ensure_album(conn, album, cover):
                      [album_id, album['title'], release_date[:4], release_date, kind, album.get('nb_tracks'),
                       album.get('cover_xl'), int(album['id']), album.get('upc'), album.get('label')])
     if cover and not cover_path:
-        _write_file(os.path.join(COVERS_DIR, f'{album_id}.jpg'), cover)
+        written.append(os.path.join(COVERS_DIR, f'{album_id}.jpg'))
+        _write_file(written[-1], cover)
         conn.execute('UPDATE albums SET cover_path = ? WHERE id = ?', [f'covers/{album_id}.jpg', album_id])
     return album_id
 
@@ -276,6 +318,8 @@ def lib_publish(card, album, audio, extras):
     with LIB_LOCK:
         conn = lib_connect()
         song_dir = None
+        # Images written inside the transaction; a rollback deletes them too.
+        written = []
         try:
             conn.execute('BEGIN IMMEDIATE')
             existing = conn.execute('SELECT song_id FROM song_isrcs WHERE isrc = ?', [card['isrc']]).fetchone() \
@@ -286,8 +330,8 @@ def lib_publish(card, album, audio, extras):
                 raise Duplicate(existing['song_id'])
             artist_ids = []
             for dz_id, name, role in card['artists']:
-                artist_ids.append((_ensure_artist(conn, dz_id, name, extras['artist_images'].get(dz_id)), role))
-            album_id = _ensure_album(conn, album, extras.get('cover'))
+                artist_ids.append((_ensure_artist(conn, dz_id, name, extras['artist_images'].get(dz_id), written), role))
+            album_id = _ensure_album(conn, album, extras.get('cover'), written)
             album_artist_dz = (album.get('artist') or {}).get('id') or card['artists'][0][0]
             album_artist = conn.execute('SELECT id FROM artists WHERE deezer_id = ?', [int(album_artist_dz)]).fetchone()
             if album_artist:
@@ -333,6 +377,12 @@ def lib_publish(card, album, audio, extras):
             conn.rollback()
             if song_dir and os.path.isdir(song_dir):
                 shutil.rmtree(song_dir, ignore_errors=True)
+            for path in written:
+                for leftover in (path, f'{path}.part'):
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        pass
             raise
         finally:
             conn.close()

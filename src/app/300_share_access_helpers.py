@@ -598,63 +598,39 @@ def _browse_tree_stats(folder, all_subfolders, direct_sizes, direct_file_counts,
     children_map = {}
     for sf in all_subfolders:
         children_map.setdefault(sf.parent_id, []).append(sf.id)
-    folder_sizes = {}
-    def calc_browse_size(fld_id):
-        if fld_id in folder_sizes:
-            return folder_sizes[fld_id]
-        total = direct_sizes.get(fld_id, 0)
-        for child_id in children_map.get(fld_id, []):
-            total += calc_browse_size(child_id)
-        folder_sizes[fld_id] = total
-        return total
-    for sf in all_subfolders:
-        calc_browse_size(sf.id)
-    calc_browse_size(folder.id)
+    # AUDIT FIX: iterative post-order (children before parents); the memoised
+    # recursion hit RecursionError on ~1000-deep trees.
+    order, seen = [], set()
+    for root_id in [sf.id for sf in all_subfolders] + [folder.id]:
+        stack = [(root_id, False)]
+        while stack:
+            fld_id, expanded = stack.pop()
+            if expanded:
+                order.append(fld_id)
+                continue
+            if fld_id in seen:
+                continue
+            seen.add(fld_id)
+            stack.append((fld_id, True))
+            stack.extend((child_id, False) for child_id in children_map.get(fld_id, []))
 
-    # Recursive E2E and file counts (matching dashboard /files/list logic)
+    # Recursive sizes, E2E and file counts (matching dashboard /files/list logic)
+    folder_sizes = {}
     browse_e2e_counts = {}
     browse_file_counts = {}
-    def calc_browse_e2e(fld_id):
-        if fld_id in browse_e2e_counts:
-            return browse_e2e_counts[fld_id]
-        total = direct_e2e.get(fld_id, 0)
-        for child_id in children_map.get(fld_id, []):
-            total += calc_browse_e2e(child_id)
-        browse_e2e_counts[fld_id] = total
-        return total
-    def calc_browse_file_count(fld_id):
-        if fld_id in browse_file_counts:
-            return browse_file_counts[fld_id]
-        total = direct_file_counts.get(fld_id, 0)
-        for child_id in children_map.get(fld_id, []):
-            total += calc_browse_file_count(child_id)
-        browse_file_counts[fld_id] = total
-        return total
-    for sf in all_subfolders:
-        calc_browse_e2e(sf.id)
-        calc_browse_file_count(sf.id)
-    calc_browse_e2e(folder.id)
-    calc_browse_file_count(folder.id)
+    for fld_id in order:
+        kids = children_map.get(fld_id, [])
+        folder_sizes[fld_id] = direct_sizes.get(fld_id, 0) + sum(folder_sizes.get(c, 0) for c in kids)
+        browse_e2e_counts[fld_id] = direct_e2e.get(fld_id, 0) + sum(browse_e2e_counts.get(c, 0) for c in kids)
+        browse_file_counts[fld_id] = direct_file_counts.get(fld_id, 0) + sum(browse_file_counts.get(c, 0) for c in kids)
 
     # Mixed E2E detection (matching dashboard logic)
     browse_folder_e2e_flag = {sf.id: (sf.is_e2e is True) for sf in all_subfolders}
     browse_folder_e2e_flag[folder.id] = folder.is_e2e is True
     browse_has_mixed = {}
-    def calc_browse_has_mixed(fld_id):
-        if fld_id in browse_has_mixed:
-            return browse_has_mixed[fld_id]
+    for fld_id in order:
         parent_e2e = browse_folder_e2e_flag.get(fld_id, True)
-        mixed = False
-        for child_id in children_map.get(fld_id, []):
-            if browse_folder_e2e_flag.get(child_id, True) != parent_e2e:
-                mixed = True
-                break
-            if calc_browse_has_mixed(child_id):
-                mixed = True
-                break
-        browse_has_mixed[fld_id] = mixed
-        return mixed
-    for sf in all_subfolders:
-        calc_browse_has_mixed(sf.id)
-    calc_browse_has_mixed(folder.id)
+        browse_has_mixed[fld_id] = any(
+            browse_folder_e2e_flag.get(c, True) != parent_e2e or browse_has_mixed.get(c, False)
+            for c in children_map.get(fld_id, []))
     return folder_sizes, browse_e2e_counts, browse_file_counts, browse_has_mixed

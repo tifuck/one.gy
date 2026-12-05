@@ -413,7 +413,7 @@ def run(page, bridge, other, local, backup_src, username, password):
     shot(page, bridge, 'sync-up-to-date')
     tab(page, 'Transfers')
     page.get_by_role('tab', name='Completed').click()
-    page.wait_for_selector('td:has-text("c.bin")')
+    page.wait_for_selector('.dk-tr-row:has-text("c.bin")')
     shot(page, bridge, 'transfers-completed')
 
     # 3. Changes on one.gy (like the website) follow locally.
@@ -426,7 +426,7 @@ def run(page, bridge, other, local, backup_src, username, password):
          and read(os.path.join(local, 'a-renamed.txt')) == b'alpha' and read(os.path.join(local, 'a.txt')) is None
          and os.path.isdir(os.path.join(local, 'webdir')) and read(os.path.join(local, 'docs', 'b.txt')) is None)
     log('one.gy -> local: upload, rename, new folder, trash verified')
-    page.wait_for_selector('td:has-text("web.txt")')
+    page.wait_for_selector('.dk-tr-row:has-text("web.txt")')
     shot(page, bridge, 'transfers-after-web-changes')
 
     # Engine restart: the supervisor brings it back and the UI recovers.

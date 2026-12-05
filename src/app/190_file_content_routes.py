@@ -95,6 +95,14 @@ def _audio_preview_busy():
     return resp
 
 
+def _quota_lock_busy():
+    print('[FILE] Timed out waiting for the per-user quota lock; failing closed with 503')
+    resp = jsonify({'error': 'STORAGE BUSY. PLEASE RETRY SHORTLY.'})
+    resp.status_code = 503
+    resp.headers['Retry-After'] = '30'
+    return resp
+
+
 @app.route('/file/<file_id>/preview')
 @limiter.limit(download_rate_limit)
 def file_preview(file_id):
@@ -337,11 +345,14 @@ def file_create_blank():
     # bounded by MAX_BLANK_FILE_BYTES, so holding it here cannot stall a worker
     # the way holding it across a multi-GB transfer would.
     # Lock order note: this route never takes the per-file rewrite lock.
-    quota_lock = _acquire_user_quota_lock(user.id)
+    quota_lock = None
     lifecycle_lock = None
     committed = False
-    _refresh_quota_snapshot()
     try:
+        quota_lock = _acquire_user_quota_lock(user.id, timeout=_UPLOAD_QUOTA_FLOCK_WAIT_SECONDS)
+        if quota_lock is None:
+            return _quota_lock_busy()
+        _refresh_quota_snapshot()
         # Storage quota check (blank files are tiny but still check)
         if not user.has_storage_available(1):
             return jsonify({'error': f'STORAGE LIMIT EXCEEDED. YOU HAVE {user.get_storage_remaining_gb():.2f}GB REMAINING.'}), 413
@@ -578,6 +589,13 @@ def file_save_content(file_id):
     # it -- making this parser cap effective for both the multipart (E2EE) and
     # raw (Fernet) request bodies.
     _set_request_upload_cap(MAX_EDIT_SIZE)
+    # AUDIT FIX: read the raw Fernet body before taking the locks below, so a
+    # slow sender cannot hold them; get_data() caches it for _save_content_fernet.
+    if not file.is_e2e_encrypted:
+        try:
+            request.get_data()
+        except RequestEntityTooLarge:
+            return jsonify({'error': 'FILE TOO LARGE TO SAVE (5 MB LIMIT)'}), 413
 
     # Check storage quota for registered users before accepting edited content.
     # This prevents users from growing files beyond their storage limit via repeated edits.
@@ -600,12 +618,16 @@ def file_save_content(file_id):
     # and taking them in opposite orders would deadlock two requests touching
     # the same file+user. Canonical order across the whole app:
     # rewrite-lock -> quota-lock.
-    _rewrite_lock = _acquire_file_rewrite_lock(file.id)
-    if registered_owner:
-        quota_lock = _acquire_user_quota_lock(registered_owner.id)
-        _refresh_quota_snapshot()
+    _rewrite_lock = None
     work_dirs = []
     try:
+        _rewrite_lock = _acquire_file_rewrite_lock(file.id)
+        if registered_owner:
+            quota_lock = _acquire_user_quota_lock(
+                registered_owner.id, timeout=_UPLOAD_QUOTA_FLOCK_WAIT_SECONDS)
+            if quota_lock is None:
+                return _quota_lock_busy()
+            _refresh_quota_snapshot()
         # AUDIT FIX M4 (TOCTOU vs concurrent trash/delete): the resolution and
         # trashed check above ran BEFORE the rewrite/quota locks, so a
         # lifecycle-lock holder (delete_user_file, permanent_delete_file,
@@ -759,48 +781,56 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
     encrypted_hash = _sha256_file(temp_path)
 
     # Stage the new file alongside the original (preserves original until DB commit succeeds)
-    storage.store_file_staged(file.filename, temp_path)
+    version = None
+    try:
+        storage.store_file_staged(file.filename, temp_path)
 
-    # Check quota: reject if the size increase would exceed the user's storage limit
-    if registered_owner:
-        size_delta = encrypted_size - _quota_bytes_for_file(file)
-        if size_delta > 0 and not registered_owner.has_storage_available(size_delta):
-            storage.rollback_staged_file(file.filename)
-            return jsonify({'error': f'Storage limit exceeded. You have {registered_owner.get_storage_remaining_gb():.2f}GB remaining.'}), 413
+        # Check quota: reject if the size increase would exceed the user's storage limit
+        if registered_owner:
+            size_delta = encrypted_size - _quota_bytes_for_file(file)
+            if size_delta > 0 and not registered_owner.has_storage_available(size_delta):
+                storage.rollback_staged_file(file.filename)
+                return jsonify({'error': f'Storage limit exceeded. You have {registered_owner.get_storage_remaining_gb():.2f}GB remaining.'}), 413
 
-    # The version keeps the old file key, so it stays decryptable after the rotation below.
-    version = _snapshot_file_version(file, encrypted_size)
-    file.size = encrypted_size
-    file.disk_size = encrypted_size
-    file.content_hash = encrypted_hash
-    file.payload_checksum = encrypted_hash
-    file.encrypted_file_key = encrypted_file_key
-    file.file_key_nonce = file_key_nonce
-    if registered_owner:
-        # New content under a new key: the sync meta is stale and undecryptable.
-        file.content_version = int(file.content_version or 1) + 1
-        file.encrypted_meta = None
-        file.meta_nonce = None
+        # The version keeps the old file key, so it stays decryptable after the rotation below.
+        version = _snapshot_file_version(file, encrypted_size)
+        file.size = encrypted_size
+        file.disk_size = encrypted_size
+        file.content_hash = encrypted_hash
+        file.payload_checksum = encrypted_hash
+        file.encrypted_file_key = encrypted_file_key
+        file.file_key_nonce = file_key_nonce
+        if registered_owner:
+            # New content under a new key: the sync meta is stale and undecryptable.
+            file.content_version = int(file.content_version or 1) + 1
+            file.encrypted_meta = None
+            file.meta_nonce = None
 
-    # Preserve file_key_salt for passphrase-wrapped keys (guest E2E uploads)
-    file_key_salt = request.form.get('file_key_salt')
-    if file_key_salt:
-        file.file_key_salt = file_key_salt
+        # Preserve file_key_salt for passphrase-wrapped keys (guest E2E uploads)
+        file_key_salt = request.form.get('file_key_salt')
+        if file_key_salt:
+            file.file_key_salt = file_key_salt
 
-    # Update encrypted filename (new file key requires re-encrypted name)
-    if new_enc_name and new_name_nonce:
-        file.encrypted_name = new_enc_name
-        file.name_nonce = new_name_nonce
+        # Update encrypted filename (new file key requires re-encrypted name)
+        if new_enc_name and new_name_nonce:
+            file.encrypted_name = new_enc_name
+            file.name_nonce = new_name_nonce
 
-    if new_link_key and new_link_nonce:
-        file.link_encrypted_file_key = new_link_key
-        file.link_file_key_nonce = new_link_nonce
-        file.is_link_shared = True
+        if new_link_key and new_link_nonce:
+            file.link_encrypted_file_key = new_link_key
+            file.link_file_key_nonce = new_link_nonce
+            file.is_link_shared = True
 
-    if new_folder_link_key and new_folder_link_nonce:
-        file.folder_link_encrypted_file_key = new_folder_link_key
-        file.folder_link_file_key_nonce = new_folder_link_nonce
-        file.is_link_shared = True
+        if new_folder_link_key and new_folder_link_nonce:
+            file.folder_link_encrypted_file_key = new_folder_link_key
+            file.folder_link_file_key_nonce = new_folder_link_nonce
+            file.is_link_shared = True
+    except Exception:
+        # AUDIT FIX: see _save_content_fernet -- no orphaned staged payload/version.
+        db.session.rollback()
+        storage.rollback_staged_file(_m4_staged_name)
+        _file_version_discard(version)
+        raise
 
     # Save updated E2E encrypted thumbnail if provided
     save_enc_thumb = request.files.get('encrypted_thumbnail')
@@ -922,42 +952,45 @@ def _save_content_fernet(file, file_id, registered_owner, _m4_staged_name, work_
     encrypted_disk_size = os.path.getsize(temp_encrypted_path)
 
     # Stage the new file alongside the original (preserves original until DB commit succeeds)
-    storage.store_file_staged(file.filename, temp_encrypted_path)
-
-    # Check quota: reject if the size increase would exceed the user's storage limit
-    if registered_owner:
-        size_delta = encrypted_disk_size - _quota_bytes_for_file(file)
-        if size_delta > 0 and not registered_owner.has_storage_available(size_delta):
-            storage.rollback_staged_file(file.filename)
-            return jsonify({'error': f'Storage limit exceeded. You have {registered_owner.get_storage_remaining_gb():.2f}GB remaining.'}), 413
-
-    version = _snapshot_file_version(file, encrypted_disk_size)
-    # Update file size
-    file.size = plain_size
-    file.disk_size = encrypted_disk_size
-    file.content_hash = content_hash
-    file.payload_checksum = payload_checksum
-    if registered_owner:
-        file.content_version = int(file.content_version or 1) + 1
-
-    # Mark thumbnail as cleared (disk deletion deferred to after commit)
-    file.has_thumbnail = False
-    _prep_err = _prepare_staged_rewrite_commit(file, {
-        'file_id': file.id,
-        'size': plain_size,
-        'disk_size': encrypted_disk_size,
-        'content_hash': content_hash,
-        'payload_checksum': payload_checksum,
-    })
-    if _prep_err:
-        db.session.rollback()
-        _file_version_discard(version)
-        return _prep_err
+    version = None
     try:
+        storage.store_file_staged(file.filename, temp_encrypted_path)
+
+        # Check quota: reject if the size increase would exceed the user's storage limit
+        if registered_owner:
+            size_delta = encrypted_disk_size - _quota_bytes_for_file(file)
+            if size_delta > 0 and not registered_owner.has_storage_available(size_delta):
+                storage.rollback_staged_file(file.filename)
+                return jsonify({'error': f'Storage limit exceeded. You have {registered_owner.get_storage_remaining_gb():.2f}GB remaining.'}), 413
+
+        version = _snapshot_file_version(file, encrypted_disk_size)
+        # Update file size
+        file.size = plain_size
+        file.disk_size = encrypted_disk_size
+        file.content_hash = content_hash
+        file.payload_checksum = payload_checksum
+        if registered_owner:
+            file.content_version = int(file.content_version or 1) + 1
+
+        # Mark thumbnail as cleared (disk deletion deferred to after commit)
+        file.has_thumbnail = False
+        _prep_err = _prepare_staged_rewrite_commit(file, {
+            'file_id': file.id,
+            'size': plain_size,
+            'disk_size': encrypted_disk_size,
+            'content_hash': content_hash,
+            'payload_checksum': payload_checksum,
+        })
+        if _prep_err:
+            db.session.rollback()
+            _file_version_discard(version)
+            return _prep_err
         db.session.commit()
     except Exception:
+        # AUDIT FIX: anything failing between staging and the commit drops the
+        # staged payload and the version link instead of orphaning them.
         db.session.rollback()
-        storage.rollback_staged_file(file.filename)
+        storage.rollback_staged_file(_m4_staged_name)
         _file_version_discard(version)
         raise
 

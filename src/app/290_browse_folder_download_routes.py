@@ -40,7 +40,14 @@ def browse_folder_download_file(share_token, file_id, filename=None):
             subtitle='THIS FILE HAS PASSED ITS EXPIRATION DATE',
             detail='EXPIRED FILES ARE AUTOMATICALLY DELETED FOR SECURITY'), 404
 
-    file_path = storage.get_file_path(file.filename)
+    try:
+        file_path = storage.get_file_path(file.filename)
+    except OSError as e:
+        print(f'[ERROR] [BROWSE DOWNLOAD] Payload unreadable for {file.id}: {e}')
+        return render_template('notfound.html',
+            title='FILE UNAVAILABLE',
+            subtitle='THE FILE DATA COULD NOT BE READ ON THE SERVER',
+            detail='PLEASE TRY AGAIN LATER'), 503
     if not file_path or not os.path.exists(file_path):
         abort(404)
     

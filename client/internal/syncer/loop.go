@@ -130,7 +130,7 @@ func (r *Runner) Run(ctx context.Context) {
 				w = nil
 			}
 		}
-		cfg := parseConfig(row.Config)
+		cfg, _ := parseConfig(row.Config) // unreadable: Pass stalls the sync, the defaults only schedule it
 		run, next := r.due(time.Now(), cfg, lastPass)
 		r.mu.Lock()
 		forced, holdUntil := r.forced, r.failHold

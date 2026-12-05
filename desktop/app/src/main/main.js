@@ -28,6 +28,8 @@ const IDLE_CHECK_MS = 30 * 1000;
 const SITE_DECIDE_MAX_MS = 8000; // load the site anyway when the engine says nothing
 const RESUME_PANELS = new Set(['syncs', 'transfers', 'issues', 'settings', ...SETTINGS_SCREENS]); // also what the tray popover may open
 const MAX_PAUSE_MS = 24 * 60 * 60 * 1000;
+const RESUME_RETRY_MIN_MS = 5 * 1000; // a failed resume at the end of a timed pause retries after this, doubling
+const RESUME_RETRY_MAX_MS = 5 * 60 * 1000;
 const RESIGN_EVERY_MS = 30 * 1000; // device mode: sign a site view that lost its session in again, at most this often
 const UPDATE_IDLE_S = 20 * 60; // a ready update restarts a visible window after this long without input
 // Wayland gives apps no system idle time (always 0, XWayland too), so there the
@@ -397,8 +399,9 @@ function start() {
     }
     setPausedUntil(ms ? Date.now() + ms : null);
   };
-  // timed: the end of a timed pause (no dialog; retried on the next engine connect).
-  const resumeAll = async (timed = false) => {
+  // timed: the end of a timed pause (no dialog; retried with backoff, and on
+  // the next engine connect, until it works or the user resumes or pauses).
+  const resumeAll = async (timed = false, retryMs = RESUME_RETRY_MIN_MS) => {
     clearTimeout(state.pauseTimer);
     try {
       await engine.call('syncs.resume', {});
@@ -407,6 +410,8 @@ function start() {
       if (!timed) {
         dialog.showErrorBox('Could not resume syncing', err.message);
         setPausedUntil(state.pausedUntil);
+      } else {
+        state.pauseTimer = setTimeout(() => resumeAll(true, Math.min(retryMs * 2, RESUME_RETRY_MAX_MS)), retryMs);
       }
       return;
     }

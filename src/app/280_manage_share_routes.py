@@ -126,14 +126,19 @@ def manage_post(token):
             abort(404)
 
         expires = request.form.get('expires')
+        if expires and expires not in ('never', '30m', '6h', '1d', '3d', '7d'):
+            return jsonify({'error': 'INVALID EXPIRATION'}), 400
         # An expiry would let cleanup delete a file of a read-only backup.
         if expires and expires != 'never' and _backup_read_only(file.folder_id):
             return _backup_read_only_error()
         # AUDIT FIX (B5): so would a download limit (deleted when reached).
         try:
-            _sets_max_dl = int(request.form.get('max_downloads') or 0) > 0
+            _max_dl_value = int(request.form.get('max_downloads') or 0)
         except (ValueError, TypeError):
-            _sets_max_dl = False
+            _max_dl_value = -1
+        if _max_dl_value < 0:
+            return jsonify({'error': 'INVALID DOWNLOAD LIMIT'}), 400
+        _sets_max_dl = _max_dl_value > 0
         if _sets_max_dl and _backup_read_only(file.folder_id):
             return _backup_read_only_error()
 
@@ -185,8 +190,8 @@ def manage_post(token):
                 # INTEGER column -- an arbitrarily large int (e.g. 10**15)
                 # passed the old `> 0` check and made the COMMIT fail with a
                 # MySQL out-of-range error -> 500 after partial mutation.
-                # Values beyond 1e6 are clamped; negatives stay ignored (same
-                # as before) and 0 still means "unlimited".
+                # Values beyond 1e6 are clamped; negatives are rejected above
+                # and 0 still means "unlimited".
                 if max_dl > 0:
                     file.max_downloads = min(max_dl, 1000000)
                 elif max_dl == 0:

@@ -11,7 +11,6 @@ class _StorageManagerInit:
     # + reset_failed_replication_state() re-activates it.
     DEFERRED_DELETE_MAX_RETRIES = 50
     LOCAL_PURGE_MIN_VERIFIED_REMOTE_COPIES = 2
-    SIZE_ONLY_READ_WARN_COOLDOWN_SECONDS = 300
     # AUDIT FIX (single-copy residency was invisible): store_file*() returns as
     # soon as the LOCAL write lands and merely marks remotes 'pending';
     # _active_node_ids skips offline/error nodes with no time bound; and
@@ -50,8 +49,6 @@ class _StorageManagerInit:
         # closes the same-process check/acquire race and owns the descriptors.
         self._inflight_writes = {}
         self._inflight_lock = threading.Lock()
-        self._size_only_read_warnings = {}
-        self._size_only_read_warnings_lock = threading.Lock()
         # CONCURRENCY FIX F3: guards _disk_usage_cache. The health-check thread
         # wrote this dict under _state_lock while request threads read+wrote it
         # with NO lock — a genuine data race (stale clobber). Dedicated short

@@ -4,9 +4,9 @@
 
   const { _stripAudioExtension, _coverUrl } = mp
 
-  // The bar shows a small cover; fullscreen and chaos mode draw it large.
+  // The bar shows a small cover; fullscreen draws it large.
   function _playerArtSize() {
-    return mp._isFullscreen || mp._chaosMode ? 0 : 96
+    return mp._isFullscreen ? 0 : 96
   }
 
   function _updatePlayerArt(track) {

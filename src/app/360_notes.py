@@ -69,6 +69,20 @@ def _load_notes_json_request(max_content_bytes, error_message):
         return None, None
 
 
+def _notes_body_exceeds_quota(user_id, reclaimed_bytes=0):
+    """AUDIT FIX: reject a note body that cannot fit the remaining quota from its
+    Content-Length, before it is read, parsed and re-encoded. Bodies within the
+    envelope skip the usage SUMs; the locked quota check stays authoritative."""
+    content_length = request.content_length
+    if content_length is None or content_length <= NOTES_JSON_ENVELOPE_MAX_BYTES:
+        return False
+    user = db.session.get(User, user_id)
+    if user is None:
+        return False
+    remaining = max(int(user.storage_limit_gb * 1024 * 1024 * 1024) - user.get_storage_used(), 0)
+    return _request_content_length_exceeds(remaining + int(reclaimed_bytes or 0) + NOTES_JSON_ENVELOPE_MAX_BYTES)
+
+
 def _acquire_pending_note_user_locks(user_ids):
     locks = []
     for user_id in sorted({int(uid) for uid in user_ids if uid is not None}):
@@ -659,10 +673,13 @@ def _notes_get_note_locked(note_id, user_id):
     return resp
 
 @app.route('/notes/api/notes', methods=['POST'])
+@limiter.limit(file_ops_rate_limit)
 @login_required
 def notes_create_note():
     """Create a new note."""
     user_id = session['logged_in_user_id']
+    if _notes_body_exceeds_quota(user_id):
+        return jsonify({'error': 'STORAGE LIMIT EXCEEDED'}), 413
     data, limit_error = _load_notes_json_request(NOTES_NOTE_CONTENT_MAX_BYTES, 'NOTE CONTENT TOO LARGE')
     if limit_error is not None:
         return limit_error
@@ -778,6 +795,7 @@ def notes_create_note():
         _release_user_quota_lock(quota_lock)
 
 @app.route('/notes/api/notes/<string:note_id>', methods=['PUT'])
+@limiter.limit(file_ops_rate_limit)
 @login_required
 def notes_update_note(note_id):
     """Update a note (title, content, move, pin, color)."""
@@ -787,6 +805,8 @@ def notes_update_note(note_id):
         return jsonify({'error': 'NOTE NOT FOUND'}), 404
     if n.is_trashed:
         return jsonify({'error': 'TRASHED NOTES ARE READ ONLY'}), 409
+    if _notes_body_exceeds_quota(user_id, n.size):
+        return jsonify({'error': 'STORAGE LIMIT EXCEEDED'}), 413
     data, limit_error = _load_notes_json_request(NOTES_NOTE_CONTENT_MAX_BYTES, 'NOTE CONTENT TOO LARGE')
     if limit_error is not None:
         return limit_error
@@ -958,21 +978,28 @@ def notes_update_note(note_id):
             try:
                 storage.finalize_staged_note(n.id, staging_id=staging_id)
             except OSError as e:
-                # The commit stands; startup recovery swaps in the staged copy
-                # its .committed marker and .meta describe.
+                # AUDIT FIX: retry once under the note lock; the row already describes
+                # the new content, so a failed swap must never be answered as saved.
                 print(f'[ERROR] [NOTES] Note {n.id} committed version {new_version} but its staged content '
-                      f'could not be swapped in; left for startup recovery: {e}')
-            else:
+                      f'could not be swapped in, retrying once: {e}')
                 try:
-                    repaired = storage.reconcile_note_to_local(n.id, verified_at=datetime.now(timezone.utc))
-                    if repaired:
-                        db.session.commit()
-                except Exception as e:
-                    try:
-                        db.session.rollback()
-                    except Exception:
-                        pass
-                    print(f'[NOTES] Warning: note {n.id} saved locally but replication re-queue failed: {e}')
+                    storage.finalize_staged_note(n.id, staging_id=staging_id)
+                except OSError as e:
+                    # The commit stands; startup recovery swaps in the staged copy
+                    # its .committed marker and .meta describe.
+                    print(f'[ERROR] [NOTES] Note {n.id} staged content swap failed again; left for startup recovery: {e}')
+                    return jsonify({'error': 'NOTE SAVED BUT ITS CONTENT IS PENDING RECOVERY',
+                                    'content_version': new_version}), 500
+            try:
+                repaired = storage.reconcile_note_to_local(n.id, verified_at=datetime.now(timezone.utc))
+                if repaired:
+                    db.session.commit()
+            except Exception as e:
+                try:
+                    db.session.rollback()
+                except Exception:
+                    pass
+                print(f'[NOTES] Warning: note {n.id} saved locally but replication re-queue failed: {e}')
         finally:
             _release_lifecycle_lock(lifecycle_lock)
             _release_user_quota_lock(quota_lock)

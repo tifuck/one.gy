@@ -5,14 +5,42 @@ def db_upgrade():
     _run_schema_upgrades()
     _run_post_schema_data_migrations()
 
+def _startup_maintenance_live_service_reason():
+    """Why the service looks live (None if it does not). A running worker holds
+    the scheduler flock until it exits; a fresh lease heartbeat covers a
+    service run from another checkout of the same database."""
+    try:
+        with open(_SCHEDULER_LOCK_PATH, 'a') as lock_fd:
+            fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 'a running worker holds the scheduler lock'
+    except OSError:
+        pass
+    row = db.session.get(AppSetting, _SCHEDULER_LEASE_KEY)
+    try:
+        heartbeat = float(row.value.rsplit(':', 1)[1]) if row and row.value else 0
+    except (IndexError, ValueError):
+        heartbeat = 0
+    age = time.time() - heartbeat
+    if age < SCHEDULER_LEASE_TIMEOUT:
+        return f'the scheduler lease heartbeat is {int(age)}s old'
+    return None
+
+
 @app.cli.command('startup-maintenance')
+@click.option('--force', is_flag=True, help='Run even if the service looks live (start.sh passes it: the service is stopped at boot).')
 @with_appcontext
-def startup_maintenance():
+def startup_maintenance(force):
     """Run non-schema startup maintenance exactly once before the app starts serving."""
     if not _can_run_startup_maintenance():
         raise click.ClickException(
             f'Schema not initialized yet for {redact_database_uri()} -- run `flask --app app db-upgrade` first'
         )
+    # AUDIT FIX E4: run live, this discards in-flight .new rewrites and
+    # prepared-download states.
+    reason = None if force else _startup_maintenance_live_service_reason()
+    if reason:
+        raise click.ClickException(f'The service looks live ({reason}); stop it first or pass --force')
     _run_startup_maintenance()
 
 # BUG FIX M1: known FK relations to re-validate after a copy that ran with
@@ -675,6 +703,15 @@ def cleanup_local_staged_files():
             if generation_changed:
                 print(f'[CLEANUP] Skipping staged file purge for {fid}: payload generation changed after remote verification')
                 continue
+            # AUDIT FIX (C5): re-check under the lock that the verified remotes
+            # still exist on enabled, non-draining nodes (remove_node race).
+            if not storage._purge_remotes_still_held(required_verified_copies, FileReplica.query.filter(
+                    FileReplica.file_id == fid,
+                    FileReplica.node_id.in_(matching_node_ids),
+                    FileReplica.status == 'synced',
+            ), local_checksum):
+                print(f'[CLEANUP] Skipping staged file purge for {fid}: remote copies changed after verification')
+                continue
             storage._local_backend.delete('files', filename)
             removed_files += 1
             bytes_freed += size
@@ -743,6 +780,14 @@ def cleanup_local_staged_files():
             if generation_changed:
                 print(f'[CLEANUP] Skipping staged note purge for {note_id}: content generation changed after remote verification')
                 continue
+            if not storage._purge_remotes_still_held(required_verified_copies, NoteReplica.query.filter(
+                    NoteReplica.note_id == note_id,
+                    NoteReplica.node_id.in_(matching_node_ids),
+                    NoteReplica.status == 'synced',
+                    NoteReplica.synced_version == expected_version,
+            ), local_checksum):
+                print(f'[CLEANUP] Skipping staged note purge for {note_id}: remote copies changed after verification')
+                continue
             storage._local_backend.delete('notes', note_id)
             removed_notes += 1
         except Exception as e:
@@ -806,6 +851,14 @@ def cleanup_local_staged_files():
                 )
                 if generation_changed:
                     print(f'[CLEANUP] Skipping staged thumbnail purge for {thumb_id}: thumbnail changed after remote verification')
+                    continue
+                if not storage._purge_remotes_still_held(required_verified_copies, ThumbnailReplica.query.filter(
+                        ThumbnailReplica.file_id == fid,
+                        ThumbnailReplica.thumb_type == thumb_type,
+                        ThumbnailReplica.node_id.in_(matching_node_ids),
+                        ThumbnailReplica.status == 'synced',
+                ), local_checksum):
+                    print(f'[CLEANUP] Skipping staged thumbnail purge for {thumb_id}: remote copies changed after verification')
                     continue
                 storage._local_backend.delete('thumbnails', thumb_id)
                 removed_thumbs += 1

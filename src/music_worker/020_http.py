@@ -17,6 +17,9 @@ from app import fernet, MusicProxy
 MAX_PAUSE_S = 6 * 3600
 # Slowest a back-off may make a source: a quarter of its normal rate.
 MAX_SLOW = 4.0
+# Failures in a row (network, 5xx) after which a source is paused like a rate
+# limit: an outage then parks jobs instead of costing each one an attempt.
+SOURCE_TRIP_FAILS = 5
 
 
 class SourcePaused(Exception):
@@ -54,6 +57,7 @@ class Source:
         self.errors = 0
         self.last_error = None
         self.dirty = False
+        self.fails = 0
 
     def _roll_day(self):
         today = now().date()
@@ -92,6 +96,7 @@ class Source:
                 self.clean_since = t
             if self.slow == 1.0:
                 self.strikes = 0
+            self.fails = 0
 
     def penalize(self, reason, retry_after=None, label=''):
         with self.lock:
@@ -112,6 +117,17 @@ class Source:
             self.errors += 1
             self.last_error = str(reason)[:300]
             self.dirty = True
+
+    def fail(self, reason, label=''):
+        """A failure that may be the source's rather than the request's. From
+        SOURCE_TRIP_FAILS in a row on, each one pauses the source (SourcePaused)
+        until a success resets the count."""
+        with self.lock:
+            self.fails += 1
+            fails = self.fails
+        if fails >= SOURCE_TRIP_FAILS:
+            self.penalize(f'{fails} failures in a row, last: {str(reason)[:120]}', label=label)
+        self.note_error(reason)
 
 
 # name: (requests per second, jitter, daily cap setting) for each egress.
@@ -351,7 +367,7 @@ def http_get(source, url, params=None, as_json=True, allow_404=False, timeout=30
             if attempt < 2:
                 STOP.wait(2 ** attempt)
                 continue
-            src.note_error(e)
+            src.fail(e, egress.label)
             raise SourceError(f'{source}: {e}')
         try:
             if egress.proxy:
@@ -372,6 +388,9 @@ def http_get(source, url, params=None, as_json=True, allow_404=False, timeout=30
             if code >= 500 and attempt < 2:
                 STOP.wait(2 ** attempt)
                 continue
+            if code >= 500:
+                src.fail(f'HTTP {code}', egress.label)
+                raise SourceError(f'{source}: HTTP {code} for {url[:120]}')
             if code >= 400:
                 src.note_error(f'HTTP {code}')
                 raise SourceError(f'{source}: HTTP {code} for {url[:120]}')

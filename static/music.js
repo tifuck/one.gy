@@ -51,7 +51,7 @@
   function coverUrl (p, size) { if (!p) return ''; var id = String(p).replace('covers/', '').replace('artists/', '').replace('.jpg', ''); return '/music/cover/' + encodeURIComponent(id) + (size ? '?s=' + size : '') }
   // eager: the page's main image (hero art), fetched first instead of lazily
   function cover (p, cls, size, eager) {
-    if (p) return '<img class="' + (cls || '') + '" src="' + esc(coverUrl(p, size)) + '" alt=""' + (eager ? ' fetchpriority="high"' : ' loading="lazy"') + '>'
+    if (p) return '<img class="' + (cls || '') + '" src="' + esc(coverUrl(p, size)) + '" alt=""' + (eager ? ' fetchpriority="high"' : ' loading="lazy" decoding="async"') + '>'
     return '<span class="mu-art-ph ' + (cls || '') + '">' + ICON_NOTE + '</span>'
   }
   function artistNames (arts, feat) {

@@ -7,10 +7,16 @@ def touch_folder(folder_id):
     Silently does nothing if folder_id is None or folder not found."""
     if not folder_id:
         return
+    from sqlalchemy.exc import SQLAlchemyError
     try:
-        folder = db.session.get(Folder, int(folder_id))
+        # AUDIT FIX E6: no autoflush, so a pending INSERT's IntegrityError
+        # surfaces at the caller's commit; DB errors are never swallowed here.
+        with db.session.no_autoflush:
+            folder = db.session.get(Folder, int(folder_id))
         if folder:
             folder.updated_at = datetime.now(timezone.utc)
+    except SQLAlchemyError:
+        raise
     except Exception as e:
         print(f'[FOLDER] Failed to update timestamp for folder {folder_id}: {e}')
 

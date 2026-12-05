@@ -66,7 +66,12 @@ func (fingerprint) Prove(ctx context.Context, _ string, _ []byte, _ uint64) ([]b
 		return nil, err
 	}
 	defer conn.Close()
-	if err := conn.AddMatchSignal(dbus.WithMatchObjectPath(dev.Path()), dbus.WithMatchInterface(fprintDevice),
+	// AUDIT FIX: only fprintd's own signals count (any local process can emit one).
+	var owner string
+	if err := conn.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", 0, fprintBus).Store(&owner); err != nil {
+		return nil, ErrUnavailable
+	}
+	if err := conn.AddMatchSignal(dbus.WithMatchSender(owner), dbus.WithMatchObjectPath(dev.Path()), dbus.WithMatchInterface(fprintDevice),
 		dbus.WithMatchMember("VerifyStatus")); err != nil {
 		return nil, err
 	}
@@ -85,7 +90,7 @@ func (fingerprint) Prove(ctx context.Context, _ string, _ []byte, _ uint64) ([]b
 		case <-ctx.Done():
 			return nil, ErrCancelled
 		case s := <-signals:
-			if s == nil || s.Name != fprintDevice+".VerifyStatus" || len(s.Body) < 2 {
+			if s == nil || s.Sender != owner || s.Path != dev.Path() || s.Name != fprintDevice+".VerifyStatus" || len(s.Body) < 2 {
 				continue
 			}
 			result, _ := s.Body[0].(string)

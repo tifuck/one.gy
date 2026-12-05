@@ -335,6 +335,16 @@ def _mark_thumbnail_failed(file_id, content_key):
         print(f'[THUMBNAIL] Could not record failed render for {file_id}: {e}')
 
 
+def _thumbnail_error_is_permanent(e):
+    """Decode/format failures (PIL, codecs, ffmpeg timeout) earn a failure
+    marker; transient ones (DB, storage I/O with an errno, replica rollback) do
+    not, so the next view retries. PIL raises errno-less OSErrors."""
+    from cryptography.fernet import InvalidToken
+    if isinstance(e, (InvalidToken, ValueError, SyntaxError, EOFError, subprocess.TimeoutExpired)):
+        return True
+    return isinstance(e, OSError) and e.errno is None
+
+
 _THUMBNAIL_BG_PENDING = set()
 _THUMBNAIL_BG_LOCK = threading.Lock()
 # Counts both queued and currently running background renders in this worker.
@@ -835,7 +845,8 @@ def _generate_thumbnail_locked(file_record):
         
     except Exception as e:
         print(f'[THUMBNAIL] Error generating thumbnail for {safe_name}: {e}')
-        _mark_thumbnail_failed(file_id, content_key)
+        if _thumbnail_error_is_permanent(e):
+            _mark_thumbnail_failed(file_id, content_key)
         try:
             db.session.rollback()
         except Exception:

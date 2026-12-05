@@ -59,7 +59,6 @@ def _quick_unlock_sign_in(user):
     _mint_session_sid()
     session.permanent = True
     session['just_logged_in'] = True
-    user.login_count = (user.login_count or 0) + 1
 
 
 @app.route('/account/quick-unlock', methods=['POST'])
@@ -140,9 +139,13 @@ def quick_unlock_unlock(unlock_id):
     share = row.share
     signed_in = current is None
     if signed_in:
+        user.login_count = (user.login_count or 0) + 1
+    # Committed before the session is written (as /login does): a failed commit
+    # must not leave a signed-in cookie behind its 500.
+    db.session.commit()
+    if signed_in:
         _quick_unlock_sign_in(user)
         print(f'[AUTH] User signed in with quick unlock ({method}): {user.username}')
-    db.session.commit()
     return jsonify({'share': share, 'signed_in': signed_in, 'redirect': url_for('files')})
 
 

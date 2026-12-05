@@ -3,7 +3,7 @@
 // screenshots: load mock-core.js, then this file, before src/ui/index.html
 // (or src/ui/popover.html: window.onegyTray opens it like the tray does).
 // URL hash flags (comma separated): signed-out (sign-in / setup flow), static
-// (no live ticks), light (light theme), empty (no syncs yet), user=<name> (website user the panel
+// (no live ticks), busy (a sync uploading hundreds of small files, fast), light (light theme), empty (no syncs yet), user=<name> (website user the panel
 // opens for, default alice; user= for none, as when the app opens it),
 // screen=<syncs|transfers|issues|settings|general|account|security|updates|about>.
 (function () {
@@ -13,7 +13,7 @@
     const hit = [...flags].find((f) => f.startsWith(`${name}=`));
     return hit ? decodeURIComponent(hit.slice(name.length + 1)) : dflt;
   };
-  const engine = window.OnegyMock.createMockEngine({ signedIn: !flags.has('signed-out'), empty: flags.has('empty'), platform: 'linux' });
+  const engine = window.OnegyMock.createMockEngine({ signedIn: !flags.has('signed-out'), empty: flags.has('empty'), busy: flags.has('busy'), platform: 'linux' });
   const listeners = new Set();
   const emit = (ev) => listeners.forEach((fn) => fn(ev));
   const ok = (result) => Promise.resolve({ ok: true, result: result === undefined ? null : JSON.parse(JSON.stringify(result)) });
@@ -40,6 +40,7 @@
   window.OnegyStubLog = [];
   engine.onEvent(emit);
   if (!flags.has('static')) setInterval(() => engine.tick(), 1000);
+  if (flags.has('busy')) setInterval(() => engine.churn(), 120);
   // Like engine.subscribe: one status event right away; then the site's openSync().
   setTimeout(() => emit({ type: 'status', data: engine.overall() }), 50);
   setTimeout(() => emit({

@@ -15,11 +15,12 @@ DEVICE_SYSTEM_UNLOCK_SKEW_SECONDS = 300
 
 def _valid_pop_public_key(value):
     """True for a base64 DER SubjectPublicKeyInfo of a P-256 key."""
+    from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     try:
         key = serialization.load_der_public_key(base64.b64decode(value, validate=True))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, UnsupportedAlgorithm):
         return False
     return isinstance(key, ec.EllipticCurvePublicKey) and isinstance(key.curve, ec.SECP256R1)
 
@@ -27,11 +28,12 @@ def _valid_pop_public_key(value):
 def _valid_hello_public_key(value):
     """True for a base64 DER SubjectPublicKeyInfo of an RSA key of 2048 bits or more
     (Windows Hello keys are RSA 2048)."""
+    from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
     try:
         key = serialization.load_der_public_key(base64.b64decode(value, validate=True))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, UnsupportedAlgorithm):
         return False
     return isinstance(key, rsa.RSAPublicKey) and key.key_size >= 2048
 

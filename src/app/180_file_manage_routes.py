@@ -65,6 +65,8 @@ def manage_folder(folder_id):
             folder = Folder.query.filter_by(id=folder_id, user_id=user.id, is_trashed=False).first()
             if not folder:
                 abort(404)
+            if 'expires' in request.form and request.form.get('expires') not in ('never', '30m', '6h', '1d', '3d', '7d'):
+                return jsonify({'error': 'INVALID EXPIRATION'}), 400
             # An expiry would let cleanup trash the backup.
             if request.form.get('expires', 'never') != 'never' and _backup_subtree_read_only(folder.id):
                 return _backup_read_only_error()
@@ -525,10 +527,14 @@ def move_folder(folder_id):
     # each see a legal tree and together commit a parent cycle -- which then hangs
     # every recursive folder walk, including the cleanup scheduler. Serialize all
     # of this user's re-parenting under one lock.
-    name_lock = _acquire_folder_creation_lock(user.id, target_folder_id)
-    lifecycle_lock = _acquire_user_lifecycle_lock(user.id)
-    tree_lock = _acquire_user_folder_tree_lock(user.id)
+    name_lock = lifecycle_lock = tree_lock = None
     try:
+        try:
+            name_lock = _acquire_folder_creation_lock(user.id, target_folder_id)
+        except RuntimeError as e:
+            return _folder_lock_busy_response(user.id, e)
+        lifecycle_lock = _acquire_user_lifecycle_lock(user.id)
+        tree_lock = _acquire_user_folder_tree_lock(user.id)
         db.session.rollback()  # fresh snapshot: see siblings committed while waiting
         folder = Folder.query.filter_by(id=folder_id, user_id=user.id, is_trashed=False).first()
         if not folder:
@@ -982,6 +988,37 @@ def set_folder_password(folder_id):
     _share_pw_clear('folder', folder.id)
     return jsonify({'success': True, 'has_password': folder.password_hash is not None})
 
+def _staged_rewrite_pending(file):
+    """AUDIT FIX: a committed conversion whose payload swap failed leaves .new/.committed
+    until recovery; until then the row's encryption state does not describe the disk."""
+    return any(os.path.exists(storage._local_backend.get_path('files', file.filename + suffix))
+               for suffix in ('.new', '.committed'))
+
+
+def _finalize_staged_conversion(file, action_label):
+    """Swap a committed conversion's staged payload in, retrying once under the
+    caller's rewrite lock. False leaves .new/.committed/.meta for startup recovery."""
+    for attempt in (1, 2):
+        try:
+            storage.finalize_staged_file(file.filename)
+            return True
+        except OSError as e:
+            print(f'[ERROR] [{action_label}] File {file.id} committed but its staged payload swap failed '
+                  f'(attempt {attempt}): {e}')
+    return False
+
+
+_CONVERSION_PENDING_ERROR = 'CONVERSION SAVED BUT ITS CONTENT IS PENDING RECOVERY. TRY AGAIN LATER'
+
+
+def _conversion_upload_cap(user, file):
+    """Body cap for make-public/make-private: the user's remaining quota plus
+    what this file already occupies (the conversion replaces its payload)."""
+    return max(
+        int(user.storage_limit_gb * 1024 * 1024 * 1024) - user.get_storage_used(), 0
+    ) + _quota_bytes_for_file(file)
+
+
 @app.route('/f/<file_id>/make-public', methods=['POST'])
 @login_required
 @limiter.limit(upload_rate_limit)
@@ -998,6 +1035,8 @@ def make_file_public(file_id):
         return jsonify({'error': 'FILE NOT FOUND'}), 404
     
     if not file.is_e2e_encrypted:
+        if _staged_rewrite_pending(file):
+            return jsonify({'error': _CONVERSION_PENDING_ERROR}), 503
         # Already non-E2E, nothing to convert
         return jsonify({'success': True})
     if _backup_read_only(file.folder_id):
@@ -1011,10 +1050,7 @@ def make_file_public(file_id):
     # store: their remaining quota plus whatever this file already occupies
     # (the conversion REPLACES the payload, so the old bytes are reclaimed).
     # MUST run before anything touches request.form / request.files.
-    _existing_quota_bytes = _quota_bytes_for_file(file)
-    _remaining_bytes = max(
-        int(user.storage_limit_gb * 1024 * 1024 * 1024) - user.get_storage_used(), 0
-    ) + _existing_quota_bytes
+    _remaining_bytes = _conversion_upload_cap(user, file)
     if _multipart_body_exceeds(_remaining_bytes):
         return _storage_limit_json(user)
     _set_request_upload_cap(_remaining_bytes)
@@ -1131,7 +1167,8 @@ def make_file_public(file_id):
         # DB commit succeeded — write marker so crash recovery knows this was committed,
         # then atomically replace the original file with the staged copy
         storage.mark_staged_file_committed(file.filename)
-        storage.finalize_staged_file(file.filename)
+        if not _finalize_staged_conversion(file, 'E2E TO FERNET CONVERSION'):
+            return jsonify({'error': _CONVERSION_PENDING_ERROR}), 503
 
         _commit_file_post_finalize_state(file.id, 'E2E TO FERNET CONVERSION')
         
@@ -1196,6 +1233,8 @@ def make_file_private(file_id):
         return jsonify({'error': 'FILE NOT FOUND'}), 404
     
     if file.is_e2e_encrypted:
+        if _staged_rewrite_pending(file):
+            return jsonify({'error': _CONVERSION_PENDING_ERROR}), 503
         # Already E2E, just make it private
         file.is_public = False
         db.session.commit()
@@ -1210,10 +1249,7 @@ def make_file_private(file_id):
     # an unbounded spool (and an unbounded thumbnail read, see below). Bound the
     # body to the user's remaining quota plus what this file already occupies,
     # BEFORE anything touches request.form / request.files.
-    _existing_quota_bytes = _quota_bytes_for_file(file)
-    _remaining_bytes = max(
-        int(user.storage_limit_gb * 1024 * 1024 * 1024) - user.get_storage_used(), 0
-    ) + _existing_quota_bytes
+    _remaining_bytes = _conversion_upload_cap(user, file)
     if _multipart_body_exceeds(_remaining_bytes):
         return _storage_limit_json(user)
     _set_request_upload_cap(_remaining_bytes)
@@ -1426,7 +1462,8 @@ def make_file_private(file_id):
         # Write marker so crash recovery knows this was committed,
         # then atomically replace the original file with the staged copy
         storage.mark_staged_file_committed(file.filename)
-        storage.finalize_staged_file(file.filename)
+        if not _finalize_staged_conversion(file, 'FERNET TO E2E CONVERSION'):
+            return jsonify({'error': _CONVERSION_PENDING_ERROR}), 503
 
         _commit_file_post_finalize_state(file.id, 'FERNET TO E2E CONVERSION')
 

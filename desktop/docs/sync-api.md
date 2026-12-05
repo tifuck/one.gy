@@ -35,6 +35,7 @@ Design rationale: `docs/desktop-client-plan.md` (DEV-only doc), sections 7–8.
 | 429 | `rate_limited` | Honour `Retry-After`. |
 | 500 | `integrity_error` | Stored payload failed a size/checksum check; retry later. |
 | 503 | `busy` | Honour `Retry-After`. |
+| 503 | `totp_unavailable` | Device authorization only: the account's 2FA secret cannot be read on the server. Not retryable; the admin must fix it. |
 
 ## Node shapes
 
@@ -348,7 +349,8 @@ A `file` part larger than `small_upload_max` → `400` (use a session).
   → `201`/`200 <node>`. Missing parts → `400` with `missing: [i, …]`. A size /
   `cipher_sha256` mismatch, an invalid container or a stored part the server
   can no longer read → `400` and the session is aborted (nothing committed;
-  start over). Completing an already committed session →
+  start over). A commit refused for good (`400`/`404`/`409`: target gone,
+  version conflict, `file_id` taken) aborts the session too. Completing an already committed session →
   `200 {"existing": true, "node"}`.
 - `DELETE /apiv1/sync/uploads/<sid>` → `204`.
 - Sessions idle longer than `sync_upload_session_ttl` (default 86400 s) are deleted.

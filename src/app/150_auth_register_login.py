@@ -74,6 +74,7 @@ def create_welcome_folder(user):
         
         # 3) Create File records for each file
         created_count = 0
+        file_records = []
         for orig_name, file_bytes in files_to_add:
             try:
                 file_id = str(uuid.uuid4())
@@ -118,13 +119,7 @@ def create_welcome_folder(user):
                 # row can replicate (belt and braces; Phase B also checks).
                 _clear_pending_remote_deletes_for('files', [file_record.filename, file_record.id])
                 db.session.flush()
-                
-                # Generate thumbnail for eligible file types (images, text, code)
-                try:
-                    generate_thumbnail(file_record, refresh_snapshot=False)
-                except Exception as e:
-                    print(f'[AUTH] Welcome folder: thumbnail failed for {orig_name}: {e}')
-                
+                file_records.append(file_record)
                 created_count += 1
             except Exception as e:
                 # DB error poisons the session — abort all remaining files
@@ -134,6 +129,14 @@ def create_welcome_folder(user):
         db.session.commit()
         written_ids = []
         print(f'[AUTH] Created welcome folder with {created_count} files for user: {user.username}')
+
+        # AUDIT FIX: thumbnails only after the commit -- rendering commits or rolls
+        # back the shared session, which split the folder+files transaction.
+        for file_record in file_records:
+            try:
+                generate_thumbnail(file_record)
+            except Exception as e:
+                print(f'[AUTH] Welcome folder: thumbnail failed for {file_record.id}: {e}')
         
     except Exception as e:
         print(f'[AUTH] Failed to create welcome folder for user {user.username}: {e}')
@@ -251,14 +254,16 @@ def register():
 
         if User.query.filter_by(username=username).first():
             if is_ajax:
-                return jsonify({'error': 'USERNAME ALREADY EXISTS'}), 409
-            flash('USERNAME ALREADY EXISTS', 'error')
+                return jsonify({'error': 'USERNAME OR EMAIL UNAVAILABLE'}), 409
+            flash('USERNAME OR EMAIL UNAVAILABLE', 'error')
             return redirect(url_for('register'))
         
+        # AUDIT FIX: same message as a username clash, so /register does not
+        # confirm which email addresses have accounts.
         if email and User.query.filter_by(email=email).first():
             if is_ajax:
-                return jsonify({'error': 'EMAIL ALREADY EXISTS'}), 409
-            flash('EMAIL ALREADY EXISTS', 'error')
+                return jsonify({'error': 'USERNAME OR EMAIL UNAVAILABLE'}), 409
+            flash('USERNAME OR EMAIL UNAVAILABLE', 'error')
             return redirect(url_for('register'))
         
         # Split-key auth: client sends auth_token (derived via HKDF) instead of raw password
@@ -354,7 +359,7 @@ def register():
         except _IntegrityError:
             db.session.rollback()
             print(f'[AUTH] Registration race lost for username={username!r} (IntegrityError)')
-            conflict = 'EMAIL ALREADY EXISTS' if (email and User.query.filter_by(email=email).first()) else 'USERNAME ALREADY EXISTS'
+            conflict = 'USERNAME OR EMAIL UNAVAILABLE'
             if is_ajax:
                 return jsonify({'error': conflict}), 409
             flash(conflict, 'error')

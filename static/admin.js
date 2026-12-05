@@ -638,11 +638,11 @@
     var aged = (st.aged_single_copy_files || 0) + (st.aged_single_copy_notes || 0)
     var health = zero > 0 ? 'Data at risk' : aged > 0 ? 'Under-replicated' : 'Healthy'
     var healthTone = zero > 0 ? 'bad' : aged > 0 ? 'warn' : 'good'
-    var syncTone = st.fully_synced ? 'good' : 'warn'
+    var syncTone = st.status_unavailable ? 'bad' : st.fully_synced ? 'good' : 'warn'
     var off = nodes.length - enabled.length
     return '<section class="rd-panel adm-kpis">' +
       metricCell('Nodes online', online + ' / ' + enabled.length, down ? (down + ' down' + (off ? ' · ' + off + ' disabled' : '')) : (off ? off + ' disabled' : 'All online'), down ? 'bad' : 'good') +
-      metricCell('Sync', st.fully_synced ? 'In sync' : 'Work pending', (SPEEDS && SPEEDS.speed) ? sentence(SPEEDS.speed) + ' speed' : 'Replication', syncTone) +
+      metricCell('Sync', st.status_unavailable ? 'Unavailable' : st.fully_synced ? 'In sync' : 'Work pending', (SPEEDS && SPEEDS.speed) ? sentence(SPEEDS.speed) + ' speed' : 'Replication', syncTone) +
       metricCell('Queue', num(pending), num(st.pending_files) + ' files · ' + num(st.pending_notes) + ' notes · ' + num(st.pending_thumbnails) + ' thumbs', pending ? 'warn' : 'good') +
       metricCell('Faults', num(errors + blocked), num(errors) + ' exhausted · ' + num(blocked) + ' blocked', (errors + blocked) ? 'bad' : 'good') +
       metricCell('Residency', health, num(zero) + ' zero-copy · ' + num(aged) + ' aged single', healthTone) +
@@ -654,8 +654,9 @@
     var aged = (st.aged_single_copy_files || 0) + (st.aged_single_copy_notes || 0)
     var single = (st.single_copy_files || 0) + (st.single_copy_notes || 0) + (st.single_copy_thumbnails || 0)
     var alertAfter = st.single_copy_alert_after_seconds || 0
-    var tone = zero > 0 ? 'bad' : aged > 0 ? 'warn' : 'good'
-    var label = zero > 0 ? 'Data at risk' : aged > 0 ? 'Under-replicated' : 'Healthy'
+    var unknown = st.single_copy_unavailable
+    var tone = unknown ? 'bad' : zero > 0 ? 'bad' : aged > 0 ? 'warn' : 'good'
+    var label = unknown ? 'Unavailable' : zero > 0 ? 'Data at risk' : aged > 0 ? 'Under-replicated' : 'Healthy'
     return card('Copy residency',
       '<div class="adm-metrics">' +
       metricCell('Zero copies', num(zero), num(st.zero_copy_files) + ' files · ' + num(st.zero_copy_notes) + ' notes', zero ? 'bad' : '') +

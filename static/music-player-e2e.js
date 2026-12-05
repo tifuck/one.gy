@@ -87,6 +87,7 @@
     if (!masterKey) throw _e2eError('master key unavailable')
     const keyResp = await fetch(`/f/${track.id}/key-info`)
     if (cancelled()) return null
+    if (!keyResp.ok) throw _e2eError(`key fetch failed (HTTP ${keyResp.status})`)
     const keyInfo = await keyResp.json()
     if (cancelled()) return null
     if (!keyInfo.encrypted_file_key) throw _e2eError('file key not found')
@@ -102,6 +103,7 @@
     if (typeof OneGyCrypto === 'undefined') throw _e2eError('crypto unavailable')
     var keyResp = await fetch('/f/' + track.id + '/key-info')
     if (cancelled()) return null
+    if (!keyResp.ok) throw _e2eError('key fetch failed (HTTP ' + keyResp.status + ')')
     var keyInfo = await keyResp.json()
     if (cancelled()) return null
     if (!keyInfo.encrypted_file_key) throw _e2eError('file key not found')
@@ -136,6 +138,7 @@
     if (!linkSecret || linkSecret.length < 10) throw _e2eError('link key unavailable')
     const keyResp = await fetch(`/f/${track.id}/key-info`)
     if (cancelled()) return null
+    if (!keyResp.ok) throw _e2eError(`key fetch failed (HTTP ${keyResp.status})`)
     const keyInfo = await keyResp.json()
     if (cancelled()) return null
     const encKey = keyInfo.link_encrypted_file_key || keyInfo.encrypted_file_key

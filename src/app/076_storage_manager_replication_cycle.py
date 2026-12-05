@@ -5,6 +5,14 @@ class _StorageManagerReplicationCycle:
     # this often for the same mismatch instead of on every 10s cycle.
     STALE_BACKEND_REFRESH_INTERVAL_SECONDS = 300
 
+    # A 'missing' replica (no source anywhere when last checked) is re-checked
+    # this often, so a source that comes back (remounted volume, restored node)
+    # is picked up instead of the row staying missing forever.
+    MISSING_REPLICA_RETRY_COOLDOWN = timedelta(hours=1)
+
+    # A stale note whose reconcile failed is not retried for this long.
+    STALE_NOTE_RETRY_BACKOFF_SECONDS = 600
+
     @staticmethod
     def _has_replication_target(enabled_nodes):
         """True when some enabled node is not the local disk. Local disk is
@@ -93,32 +101,49 @@ class _StorageManagerReplicationCycle:
                 if healed_note_rows:
                     print(f'[REPLICATION] Reconciled {healed_note_rows} missing note replica row(s) across {healed_n} note(s)')
 
-            stale_note_ids = [
-                nid for (nid,) in db.session.query(Note.id).join(
-                    NoteReplica, NoteReplica.note_id == Note.id
-                ).filter(
-                    db.or_(
-                        NoteReplica.target_version.is_(None),
-                        NoteReplica.target_version != Note.content_version,
-                        db.and_(
-                            NoteReplica.status == 'synced',
-                            db.or_(
-                                NoteReplica.synced_version.is_(None),
-                                NoteReplica.synced_version != Note.content_version,
-                                db.and_(
-                                    Note.content_checksum.isnot(None),
-                                    NoteReplica.checksum.isnot(None),
-                                    NoteReplica.checksum != Note.content_checksum,
-                                ),
+            # AUDIT FIX (stale-note retry storm): ORDER BY plus a keyset cursor
+            # rotate the capped batch, and a note whose reconcile failed waits
+            # out STALE_NOTE_RETRY_BACKOFF_SECONDS instead of being retried
+            # (possibly with a remote download) on every 10s cycle.
+            import time as _time
+            _mono = _time.monotonic()
+            _stale_backoff = {nid: until for nid, until in getattr(self, '_stale_note_backoff', {}).items()
+                              if until > _mono}
+            self._stale_note_backoff = _stale_backoff
+            _stale_limit = max(_batch_size * 10, 50)
+            _stale_cursor = getattr(self, '_stale_note_cursor', None)
+            stale_query = db.session.query(Note.id).join(
+                NoteReplica, NoteReplica.note_id == Note.id
+            ).filter(
+                db.or_(
+                    NoteReplica.target_version.is_(None),
+                    NoteReplica.target_version != Note.content_version,
+                    db.and_(
+                        NoteReplica.status == 'synced',
+                        db.or_(
+                            NoteReplica.synced_version.is_(None),
+                            NoteReplica.synced_version != Note.content_version,
+                            db.and_(
+                                Note.content_checksum.isnot(None),
+                                NoteReplica.checksum.isnot(None),
+                                NoteReplica.checksum != Note.content_checksum,
                             ),
                         ),
-                    )
-                ).distinct().limit(max(_batch_size * 10, 50)).all()
-            ]
+                    ),
+                )
+            )
+            if _stale_cursor is not None:
+                stale_query = stale_query.filter(Note.id > _stale_cursor)
+            stale_note_ids = [nid for (nid,) in stale_query.distinct().order_by(Note.id).limit(_stale_limit).all()]
+            self._stale_note_cursor = stale_note_ids[-1] if len(stale_note_ids) >= _stale_limit else None
             repaired_stale_notes = 0
             for nid in stale_note_ids:
+                if nid in _stale_backoff:
+                    continue
                 if _reconcile(nid, datetime.now(timezone.utc)):
                     repaired_stale_notes += 1
+                else:
+                    _stale_backoff[nid] = _mono + self.STALE_NOTE_RETRY_BACKOFF_SECONDS
             if repaired_stale_notes > 0:
                 print(f'[REPLICATION] Re-queued {repaired_stale_notes} stale note replication state entrie(s)')
 
@@ -256,7 +281,7 @@ class _StorageManagerReplicationCycle:
                 pass  # Not held — shouldn't happen but guard against re-entry
 
             # Execute replication — parallel if workers > 1, sequential otherwise
-            if _use_threads and len(_thread_args) > 1:
+            if _use_threads:
                 replicated, errors, _timed_out = self._replicate_in_pool(
                     _thread_args, _do_replicate, _update_replica_status, _cycle_start, _item_delay, _num_workers)
 
@@ -573,15 +598,42 @@ class _StorageManagerReplicationCycle:
                   f'while their node is healthy')
         self._last_exhausted_counts = exhausted_counts
 
+    def _missing_retry_due(self, model, _now):
+        """'missing' rows past MISSING_REPLICA_RETRY_COOLDOWN, re-checked by triage."""
+        return db.and_(model.status == 'missing', db.or_(
+            model.verified_at.is_(None),
+            model.verified_at < _now - self.MISSING_REPLICA_RETRY_COOLDOWN,
+        ))
+
+    def _local_copy_counts_as_source(self, r, local_node_id):
+        """A local row cannot be its own source when it is parked 'missing'
+        (cleanup revives those from disk) or the integrity scrub condemned the
+        local copy: requeuing it because the file exists made the suspect bytes
+        the replication source again."""
+        if local_node_id is None or r.node_id != local_node_id:
+            return True
+        return not (r.status == 'missing' or (r.last_error or '').startswith(self.SCRUB_VERDICT_MARK))
+
+    @staticmethod
+    def _triage_missing_refused(kind, to_missing, rows):
+        # Same guard as cleanup's reverse-orphan check: most rows losing every
+        # source in one pass means the volume is suspect, not the data.
+        return _reverse_orphan_check_refused(
+            f'{kind} replica', len(to_missing), sum(1 for r in rows if r.status == 'error'))
+
     def _triage_error_file_replicas(self, cycle_local_backend, _now, _error_cooldown):
-        """Retryable error file replicas go back to pending when a source exists, else to missing.
+        """Retryable error file replicas (and missing ones past their cooldown) go
+        back to pending when a source exists, else to missing.
         Returns how many were marked missing."""
         _MAX_ERROR_RETRIES = self.MAX_ERROR_RETRIES
         missing_marked = 0
-        error_file_replicas = FileReplica.query.filter(
-            FileReplica.status == 'error',
-            db.func.coalesce(FileReplica.error_count, 0) < _MAX_ERROR_RETRIES,
-        ).all()
+        error_file_replicas = FileReplica.query.filter(db.or_(
+            db.and_(
+                FileReplica.status == 'error',
+                db.func.coalesce(FileReplica.error_count, 0) < _MAX_ERROR_RETRIES,
+            ),
+            self._missing_retry_due(FileReplica, _now),
+        )).all()
         if error_file_replicas:
             _error_file_ids = {r.file_id for r in error_file_replicas}
             # Bulk-prefetch: which of these file_ids have ANY status='synced'
@@ -604,11 +656,16 @@ class _StorageManagerReplicationCycle:
                     # triage this pass rather than mark replicas missing.
                     print(f'[REPLICATION] [ERROR] Local files listing failed; skipping error-replica triage this pass: {e}')
                     return missing_marked
+            _local_node_id = self._backend_state_snapshot()[2]
+            to_missing = []
             for r in error_file_replicas:
                 filename = f'{r.file_id}.enc'
-                has_source = (filename in _local_files_set) or (r.file_id in _synced_file_ids)
+                has_source = (
+                    (filename in _local_files_set and self._local_copy_counts_as_source(r, _local_node_id))
+                    or r.file_id in _synced_file_ids
+                )
                 if has_source:
-                    if r.verified_at and (_now - _utc_aware(r.verified_at)) < _error_cooldown:
+                    if r.status == 'error' and r.verified_at and (_now - _utc_aware(r.verified_at)) < _error_cooldown:
                         continue
                     r.status = 'pending'
                     r.verified_at = _now
@@ -616,19 +673,31 @@ class _StorageManagerReplicationCycle:
                     # retry is not a failed attempt. The increment happens
                     # once in _update_replica_status if the transfer fails.
                     # Cooldown spacing is enforced via verified_at above.
-                else:
-                    r.status = 'missing'
+                elif r.status == 'missing':
                     r.verified_at = _now
-                    missing_marked += 1
+                elif filename in _local_files_set:
+                    continue  # condemned local copy, no other source: stays 'error'
+                else:
+                    to_missing.append(r)
+            if self._triage_missing_refused('file', to_missing, error_file_replicas):
+                return missing_marked
+            for r in to_missing:
+                r.status = 'missing'
+                r.verified_at = _now
+                missing_marked += 1
         return missing_marked
 
     def _triage_error_note_replicas(self, cycle_local_backend, _now, _error_cooldown, _healed_note_ids):
-        """Retryable error note replicas go back to pending when a source exists, else to missing."""
+        """Retryable error note replicas (and missing ones past their cooldown) go
+        back to pending when a source exists, else to missing."""
         _MAX_ERROR_RETRIES = self.MAX_ERROR_RETRIES
-        error_note_replicas = NoteReplica.query.filter(
-            NoteReplica.status == 'error',
-            db.func.coalesce(NoteReplica.error_count, 0) < _MAX_ERROR_RETRIES,
-        ).all()
+        error_note_replicas = NoteReplica.query.filter(db.or_(
+            db.and_(
+                NoteReplica.status == 'error',
+                db.func.coalesce(NoteReplica.error_count, 0) < _MAX_ERROR_RETRIES,
+            ),
+            self._missing_retry_due(NoteReplica, _now),
+        )).all()
         if error_note_replicas:
             _error_note_ids = {r.note_id for r in error_note_replicas}
             # Bulk-prefetch note versions, synced sibling versions, and local
@@ -652,14 +721,16 @@ class _StorageManagerReplicationCycle:
                 except Exception as e:
                     print(f'[REPLICATION] [ERROR] Local notes listing failed; skipping error-replica triage this pass: {e}')
                     return
+            _local_node_id = self._backend_state_snapshot()[2]
+            to_missing = []
             for r in error_note_replicas:
                 # Self-heal (reconcile_note_to_local) already ran, unlocked,
                 # in _reconcile_notes_unlocked() for replicas past cooldown.
                 if r.note_id in _healed_note_ids:
                     continue
-                if r.verified_at and (_now - _utc_aware(r.verified_at)) < _error_cooldown:
+                if r.status == 'error' and r.verified_at and (_now - _utc_aware(r.verified_at)) < _error_cooldown:
                     continue
-                has_source = r.note_id in _local_notes_set
+                has_source = r.note_id in _local_notes_set and self._local_copy_counts_as_source(r, _local_node_id)
                 if not has_source:
                     note_version = _note_versions.get(r.note_id, 1)
                     has_source = note_version in _synced_note_versions.get(r.note_id, set())
@@ -667,20 +738,32 @@ class _StorageManagerReplicationCycle:
                     r.status = 'pending'
                     r.verified_at = _now
                     # AUDIT FIX F3: no increment on reschedule (see file triage).
-                else:
-                    r.status = 'missing'
+                elif r.status == 'missing':
                     r.verified_at = _now
+                elif r.note_id in _local_notes_set:
+                    continue  # condemned local copy, no other source: stays 'error'
+                else:
+                    to_missing.append(r)
+            if self._triage_missing_refused('note', to_missing, error_note_replicas):
+                return
+            for r in to_missing:
+                r.status = 'missing'
+                r.verified_at = _now
 
     def _triage_error_thumbnail_replicas(self, cycle_local_backend, _now, _error_cooldown):
-        """Retryable error thumbnail replicas go back to pending when a source exists, else to missing.
+        """Retryable error thumbnail replicas (and missing ones past their
+        cooldown) go back to pending when a source exists, else to missing.
         Returns (marked missing, has_thumbnail flags cleared)."""
         _MAX_ERROR_RETRIES = self.MAX_ERROR_RETRIES
         thumb_missing_marked = 0
         thumb_flag_cleared = 0
-        error_thumb_replicas = ThumbnailReplica.query.filter(
-            ThumbnailReplica.status == 'error',
-            db.func.coalesce(ThumbnailReplica.error_count, 0) < _MAX_ERROR_RETRIES,
-        ).all()
+        error_thumb_replicas = ThumbnailReplica.query.filter(db.or_(
+            db.and_(
+                ThumbnailReplica.status == 'error',
+                db.func.coalesce(ThumbnailReplica.error_count, 0) < _MAX_ERROR_RETRIES,
+            ),
+            self._missing_retry_due(ThumbnailReplica, _now),
+        )).all()
         if error_thumb_replicas:
             # Bulk-prefetch: which (file_id, thumb_type) pairs have a
             # status='synced' sibling? Use a set of tuples.
@@ -705,42 +788,52 @@ class _StorageManagerReplicationCycle:
             _thumb_files = {
                 f.id: f for f in File.query.filter(File.id.in_(_error_thumb_ids)).all()
             }
+            _local_node_id = self._backend_state_snapshot()[2]
+            to_missing = []
             for r in error_thumb_replicas:
                 thumb_disk_id = f'{r.file_id}.{"e2e" if r.thumb_type == "e2e" else "jpg"}'
                 has_source = (
-                    thumb_disk_id in _local_thumbs_set
+                    (thumb_disk_id in _local_thumbs_set and self._local_copy_counts_as_source(r, _local_node_id))
                     or (r.file_id, r.thumb_type) in _synced_thumb_pairs
                 )
                 if has_source:
-                    if r.verified_at and (_now - _utc_aware(r.verified_at)) < _error_cooldown:
+                    if r.status == 'error' and r.verified_at and (_now - _utc_aware(r.verified_at)) < _error_cooldown:
                         continue
                     r.status = 'pending'
                     r.verified_at = _now
                     # AUDIT FIX F3: no increment on reschedule (see file triage).
-                else:
-                    r.status = 'missing'
+                elif r.status == 'missing':
                     r.verified_at = _now
-                    thumb_missing_marked += 1
-                    _thumb_file = _thumb_files.get(r.file_id)
-                    # AUDIT FIX (stale thumb_type row could destroy an
-                    # un-regenerable E2E thumbnail): only the thumb_type that
-                    # matches the file's CURRENT encryption mode describes its
-                    # live thumbnail. After a Fernet->E2E conversion the
-                    # leftover '.jpg' rows are stale by construction and their
-                    # (correct) "no source" verdict must NOT be allowed to
-                    # clear has_thumbnail — doing so declared the healthy
-                    # '.e2e' thumbnail nonexistent and got its replica rows
-                    # swept, permanently losing a thumbnail the server cannot
-                    # regenerate. A stale-type row now only marks ITSELF
-                    # missing and is reported for cleanup.
-                    _current_ttype = 'e2e' if (_thumb_file and _thumb_file.is_e2e_encrypted) else 'jpg'
-                    if _thumb_file and r.thumb_type != _current_ttype:
-                        print(f'[REPLICATION] [WARNING] Stale {r.thumb_type} thumbnail replica for file '
-                              f'{r.file_id} (current thumbnail type is {_current_ttype}) has no source; '
-                              f'marking only this row missing and leaving has_thumbnail untouched')
-                    elif _thumb_file and _thumb_file.has_thumbnail:
-                        _thumb_file.has_thumbnail = False
-                        thumb_flag_cleared += 1
+                elif thumb_disk_id in _local_thumbs_set:
+                    continue  # condemned local copy, no other source: stays 'error'
+                else:
+                    to_missing.append(r)
+            if self._triage_missing_refused('thumbnail', to_missing, error_thumb_replicas):
+                return thumb_missing_marked, thumb_flag_cleared
+            for r in to_missing:
+                r.status = 'missing'
+                r.verified_at = _now
+                thumb_missing_marked += 1
+                _thumb_file = _thumb_files.get(r.file_id)
+                # AUDIT FIX (stale thumb_type row could destroy an
+                # un-regenerable E2E thumbnail): only the thumb_type that
+                # matches the file's CURRENT encryption mode describes its
+                # live thumbnail. After a Fernet->E2E conversion the
+                # leftover '.jpg' rows are stale by construction and their
+                # (correct) "no source" verdict must NOT be allowed to
+                # clear has_thumbnail — doing so declared the healthy
+                # '.e2e' thumbnail nonexistent and got its replica rows
+                # swept, permanently losing a thumbnail the server cannot
+                # regenerate. A stale-type row now only marks ITSELF
+                # missing and is reported for cleanup.
+                _current_ttype = 'e2e' if (_thumb_file and _thumb_file.is_e2e_encrypted) else 'jpg'
+                if _thumb_file and r.thumb_type != _current_ttype:
+                    print(f'[REPLICATION] [WARNING] Stale {r.thumb_type} thumbnail replica for file '
+                          f'{r.file_id} (current thumbnail type is {_current_ttype}) has no source; '
+                          f'marking only this row missing and leaving has_thumbnail untouched')
+                elif _thumb_file and _thumb_file.has_thumbnail:
+                    _thumb_file.has_thumbnail = False
+                    thumb_flag_cleared += 1
         return thumb_missing_marked, thumb_flag_cleared
 
     def _warn_excluded_nodes(self, enabled_nodes, _active_node_ids):
@@ -920,19 +1013,26 @@ class _StorageManagerReplicationCycle:
             if category == 'thumbnails' and hasattr(replica, 'file_id'):
                 if self._resolve_missing_thumbnail_source(replica):
                     return False
-            replica.status = 'missing'
-            replica.last_error = (res.get('error') or f'MISSING SOURCE FOR {category}/{replica_id}')[:500]
-            db.session.commit()
+            self._mark_syncing_replica_missing(model, replica_id, category, res)
             return False
         elif res['status'] == 'deleted':
             db.session.delete(replica)
             db.session.commit()
             return False
         else:
-            replica.status = 'error'
-            replica.error_count = (replica.error_count or 0) + 1
-            replica.last_error = (res.get('error') or f'REPLICATION FAILED FOR {category}/{replica_id}')[:500]
+            # Conditional like ok/stale/deferred: a rewrite that already reset
+            # the row to 'pending' must not be clobbered by this result.
+            rows = db.session.query(model).filter(
+                model.id == replica_id,
+                model.status == 'syncing',
+            ).update({
+                model.status: 'error',
+                model.error_count: db.func.coalesce(model.error_count, 0) + 1,
+                model.last_error: (res.get('error') or f'REPLICATION FAILED FOR {category}/{replica_id}')[:500],
+            }, synchronize_session=False)
             db.session.commit()
+            if not rows:
+                return False
             # AUDIT FIX (silent permanent park): crossing MAX_ERROR_RETRIES
             # means the triage loop will skip this replica FOREVER, so the
             # payload stops being mirrored to this node with no further
@@ -1015,11 +1115,22 @@ class _StorageManagerReplicationCycle:
                 replica.last_error = None
                 db.session.commit()
                 return False
-            replica.status = 'missing'
-            replica.last_error = (res.get('error') or f'MISSING SOURCE FOR {category}/{replica_id}')[:500]
-            db.session.commit()
+            self._mark_syncing_replica_missing(NoteReplica, replica_id, category, res)
             return False
         return None
+
+    def _mark_syncing_replica_missing(self, model, replica_id, category, res):
+        # Conditional on 'syncing' (see the error branch); verified_at starts
+        # the MISSING_REPLICA_RETRY_COOLDOWN after which triage re-checks it.
+        db.session.query(model).filter(
+            model.id == replica_id,
+            model.status == 'syncing',
+        ).update({
+            model.status: 'missing',
+            model.verified_at: datetime.now(timezone.utc),
+            model.last_error: (res.get('error') or f'MISSING SOURCE FOR {category}/{replica_id}')[:500],
+        }, synchronize_session=False)
+        db.session.commit()
 
     def _apply_synced_payload_result(self, model, replica, replica_id, category, res, _succeeded_targets):
         """A file/thumbnail transfer reported ok: verify it still matches, then flip syncing -> synced."""
@@ -1220,10 +1331,22 @@ class _StorageManagerReplicationCycle:
                                 pass
                         except Exception as db_err:
                             print(f'[REPLICATION] DB error updating {category}/{replica_id}: {db_err}')
+                            # Count the failure like the sequential path; a row left
+                            # 'syncing' is reset to pending and retried with no backoff.
                             try:
                                 db.session.rollback()
+                                model = _replica_models[category]
+                                replica = db.session.get(model, replica_id)
+                                if replica and replica.status == 'syncing':
+                                    replica.status = 'error'
+                                    replica.error_count = (replica.error_count or 0) + 1
+                                    replica.last_error = str(db_err)[:500]
+                                    db.session.commit()
                             except Exception:
-                                pass
+                                try:
+                                    db.session.rollback()
+                                except Exception:
+                                    pass
                             errors += 1
                     except Exception as fut_err:
                         targ = future_map[future]
@@ -1334,7 +1457,7 @@ class _StorageManagerReplicationCycle:
                 self._late_replication_rows.discard((category, replica_id))
 
     def _replicate_sequentially(self, _thread_args, _do_replicate, _update_replica_status, _cycle_start, _item_delay):
-        """Phase B in this thread (single worker or single item). Returns (replicated, errors, timed_out)."""
+        """Phase B in this thread (single worker). Returns (replicated, errors, timed_out)."""
         import time as _time
         _replica_models = self._REPLICA_MODELS
         replicated = 0

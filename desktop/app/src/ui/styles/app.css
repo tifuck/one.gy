@@ -134,29 +134,58 @@ body.rd-app{ background:transparent; }
 .dk-toolbar{ display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; margin-bottom:16px; }
 .dk-toolbar > .rd-tabs{ flex:none; }
 .dk-toolbar-right{ display:flex; flex:1 1 0; justify-content:flex-end; gap:8px; }
-.ui-v2 .dk-search{ flex:1 0 7rem; width:7rem; max-width:12rem; height:32px; font-size:.84rem; }
-.ui-v2 .dk-sort{ width:auto; height:32px; font-size:.84rem; }
+.ui-v2 .dk-search{ flex:1 0 6rem; width:6rem; max-width:12rem; height:32px; font-size:.84rem; }
 .dk-caret svg{ width:14px; height:14px; margin-right:-4px; color:var(--text-dim); }
-/* Fixed columns: the name takes what Status (room for a two-line error) and the buttons leave. */
-.ui-v2 .dk-tr-table{ table-layout:fixed; }
-.ui-v2 .dk-tr-table th.dk-tr-status{ width:17rem; }
-.ui-v2 .dk-tr-table th.is-actions{ width:6.5rem; }
-/* Cells hang from the top: the status text and the buttons sit on the file name's line whatever
-   else a row shows (sub line, bar, a two-line error). */
-.ui-v2 .dk-tr-table td{ vertical-align:top; }
-.ui-v2 .dk-tr-table td.dk-tr-detail{ padding-top:9px; }
-.dk-tr-actions{ display:flex; justify-content:flex-end; gap:2px; margin:-6px 0; }
-.dk-tr-name{ display:flex; align-items:center; gap:8px; font-weight:500; min-width:0; }
-.dk-tr-name > span:last-child{ min-width:0; overflow:hidden; text-overflow:ellipsis; }
+/* The list (screens/transfers.js): one line per file on one grid, so nothing moves while files come
+   and go: direction | name, where | status | amount | buttons. The list scrolls inside its panel
+   (the page itself stays put) and the footer below it is always in view. */
+.ui-v2 .dk-toolbar .rd-count{ font-variant-numeric:tabular-nums; }
+.ui-v2 .rd-cmenu-item .dk-icon.is-off{ visibility:hidden; }
+.dk-tr-panel{ overflow:hidden; }
+.dk-tr-list{ max-height:max(216px, calc(100dvh - 290px)); overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }
+.dk-tr-row{ position:relative; display:grid; grid-template-columns:16px minmax(0,1fr) 13rem 7rem 60px; align-items:center; column-gap:12px;
+  min-height:36px; padding:0 8px 0 14px; font-size:.84rem; font-variant-numeric:tabular-nums; transition:background .1s; }
+.dk-tr-row + .dk-tr-row{ border-top:1px solid var(--line); }
+.dk-tr-row:hover{ background:var(--hover); }
 .dk-tr-dir svg{ width:15px; height:15px; }
 .dk-tr-dir.is-up{ color:var(--accent); }
 .dk-tr-dir.is-down{ color:var(--good); }
-.dk-tr-sub{ margin:2px 0 0 23px; overflow:hidden; text-overflow:ellipsis; font-size:.76rem; color:var(--text-faint); }
-.ui-v2 .dk-tr-meter{ margin:6px 0 2px 23px; max-width:420px; }
-.dk-tr-detail{ color:var(--text-dim); font-size:.8rem; line-height:1.45; }
-.dk-tr-error{ color:var(--bad); white-space:normal; }
-.dk-pager{ display:flex; align-items:center; justify-content:flex-end; gap:8px; margin-top:12px; font-size:.8rem; color:var(--text-dim); }
-.dk-tr-warn{ color:var(--warn); white-space:normal; }
+.dk-tr-file{ display:flex; align-items:baseline; gap:10px; min-width:0; white-space:nowrap; }
+.dk-tr-name{ flex:0 1 auto; min-width:3rem; overflow:hidden; text-overflow:ellipsis; font-weight:500; }
+.dk-tr-where{ flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:.76rem; color:var(--text-faint); }
+.dk-tr-status, .dk-tr-amount{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.78rem; color:var(--text-dim); transition:color .2s; }
+.dk-tr-amount{ text-align:right; color:var(--text-faint); }
+.dk-tr-row.is-waiting .dk-tr-status{ color:var(--warn); }
+.dk-tr-row[data-state="paused"] :is(.dk-tr-name, .dk-tr-dir){ color:var(--text-dim); }
+/* An error may take a second line; the row grows for it, the rest stays centred. */
+.dk-tr-row[data-state="failed"] .dk-tr-status{ display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; padding:4px 0; white-space:normal; line-height:1.35; color:var(--bad); }
+.dk-tr-panel[data-tab="active"] .dk-tr-row[data-state="done"] .dk-tr-status{ color:var(--good); }
+/* Buttons wait for the pointer or the keyboard; Resume stays, it is the way back. */
+.dk-tr-actions{ display:flex; justify-content:flex-end; opacity:0; transition:opacity .12s; }
+.dk-tr-row:is(:hover, :focus-within, [data-state="paused"]) .dk-tr-actions{ opacity:1; }
+.ui-v2 .dk-tr-actions .rd-icon-btn{ width:28px; height:28px; border-radius:7px; }
+.dk-tr-actions .dk-icon svg{ width:15px; height:15px; }
+/* Progress is the row's bottom edge. It fills smoothly, turns green when the file is through, then goes. */
+.dk-tr-bar{ position:absolute; inset:auto 0 0 0; height:2px; overflow:hidden; pointer-events:none; }
+.dk-tr-bar > i{ display:block; height:100%; background:var(--accent); opacity:0; transform:scaleX(0); transform-origin:0 50%; transition:transform .25s linear, opacity .2s, background .2s; }
+.dk-tr-row:is([data-state="active"], [data-state="paused"]) .dk-tr-bar > i{ opacity:1; }
+.dk-tr-row[data-state="paused"] .dk-tr-bar > i{ background:var(--text-faint); }
+.dk-tr-row[data-state="done"] .dk-tr-bar > i{ background:var(--good); transition:opacity .5s .3s; }
+/* A transfer that just started shows no bar yet (transferRow in screens/transfers.js). */
+.dk-tr-row.is-young.is-young .dk-tr-bar > i{ opacity:0; }
+.dk-tr-row.is-plan .dk-tr-name{ color:var(--text-dim); }
+/* Finished rows have no buttons: the room goes to the status (an error needs it). */
+.dk-tr-panel:is([data-tab="done"], [data-tab="failed"]) .dk-tr-row{ grid-template-columns:16px minmax(0,1fr) 13rem 5rem; padding-right:14px; }
+.dk-tr-panel[data-tab="failed"] .dk-tr-row{ grid-template-columns:16px minmax(0,1fr) 20rem 5rem; }
+.dk-tr-panel:is([data-tab="done"], [data-tab="failed"]) .dk-tr-actions{ display:none; }
+.dk-tr-foot{ display:flex; align-items:center; gap:8px; min-height:40px; padding:0 8px 0 14px; border-top:1px solid var(--line); font-size:.78rem; color:var(--text-dim); font-variant-numeric:tabular-nums; }
+.dk-tr-foot-text{ flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.dk-tr-pager{ display:flex; }
+.dk-tr-pager[hidden]{ display:none; }
+.ui-v2 .dk-tr-pager .rd-icon-btn{ width:28px; height:28px; border-radius:7px; }
+.dk-tr-pager .rd-icon-btn:disabled{ opacity:.35; cursor:default; background:none; }
+.dk-tr-pager .dk-icon svg{ width:15px; height:15px; }
+.dk-tr-prev .dk-icon{ transform:scaleX(-1); }
 
 /* ---- Issues ----------------------------------------------------------------------------------------- */
 .dk-banner{ align-items:center; margin-bottom:16px; }
@@ -282,8 +311,12 @@ label.dk-tree-name{ cursor:pointer; }
 /* ---- Narrow windows -------------------------------------------------------------------------------------- */
 @media (max-width:620px){
   .dk-toolbar-right{ justify-content:flex-start; }
+  .ui-v2 .dk-tr-panel .dk-tr-row{ grid-template-columns:16px minmax(0,1fr) 9rem 44px; }
+  .ui-v2 .dk-tr-panel:is([data-tab="done"], [data-tab="failed"]) .dk-tr-row{ grid-template-columns:16px minmax(0,1fr) 9rem; }
+  .dk-tr-where, .dk-tr-amount{ display:none; }
 }
 @media (prefers-reduced-motion:reduce){
   .ui-v2 .rd-meter.is-busy .rd-meter-fill{ animation:none; width:100%; opacity:.5; }
   .dk-settings-body > *{ animation:none; }
+  .dk-tr-bar > i, .dk-tr-row, .dk-tr-actions{ transition:none !important; }
 }

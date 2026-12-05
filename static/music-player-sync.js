@@ -1088,10 +1088,10 @@
       credentials: 'same-origin',
       headers: _jsonHeaders(),
       body: JSON.stringify({ target_device_id: mp._syncDeviceId }),
-    }).then(function() {
+    }).then(_syncTransferOk).then(function() {
       console.log('[MUSIC PLAYER] Requested playback transfer to this device')
       _syncKickSiblings()
-    }).catch(function() {})
+    }).catch(_syncTransferFailed)
   }
 
   function _syncTransferToDevice(targetDeviceId) {
@@ -1102,12 +1102,25 @@
       credentials: 'same-origin',
       headers: _jsonHeaders(),
       body: JSON.stringify({ target_device_id: targetDeviceId }),
-    }).then(function() {
+    }).then(_syncTransferOk).then(function() {
       console.log('[MUSIC PLAYER] Pushed playback to device:', targetDeviceId)
       _syncKickSiblings()
       // Yield immediately — don't wait for next poll cycle
       _syncYieldToDevice(targetDeviceId)
-    }).catch(function() {})
+    }).catch(_syncTransferFailed)
+  }
+
+  // AUDIT FIX: a refused transfer must not pause playback here as if it moved.
+  function _syncTransferOk(r) {
+    if (r.ok) return
+    return r.json().catch(function() { return {} }).then(function(data) {
+      throw new Error((data && data.error) || ('PLAYBACK TRANSFER FAILED (HTTP ' + r.status + ')'))
+    })
+  }
+
+  function _syncTransferFailed(err) {
+    console.warn('[MUSIC PLAYER] Playback transfer failed:', err)
+    if (typeof showToast === 'function') showToast((err && err.message) || 'PLAYBACK TRANSFER FAILED', 'error')
   }
 
   // Hook into the audio play event to mark this device as active

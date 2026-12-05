@@ -17,5 +17,6 @@ if [[ ! -x "$SCRIPT_DIR/venv/bin/flask" || ! -x "$SCRIPT_DIR/venv/bin/gunicorn" 
 fi
 
 "$SCRIPT_DIR/venv/bin/flask" --app app db-upgrade
-"$SCRIPT_DIR/venv/bin/flask" --app app startup-maintenance
+# --force: the service is down here, but a crashed process's lease heartbeat can still look fresh.
+"$SCRIPT_DIR/venv/bin/flask" --app app startup-maintenance --force
 exec "$SCRIPT_DIR/venv/bin/gunicorn" -c "$SCRIPT_DIR/gunicorn.conf.py" app:app

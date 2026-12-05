@@ -198,20 +198,24 @@
     var r = await fetch('/api/keys', { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
     if (!r.ok) throw new Error('keys')
     var kd = await r.json()
-    if (!kd.has_e2ee_keys) { toast('THIS ACCOUNT HAS NO ENCRYPTION KEYS', 'error'); return false }
+    if (!kd.has_e2ee_keys) { toast('THIS ACCOUNT HAS NO ENCRYPTION KEYS', 'error'); return null }
     var wrap = pw, sk = null
     if (kd.split_key_version >= 1 && kd.auth_token_salt) {
       sk = await OneGyCrypto.deriveAuthAndWrappingKeys(pw, kd.auth_token_salt)
       wrap = sk.wrappingKey
     }
-    var res = await OneGyCrypto.unlockUserKeys(wrap, {
-      encryptedMasterKey: kd.encrypted_master_key, masterKeyNonce: kd.master_key_nonce, masterKeySalt: kd.master_key_salt,
-      encryptedPrivateKey: kd.encrypted_private_key, privateKeyNonce: kd.private_key_nonce
-    })
+    // AUDIT FIX: only a failed unwrap means a wrong password; other failures throw.
+    var res
+    try {
+      res = await OneGyCrypto.unlockUserKeys(wrap, {
+        encryptedMasterKey: kd.encrypted_master_key, masterKeyNonce: kd.master_key_nonce, masterKeySalt: kd.master_key_salt,
+        encryptedPrivateKey: kd.encrypted_private_key, privateKeyNonce: kd.private_key_nonce
+      })
+    } catch (e) { return false }
     await OneGyCrypto.storeMasterKeyInSession(res.masterKey)
     if (res.privateKey && OneGyCrypto.storePrivateKeyInSession) { try { await OneGyCrypto.storePrivateKeyInSession(res.privateKey) } catch (e) {} }
     // Phones: offer a fingerprint, face or PIN for next time, while the password is at hand.
-    if (sk && window.OneGyQuickUnlock) await OneGyQuickUnlock.offer(document.querySelector('#fxLockBar .fx-lock-card'), { authToken: sk.authToken, masterKey: res.masterKey, username: kd.username })
+    if (sk && window.OneGyQuickUnlock) { try { await OneGyQuickUnlock.offer(document.querySelector('#fxLockBar .fx-lock-card'), { authToken: sk.authToken, masterKey: res.masterKey, username: kd.username }) } catch (e) {} }
     return true
   }
 
@@ -1822,7 +1826,11 @@
       xhr.ontimeout = function () { var err = new Error('UPLOAD TIMED OUT'); err.retryable = true; reject(err) }
       // Header copy of upload_id: lets the server return an already-committed
       // upload on retry before the body is checked against remaining quota.
-      xhr.open('POST', '/upload'); xhr.setRequestHeader('X-Upload-Id', fd.get('upload_id')); xhr.send(fd)
+      xhr.open('POST', '/upload'); xhr.setRequestHeader('X-Upload-Id', fd.get('upload_id'))
+      // Same budget as static/script.js: 10 min base, ~1.5 s per MB beyond it.
+      var mb = Math.ceil(fd.get('files').size / (1024 * 1024))
+      xhr.timeout = Math.max(600000, mb * 1500)
+      xhr.send(fd)
     })
   }
 
@@ -2395,11 +2403,14 @@
       e.preventDefault()
       var pw = $('fxUnlockPw').value; if (!pw) return
       var btn = this.querySelector('button'); btn.disabled = true
-      var ok = false
-      try { ok = await unlockKeys(pw) } catch (err) { ok = false }
+      var ok = false, failMsg = 'INCORRECT PASSWORD'
+      try { ok = await unlockKeys(pw) } catch (err) {
+        console.error('[FILES] Unlock failed:', err)
+        failMsg = err instanceof TypeError ? 'COULD NOT REACH THE SERVER. TRY AGAIN' : 'COULD NOT UNLOCK ENCRYPTION KEYS. TRY AGAIN'
+      }
       btn.disabled = false
       if (ok) unlocked()
-      else toast('INCORRECT PASSWORD', 'error')
+      else if (ok !== null) toast(failMsg, 'error')
     })
     if (window.OneGyQuickUnlock && !haveKeys()) OneGyQuickUnlock.mount($('fxUnlockForm'), unlocked)
 

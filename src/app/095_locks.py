@@ -381,8 +381,9 @@ def _acquire_folder_creation_lock(user_id, parent_id):
 
     lock_name = 'onegy_folder_' + hashlib.sha256(
         scope_key.encode('utf-8')).hexdigest()[:51]
-    connection = db.engine.connect()
+    connection = None
     try:
+        connection = db.engine.connect()
         acquired = connection.execute(
             text('SELECT GET_LOCK(:lock_name, :wait_seconds)'),
             {
@@ -395,7 +396,8 @@ def _acquire_folder_creation_lock(user_id, parent_id):
         database_lock = (connection, lock_name)
         return local_lock, database_lock
     except Exception:
-        connection.close()
+        if connection is not None:
+            connection.close()
         _release_scoped_lock(local_lock)
         raise
 
@@ -420,12 +422,12 @@ def _release_folder_creation_lock(lock_handle):
     _release_scoped_lock(local_lock)
 
 
-def _acquire_scoped_lock(scope_key, prefix='scoped'):
+def _acquire_scoped_lock(scope_key, prefix='scoped', timeout=None):
     if not scope_key:
         return None
     lock_name = hashlib.sha256(str(scope_key).encode('utf-8')).hexdigest()
     lock_path = os.path.join(_advisory_lock_dir(), f'{prefix}_{lock_name}.lock')
-    return _open_flock_exclusive(lock_path)
+    return _open_flock_exclusive(lock_path, timeout=timeout)
 
 
 def _release_scoped_lock(lock_file):

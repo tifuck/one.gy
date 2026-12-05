@@ -8,7 +8,8 @@ critical/warning issues changes (new or resolved), plus a daily reminder while
 anything stays open. The issue rules live in the app (src/app/355_monitoring.py,
 exported as `onegy_issue` lines); this script only adds the one thing the app
 cannot report about itself: that its metrics cannot be read (unreachable,
-timeout, TLS failure, rejected token or an HTTP error, each reported as such).
+timeout, TLS failure, rejected token, an HTTP error or a response without the
+onegy_issues counters, each reported as such).
 
 Run it from cron OUTSIDE the app's service (so it still fires when the app is
 down), every 5 minutes:
@@ -39,6 +40,7 @@ REMIND_AFTER_SECONDS = 24 * 3600
 FETCH_TIMEOUT_SECONDS = 30
 _ISSUE_RE = re.compile(r'^onegy_issue\{(.*)\}\s+1\s*$')
 _LABEL_RE = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+_ISSUES_SENTINEL_RE = re.compile(r'^onegy_issues\{severity="(\w+)"\}\s', re.M)
 
 
 def _load_env():
@@ -79,10 +81,16 @@ def fetch_issues(url, token):
         ctx.verify_mode = ssl.CERT_NONE
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_SECONDS, context=ctx) as resp:
-            return parse_issues(resp.read().decode('utf-8', 'replace'))
+            text = resp.read().decode('utf-8', 'replace')
     except Exception as e:
         code, summary = fetch_failure(e)
         return {f'{code}:': {'severity': 'critical', 'summary': summary}}
+    # AUDIT FIX: /metrics always emits onegy_issues per severity; a 200 without
+    # them (proxy page, truncated body) is not "all clear".
+    if not {'critical', 'warning'} <= set(_ISSUES_SENTINEL_RE.findall(text)):
+        return {'metrics_malformed:': {'severity': 'critical',
+                                       'summary': 'App /metrics response has no onegy_issues counters (not ONE.GY metrics or truncated)'}}
+    return parse_issues(text)
 
 
 def fetch_failure(e):

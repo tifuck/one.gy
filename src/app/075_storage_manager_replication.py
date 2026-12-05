@@ -226,6 +226,14 @@ class _StorageManagerReplication:
         if not expected_checksum:
             return False
 
+        # AUDIT FIX (C5): a disabled or draining node's copy is no redundancy
+        # (remove_node may be deleting it right now); never count it.
+        live_nodes = {n.id: n for n in StorageNode.query.filter(StorageNode.id.in_(list(remote_node_ids))).all()}
+        for node_id in remote_node_ids:
+            node = live_nodes.get(node_id)
+            if node is None or not node.is_enabled or node.status == 'draining':
+                return False
+
         for node_id in remote_node_ids:
             backend = backends.get(node_id)
             if not backend:
@@ -438,10 +446,12 @@ class _StorageManagerReplication:
                 synced_n = NoteReplica.query.filter_by(node_id=node.id, status='synced').count()
                 pending_n = NoteReplica.query.filter(NoteReplica.node_id == node.id, NoteReplica.status.in_(['pending', 'syncing'])).count()
                 error_n = NoteReplica.query.filter_by(node_id=node.id, status='error').count()
+                missing_n_node = NoteReplica.query.filter_by(node_id=node.id, status='missing').count()
                 # Thumbnail counts per node
                 synced_t = ThumbnailReplica.query.filter_by(node_id=node.id, status='synced').count()
                 pending_t = ThumbnailReplica.query.filter(ThumbnailReplica.node_id == node.id, ThumbnailReplica.status.in_(['pending', 'syncing'])).count()
                 error_t = ThumbnailReplica.query.filter_by(node_id=node.id, status='error').count()
+                missing_t = ThumbnailReplica.query.filter_by(node_id=node.id, status='missing').count()
                 total_t_node = ThumbnailReplica.query.filter_by(node_id=node.id).count()
                 unverified_f = FileReplica.query.filter(
                     FileReplica.node_id == node.id,
@@ -458,10 +468,11 @@ class _StorageManagerReplication:
                     ThumbnailReplica.status == 'synced',
                     db.or_(ThumbnailReplica.checksum.is_(None), ThumbnailReplica.checksum_verified.isnot(True)),
                 ).count()
-                # Combined sync percentage across files, notes, and thumbnails
-                replicable_f_node = synced_files + pending_f + error_f
-                replicable_n_node = synced_n + pending_n + error_n
-                replicable_t_node = synced_t + pending_t + error_t
+                # Combined sync percentage across files, notes, and thumbnails.
+                # A 'missing' replica is an absent mirror too, not a 100% node.
+                replicable_f_node = synced_files + pending_f + error_f + missing_files
+                replicable_n_node = synced_n + pending_n + error_n + missing_n_node
+                replicable_t_node = synced_t + pending_t + error_t + missing_t
                 total_replicable = replicable_f_node + replicable_n_node + replicable_t_node
                 total_synced = synced_files + synced_n + synced_t
                 pct = (total_synced / total_replicable * 100) if total_replicable > 0 else 100
@@ -475,6 +486,7 @@ class _StorageManagerReplication:
                     'pending_notes': pending_n, 'error_notes': error_n,
                     'synced_thumbnails': synced_t, 'total_thumbnails': total_t_node,
                     'pending_thumbnails': pending_t, 'error_thumbnails': error_t,
+                    'missing_notes': missing_n_node, 'missing_thumbnails': missing_t,
                     'unverified_checksum_replicas': unverified_f + unverified_n + unverified_t,
                     'last_seen': node.last_seen_at.isoformat() if node.last_seen_at else None,
                 })
@@ -484,9 +496,10 @@ class _StorageManagerReplication:
             # remains, and single_node_mode is exposed so the UI can explain.
             # Errored replicas (retryable or exhausted) are missing mirrors too.
             error_replicas = sum(p['error_files'] + p['error_notes'] + p['error_thumbnails'] for p in per_node)
+            missing_replicas = sum(p['missing_files'] + p['missing_notes'] + p['missing_thumbnails'] for p in per_node)
             fully_synced = (
                 pending_files == 0 and pending_notes == 0 and pending_thumbs == 0 and pending_remote_deletes == 0
-                and error_replicas == 0
+                and error_replicas == 0 and missing_replicas == 0
             )
             # AUDIT FIX (single-copy residency was invisible): surface the
             # under-replicated payload counts through the existing storage-status
@@ -494,6 +507,7 @@ class _StorageManagerReplication:
             # endpoint cannot re-run the GROUP BY scans on every request.
             _single_copy = self._single_copy_snapshot()
             return {
+                'status_unavailable': False,
                 'nodes': node_count,
                 'single_node_mode': node_count <= 1,
                 'fully_synced': fully_synced,
@@ -520,13 +534,16 @@ class _StorageManagerReplication:
                 'zero_copy_files': _single_copy.get('zero_copy_files', 0),
                 'zero_copy_notes': _single_copy.get('zero_copy_notes', 0),
                 'single_copy_alert_after_seconds': _single_copy.get('single_copy_alert_after_seconds', 0),
+                'single_copy_unavailable': bool(_single_copy.get('status_unavailable')),
                 'per_node': per_node,
             }
         except Exception as e:
-            print(f'[STORAGE] Failed to get replication status: {e}')
+            # Zeros alone read as a healthy single node; flag the failure.
+            print(f'[ERROR] [STORAGE] Failed to get replication status: {e}')
             return {
+                'status_unavailable': True,
                 'nodes': 0,
-                'single_node_mode': True,
+                'single_node_mode': False,
                 'fully_synced': False,
                 'pending_files': 0,
                 'pending_notes': 0,
@@ -550,6 +567,7 @@ class _StorageManagerReplication:
                 'zero_copy_files': 0,
                 'zero_copy_notes': 0,
                 'single_copy_alert_after_seconds': 0,
+                'single_copy_unavailable': True,
                 'per_node': [],
             }
 
@@ -634,7 +652,8 @@ class _StorageManagerReplication:
             ).subquery()
             result['single_copy_thumbnails'] = db.session.query(db.func.count()).select_from(thumb_sub).scalar() or 0
         except Exception as e:
-            print(f'[STORAGE] Failed to compute single-copy snapshot: {e}')
+            print(f'[ERROR] [STORAGE] Failed to compute single-copy snapshot: {e}')
+            result['status_unavailable'] = True
         return result
 
     def _single_copy_snapshot(self, force=False):
@@ -645,7 +664,9 @@ class _StorageManagerReplication:
         if not force and cached and (now - cached['ts']) < self.SINGLE_COPY_SNAPSHOT_TTL_SECONDS:
             return cached['value']
         value = self._compute_single_copy_snapshot()
-        self._single_copy_cache = {'ts': now, 'value': value}
+        # A failed snapshot is not cached: the next poll retries it.
+        if not value.get('status_unavailable'):
+            self._single_copy_cache = {'ts': now, 'value': value}
         return value
 
     def _audit_single_copy_payloads(self):
@@ -991,10 +1012,13 @@ class _StorageManagerReplication:
             local_mismatch = False
             # AUDIT FIX (S1): a local copy the scrub marked 'error' is suspect; with no
             # authoritative checksum to re-prove it, never let it overwrite a remote.
+            # Nor may it vouch for itself: put() onto the local node's own path is a
+            # no-op, so an unproven local copy would come back 'synced'.
             if (not expected_checksum and local_backend and local_backend.exists(category, disk_id)
-                    and self._local_replica_in_error(category, item_id, _local_node_id)):
-                print(f'[REPLICATION] Local {category}/{item_id} is marked error and has no recorded '
-                      f'checksum; not using it as a source')
+                    and (target_node_id == _local_node_id
+                         or self._local_replica_in_error(category, item_id, _local_node_id))):
+                print(f'[REPLICATION] Local {category}/{item_id} has no recorded checksum and is the target '
+                      f'or marked error; not using it as a source')
                 local_mismatch = True
             # Try local source first
             elif local_backend and local_backend.exists(category, disk_id):

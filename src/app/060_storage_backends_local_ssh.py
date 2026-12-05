@@ -245,7 +245,13 @@ class _LocalBackend(_StorageBackend):
         return True
 
     def exists(self, category, file_id):
-        return os.path.exists(self._resolve(category, file_id))
+        # AUDIT FIX: os.path.exists() also said False on EACCES/EIO; only ENOENT
+        # means absent, anything else is unknown and raises.
+        try:
+            os.stat(self._resolve(category, file_id))
+        except FileNotFoundError:
+            return False
+        return True
 
     def size(self, category, file_id):
         path = self._resolve(category, file_id)
@@ -342,7 +348,10 @@ class _LocalBackend(_StorageBackend):
             raise
 
     def getmtime(self, category, file_id):
-        return os.path.getmtime(self._resolve(category, file_id))
+        # AUDIT FIX E1: callers age orphans by this. A rename (staged file
+        # published) keeps the old mtime but updates ctime, so use the newer.
+        st = os.stat(self._resolve(category, file_id))
+        return max(st.st_mtime, st.st_ctime)
 
 
 def _serialize_shared_ssh_connection(use_thread_position=None):
@@ -374,8 +383,6 @@ class _SSHBackend(_StorageBackend):
         self._discovered_host_key_algorithm = None
         self._discovered_host_key_base64 = None
         self._discovered_host_key_fingerprint = None
-        # Track whether remote supports atomic rename (assumed true, disabled on first failure)
-        self._atomic_rename_supported = True
         # Track whether remote supports sha256sum for post-transfer hash verification
         # None = not yet tested, True = available, False = not available
         self._sha256sum_available = None
@@ -533,7 +540,7 @@ class _SSHBackend(_StorageBackend):
         return self._discovered_host_key_algorithm
 
     @_serialize_shared_ssh_connection()
-    def _connect(self):
+    def _connect(self, create_dirs=False):
         if self._sftp is not None:
             try:
                 self._sftp.stat('.')
@@ -544,7 +551,6 @@ class _SSHBackend(_StorageBackend):
         hostname = self._config['hostname']
         port = self._config.get('port', 22)
         username = self._config['username']
-        remote_base = self._config.get('remote_path', '/opt/onegy-storage')
         # Create a socket with a connect timeout to avoid blocking forever
         sock = _connect_storage_node_socket(hostname, port, self._CONNECT_TIMEOUT)
         try:
@@ -563,13 +569,32 @@ class _SSHBackend(_StorageBackend):
             raise
         # Set a default channel timeout
         self._set_channel_timeout(self._sftp, self._TIMEOUT_DEFAULT)
+        try:
+            self._check_category_dirs(self._sftp, create=create_dirs)
+        except Exception:
+            self._close()
+            raise
+        return self._sftp
+
+    def _check_category_dirs(self, sftp, create=False):
+        """AUDIT FIX: a missing category dir means the remote volume is gone
+        (unmounted, swapped); recreating it on every connect put an empty tree on
+        the root fs. Only node add / test connection create them."""
+        remote_base = self._config.get('remote_path', '/opt/onegy-storage')
         for cat in ('files', 'notes', 'thumbnails'):
             cat_path = f'{remote_base}/{cat}'
             try:
-                self._sftp.stat(cat_path)
+                sftp.stat(cat_path)
             except FileNotFoundError:
-                self._mkdir_p(cat_path)
-        return self._sftp
+                if not create:
+                    hostname = self._config.get('hostname', 'unknown-host')
+                    raise IOError(f'SSH STORAGE DIR MISSING ON {hostname}: {cat_path} (remote volume not mounted?)')
+                self._mkdir_p_sftp(sftp, cat_path)
+
+    @_serialize_shared_ssh_connection()
+    def ensure_storage_dirs(self):
+        """Create missing category dirs (node add / test connection only)."""
+        self._check_category_dirs(self._connect(create_dirs=True), create=True)
 
     def _connect_thread(self):
         """Get or create a per-thread SFTP connection for parallel replication."""
@@ -585,7 +610,6 @@ class _SSHBackend(_StorageBackend):
         hostname = self._config['hostname']
         port = self._config.get('port', 22)
         username = self._config['username']
-        remote_base = self._config.get('remote_path', '/opt/onegy-storage')
         sock = _connect_storage_node_socket(hostname, port, self._CONNECT_TIMEOUT)
         try:
             transport = paramiko.Transport(sock)
@@ -606,12 +630,7 @@ class _SSHBackend(_StorageBackend):
             raise
         try:
             self._set_channel_timeout(sftp, self._TIMEOUT_DEFAULT)
-            for cat in ('files', 'notes', 'thumbnails'):
-                cat_path = f'{remote_base}/{cat}'
-                try:
-                    sftp.stat(cat_path)
-                except FileNotFoundError:
-                    self._mkdir_p_sftp(sftp, cat_path)
+            self._check_category_dirs(sftp)
         except Exception:
             # Not tracked yet, so neither _close_thread() nor close_all_threads()
             # would ever reach these handles.
@@ -665,9 +684,6 @@ class _SSHBackend(_StorageBackend):
             except Exception:
                 pass
         self._close_thread()
-
-    def _mkdir_p(self, remote_path):
-        self._mkdir_p_sftp(self._sftp, remote_path)
 
     def _mkdir_p_sftp(self, sftp, remote_path):
         dirs_to_create = []
@@ -839,7 +855,6 @@ class _SSHBackend(_StorageBackend):
             verify_checksum=False, local_hash=None):
         """Upload a file to the remote via SFTP.
         Uses atomic temp-file + rename to prevent partial/corrupt files on the remote.
-        Falls back to direct overwrite if the remote filesystem doesn't support rename.
         After transfer, verifies the remote file size matches the local source.
         If verify_checksum=True and local_hash is provided, also verifies the SHA-256
         hash by running sha256sum on the remote host and comparing."""
@@ -856,97 +871,75 @@ class _SSHBackend(_StorageBackend):
             final_path = self._remote_path(category, file_id)
             local_size = os.path.getsize(local_path)
 
-            if self._atomic_rename_supported:
-                # Atomic write: upload to .tmp file, then rename
-                import secrets as _secrets
-                tmp_suffix = _secrets.token_hex(4)
-                tmp_path = f'{final_path}.tmp.{tmp_suffix}'
-                try:
-                    sftp.put(local_path, tmp_path)
-                    # Verify size before rename
-                    remote_stat = sftp.stat(tmp_path)
-                    if remote_stat.st_size != local_size:
-                        try:
-                            sftp.remove(tmp_path)
-                        except Exception:
-                            pass
-                        raise IOError(f'SFTP size mismatch after upload: local={local_size}, remote={remote_stat.st_size}')
-                    # Verify SHA-256 hash on remote before rename (if enabled)
-                    if verify_checksum and local_hash:
-                        try:
-                            _hash_confirmed = self._verify_remote_hash(
-                                tmp_path, local_hash, use_thread_conn, 'upload')
-                        except IOError:
-                            try:
-                                sftp.remove(tmp_path)
-                            except Exception:
-                                pass
-                            raise
-                    # AUDIT FIX P1-3: best-effort fsync of the temp file
-                    # before the atomic rename, so the data is durable on
-                    # the remote filesystem before the old file is replaced.
-                    # If the server lacks fsync@openssh.com, the size/hash
-                    # verification above is the remaining safeguard.
-                    self._sftp_fsync_best_effort(sftp, tmp_path)
-                    # Atomic rename (POSIX rename overwrites existing file atomically)
-                    try:
-                        sftp.posix_rename(tmp_path, final_path)
-                    except (AttributeError, IOError, OSError) as posix_err:
-                        # A regular SFTP rename is safe only for a new key. Never
-                        # remove or overwrite a known-good destination merely
-                        # because atomic replacement is unavailable.
-                        destination_missing = False
-                        try:
-                            sftp.stat(final_path)
-                        except FileNotFoundError:
-                            destination_missing = True
-                        except OSError as stat_err:
-                            destination_missing = stat_err.errno == 2
-                        if not destination_missing:
-                            try:
-                                sftp.remove(tmp_path)
-                            except Exception:
-                                pass
-                            raise IOError(
-                                f'SFTP atomic replacement unavailable; existing destination preserved: {final_path}'
-                            ) from posix_err
-                        try:
-                            sftp.rename(tmp_path, final_path)
-                        except Exception as rename_err:
-                            try:
-                                sftp.remove(tmp_path)
-                            except Exception:
-                                pass
-                            raise IOError(f'SFTP rename failed for new destination: {rename_err}') from rename_err
-                except Exception:
-                    # Clean up temp file on any transfer failure (IOError included:
-                    # it aliases OSError, so most SFTP failures land here).
+            # Atomic write: upload to .tmp file, then rename
+            import secrets as _secrets
+            tmp_suffix = _secrets.token_hex(4)
+            tmp_path = f'{final_path}.tmp.{tmp_suffix}'
+            try:
+                sftp.put(local_path, tmp_path)
+                # Verify size before rename
+                remote_stat = sftp.stat(tmp_path)
+                if remote_stat.st_size != local_size:
                     try:
                         sftp.remove(tmp_path)
                     except Exception:
                         pass
-                    raise
-            else:
-                # Direct write (fallback when atomic rename is not supported)
-                sftp.put(local_path, final_path)
-                remote_stat = sftp.stat(final_path)
-                if remote_stat.st_size != local_size:
-                    try:
-                        sftp.remove(final_path)
-                    except Exception:
-                        pass
                     raise IOError(f'SFTP size mismatch after upload: local={local_size}, remote={remote_stat.st_size}')
-                # Verify hash after direct write
+                # Verify SHA-256 hash on remote before rename (if enabled)
                 if verify_checksum and local_hash:
                     try:
                         _hash_confirmed = self._verify_remote_hash(
-                            final_path, local_hash, use_thread_conn, 'upload (direct)')
+                            tmp_path, local_hash, use_thread_conn, 'upload')
                     except IOError:
                         try:
-                            sftp.remove(final_path)
+                            sftp.remove(tmp_path)
                         except Exception:
                             pass
                         raise
+                # AUDIT FIX P1-3: best-effort fsync of the temp file
+                # before the atomic rename, so the data is durable on
+                # the remote filesystem before the old file is replaced.
+                # If the server lacks fsync@openssh.com, the size/hash
+                # verification above is the remaining safeguard.
+                self._sftp_fsync_best_effort(sftp, tmp_path)
+                # Atomic rename (POSIX rename overwrites existing file atomically)
+                try:
+                    sftp.posix_rename(tmp_path, final_path)
+                except (AttributeError, IOError, OSError) as posix_err:
+                    # A regular SFTP rename is safe only for a new key. Never
+                    # remove or overwrite a known-good destination merely
+                    # because atomic replacement is unavailable.
+                    destination_missing = False
+                    try:
+                        sftp.stat(final_path)
+                    except FileNotFoundError:
+                        destination_missing = True
+                    except OSError as stat_err:
+                        destination_missing = stat_err.errno == 2
+                    if not destination_missing:
+                        try:
+                            sftp.remove(tmp_path)
+                        except Exception:
+                            pass
+                        raise IOError(
+                            f'SFTP atomic replacement unavailable; existing destination preserved: {final_path}'
+                        ) from posix_err
+                    try:
+                        sftp.rename(tmp_path, final_path)
+                    except Exception as rename_err:
+                        try:
+                            sftp.remove(tmp_path)
+                        except Exception:
+                            pass
+                        raise IOError(f'SFTP rename failed for new destination: {rename_err}') from rename_err
+            except Exception:
+                # Clean up temp file on any transfer failure (IOError included:
+                # it aliases OSError, so most SFTP failures land here).
+                try:
+                    sftp.remove(tmp_path)
+                except Exception:
+                    pass
+                raise
         except Exception:
             if use_thread_conn:
                 self._close_thread()
@@ -1068,9 +1061,8 @@ class _SSHBackend(_StorageBackend):
             remote_base = self._config.get('remote_path', '/opt/onegy-storage')
             return sftp.listdir(f'{remote_base}/{category}')
         except Exception as e:
-            if getattr(e, 'errno', None) == 2:
-                return []  # category directory not created yet
-            # Never report a failed listing as an empty one.
+            # Never report a failed listing as an empty one; a missing category
+            # dir means the remote volume is gone, not empty.
             raise IOError(f'SSH listing failed for {category}: {e}') from e
 
     @_serialize_shared_ssh_connection()

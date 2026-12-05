@@ -16,7 +16,7 @@
 //   music-player.js             window.MusicPlayer and init (load last)
 // Loaded on first use (mp._loadPart, URLs on the player element):
 //   music-player-fullscreen.js    mobile fullscreen view, swipe gestures (narrow or touch screens)
-//   music-player-fx.js            visualizer, chaos mode (when the visualizer can show)
+//   music-player-fx.js            visualizer looks, chaos mode (when the visualizer can show)
 //   music-player-phantom.js       phantom mode (mirroring a remote device)
 //   music-player-e2e.js           E2E encrypted track loading
 //   music-player-devices-panel.js devices panel list

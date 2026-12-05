@@ -407,6 +407,10 @@ class _StorageManagerScrub:
             db.not_(db.or_(*[_outstanding(nid) for nid in sorted(disabled)])),
         )
 
+    # Prefix of every last_error the scrub writes, so triage can tell its
+    # verdict on a local copy from an ordinary transfer failure.
+    SCRUB_VERDICT_MARK = 'SCRUB: '
+
     def reset_failed_replication_state(self, exhausted_only=False, include_deferred_deletes=True):
         """Reset failed replica state so replication can resume after an operator fix."""
         with self._state_lock:
@@ -426,13 +430,17 @@ class _StorageManagerScrub:
                     row.verified_at = None
                 counts[category_name] = len(rows)
 
-            file_query = FileReplica.query.filter_by(status='error')
-            note_query = NoteReplica.query.filter_by(status='error')
-            thumb_query = ThumbnailReplica.query.filter_by(status='error')
+            # 'missing' is parked too (no source when last checked): retry it.
+            file_query = FileReplica.query.filter(FileReplica.status.in_(('error', 'missing')))
+            note_query = NoteReplica.query.filter(NoteReplica.status.in_(('error', 'missing')))
+            thumb_query = ThumbnailReplica.query.filter(ThumbnailReplica.status.in_(('error', 'missing')))
             if exhausted_only:
-                file_query = file_query.filter(FileReplica.error_count >= self.MAX_ERROR_RETRIES)
-                note_query = note_query.filter(NoteReplica.error_count >= self.MAX_ERROR_RETRIES)
-                thumb_query = thumb_query.filter(ThumbnailReplica.error_count >= self.MAX_ERROR_RETRIES)
+                file_query = file_query.filter(db.or_(
+                    FileReplica.status == 'missing', FileReplica.error_count >= self.MAX_ERROR_RETRIES))
+                note_query = note_query.filter(db.or_(
+                    NoteReplica.status == 'missing', NoteReplica.error_count >= self.MAX_ERROR_RETRIES))
+                thumb_query = thumb_query.filter(db.or_(
+                    ThumbnailReplica.status == 'missing', ThumbnailReplica.error_count >= self.MAX_ERROR_RETRIES))
 
             _reset_query(file_query, 'files')
             _reset_query(note_query, 'notes')
@@ -1078,7 +1086,7 @@ class _StorageManagerScrub:
         # detection is not a failed delivery attempt. The conditional
         # UPDATE also guarantees we never clobber a row a concurrent
         # re-upload already moved to 'pending' during the probe window.
-        if self._scrub_persist(model, item['replica'], {'status': 'error', 'last_error': reason[:500]},
+        if self._scrub_persist(model, item['replica'], {'status': 'error', 'last_error': f'{self.SCRUB_VERDICT_MARK}{label}: {reason}'[:500]},
                                snapshot=self._scrub_item_snapshot(item)):
             print(f'[SCRUB] {label}: {reason}')
             stats['corrupted'] += 1

@@ -126,6 +126,20 @@ def cleanup_expired_files():
     # the actual row+payload deletion happens, so burn-after-N semantics
     # still hold, just delayed. Same capped-batch + lifecycle-lock + atomic
     # staging pattern as the expired-file branch above.
+    # AUDIT FIX: an exhausted row whose burn stamp failed in the stream finalizer
+    # is stamped here; the grace and in-use check below still cover its stream.
+    try:
+        restamped = db.session.query(File).filter(
+            File.pending_delete_at.is_(None),
+            File.max_downloads.isnot(None),
+            db.func.coalesce(File.download_count, 0) >= File.max_downloads,
+        ).update({'pending_delete_at': now}, synchronize_session=False)
+        db.session.commit()
+        if restamped:
+            print(f'[CLEANUP] Marked {restamped} exhausted download-limit file(s) for deferred deletion')
+    except Exception as e:
+        db.session.rollback()
+        print(f'[CLEANUP] Failed to mark exhausted download-limit files: {e}')
     burned = _take_capped_batch(
         db.session.query(File.id, File.registered_user_id).filter(
             File.pending_delete_at.isnot(None),
@@ -219,7 +233,14 @@ def cleanup_expired_files():
     # previously the folder branch destroyed every descendant file using only the
     # ROOT folder's timer, so a file trashed an hour ago inside a folder trashed
     # 49 hours ago lost 47 hours of its retention.
-    retention_hours = get_trash_retention_hours()
+    try:
+        retention_hours = get_trash_retention_hours(strict=True)
+    except Exception as e:
+        # AUDIT FIX E2: never purge with a fallback window; the trash purge
+        # phases below are the rest of this function.
+        db.session.rollback()
+        print(f'[CLEANUP] Could not read trash_retention_hours; skipping the trash purge this pass: {e}')
+        return
     trash_cutoff = now - timedelta(hours=retention_hours)
     
     # Purge trashed folders whose own retention window has elapsed.
@@ -477,7 +498,7 @@ def cleanup_stale_security_state():
                 removed += 1
             except FileNotFoundError:
                 pass
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             # Corrupt state fails closed on request paths. Do not erase it and
             # accidentally make a consumed nonce or ticket reusable.
             print(f'[CLEANUP] Retaining unreadable security state: {e}')

@@ -462,11 +462,15 @@ func (m *Manager) fetchMasterKey(ctx context.Context, client *api.Client, wrappi
 // failure leaves them in memory only (after a restart only the password opens
 // them): it is logged and shown in account.status until a write succeeds.
 func (m *Manager) persist() error {
-	sealed := m.hasMasterAtRest(context.Background())
+	sealed, err := m.hasMasterAtRest(context.Background())
+	if err != nil { // AUDIT FIX: unknown, so never write the raw master key
+		slog.Error("could not read the sealed master key; saving the device secrets without it", "err", err)
+		sealed = true
+	}
 	m.mu.Lock()
 	b, _ := json.Marshal(m.secretsLocked(!sealed))
 	m.mu.Unlock()
-	err := m.ks.Set(secretsName, string(b))
+	err = m.ks.Set(secretsName, string(b))
 	m.mu.Lock()
 	m.ksErr = ""
 	if err != nil {
@@ -681,10 +685,12 @@ func (m *Manager) unlockedApp(ctx context.Context, res *api.UnlockResponse) erro
 			if err != nil {
 				return err
 			}
+			if err := m.db.PoolClear(ctx); err != nil { // sealed under a pool key that is gone
+				return err
+			}
 			m.mu.Lock()
 			m.poolKey, m.treeKeys, m.keysOpen = pool, map[int64][]byte{}, true
 			m.mu.Unlock()
-			m.db.PoolClear(ctx) // sealed under a pool key that is gone
 			if err := m.sealScope(ctx); err != nil {
 				return err
 			}
@@ -954,7 +960,11 @@ func (m *Manager) lockLocal(ctx context.Context) {
 	client := m.client
 	m.mu.Unlock()
 	client.SetGrant("")
-	if m.hasMasterAtRest(ctx) {
+	sealed, err := m.hasMasterAtRest(ctx)
+	if err != nil { // AUDIT FIX: fail closed: the password brings the master key back
+		slog.Error("could not read the sealed master key; wiping it from memory anyway", "err", err)
+	}
+	if sealed || err != nil {
 		m.mu.Lock()
 		clear(m.masterKey)
 		clear(m.masterShare)

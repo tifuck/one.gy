@@ -361,14 +361,23 @@ def admin_api_storage_nodes_update(node_id):
         node.set_config(existing_config)
 
     db.session.commit()
-    storage.invalidate_tracked_storage_breakdowns()
-    storage._bump_backends_version()
-    # Refresh backend if config changed
-    storage.refresh_backends()
-    if not was_enabled and node.is_enabled:
-        reset = storage.reactivate_pending_remote_deletes_for_node(node.id)
-        if reset > 0:
-            print(f'[ADMIN] Re-activated {reset} deferred delete(s) for re-enabled node {node_id}')
+    # AUDIT FIX: the change is saved; a failed refresh is a warning, not a 500.
+    try:
+        storage.invalidate_tracked_storage_breakdowns()
+        storage._bump_backends_version()
+        # Refresh backend if config changed
+        storage.refresh_backends()
+        if not was_enabled and node.is_enabled:
+            reset = storage.reactivate_pending_remote_deletes_for_node(node.id)
+            if reset > 0:
+                print(f'[ADMIN] Re-activated {reset} deferred delete(s) for re-enabled node {node_id}')
+    except Exception as e:
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+        print(f'[ERROR] [ADMIN] Storage node {node_id} saved but refreshing the storage backends failed: {e}')
+        return jsonify({'success': True, 'warning': 'SAVED, BUT THE STORAGE BACKENDS COULD NOT BE REFRESHED. CHECK THE LOGS'})
     print(f'[ADMIN] Updated storage node {node_id}: {node.name}')
     return jsonify({'success': True})
 

@@ -289,35 +289,44 @@ def _startup_reconcile_note_state():
         for idx, (note_id, note_size, note_version, note_checksum, note_created_at) in enumerate(note_rows, start=1):
             last_note_created_at = note_created_at
             last_note_id = note_id
-            source_path = storage.get_note_path(note_id)
-            if source_path and os.path.isfile(source_path):
-                disk_size = os.path.getsize(source_path)
-                # AUDIT FIX (O1): only fill NULL fields. A recorded checksum is never
-                # replaced by the local hash: on mismatch the DB stays as-is, so
-                # queue_note_replication pulls a verified remote instead of
-                # spreading corrupt local bytes over good replicas.
-                local_checksum = None
-                if not note_checksum or note_size is None:
-                    local_checksum = storage._sha256_file(source_path)
-                needs_version = (not note_version) or int(note_version) < 1
-                needs_checksum = (not note_checksum and bool(local_checksum)
-                                  and (note_size is None or int(note_size) == int(disk_size)))
-                checksum = local_checksum if needs_checksum else note_checksum
-                needs_size = note_size is None and (needs_checksum or local_checksum == note_checksum)
-                if needs_version or needs_checksum or needs_size:
-                    # Only materialise the ORM row when something actually changes.
-                    note_obj = db.session.get(Note, note_id)
-                    if note_obj:
-                        if needs_version:
-                            note_obj.content_version = 1
-                        if needs_checksum:
-                            note_obj.content_checksum = checksum
-                        if needs_size:
-                            note_obj.size = int(disk_size)
-                        note_state_backfilled += 1
-            repaired = storage.queue_note_replication(note_id, verified_at=datetime.now(timezone.utc))
-            if repaired and (repaired['remote_reset'] > 0 or repaired.get('source_node_id') is not None):
-                note_replication_requeued += 1
+            try:
+                source_path = storage.get_note_path(note_id)
+                if source_path and os.path.isfile(source_path):
+                    disk_size = os.path.getsize(source_path)
+                    # AUDIT FIX (O1): only fill NULL fields. A recorded checksum is never
+                    # replaced by the local hash: on mismatch the DB stays as-is, so
+                    # queue_note_replication pulls a verified remote instead of
+                    # spreading corrupt local bytes over good replicas.
+                    local_checksum = None
+                    if not note_checksum or note_size is None:
+                        local_checksum = storage._sha256_file(source_path)
+                    needs_version = (not note_version) or int(note_version) < 1
+                    needs_checksum = (not note_checksum and bool(local_checksum)
+                                      and (note_size is None or int(note_size) == int(disk_size)))
+                    checksum = local_checksum if needs_checksum else note_checksum
+                    needs_size = note_size is None and (needs_checksum or local_checksum == note_checksum)
+                    if needs_version or needs_checksum or needs_size:
+                        # Only materialise the ORM row when something actually changes.
+                        note_obj = db.session.get(Note, note_id)
+                        if note_obj:
+                            if needs_version:
+                                note_obj.content_version = 1
+                            if needs_checksum:
+                                note_obj.content_checksum = checksum
+                            if needs_size:
+                                note_obj.size = int(disk_size)
+                            note_state_backfilled += 1
+                repaired = storage.queue_note_replication(note_id, verified_at=datetime.now(timezone.utc))
+                if repaired and (repaired['remote_reset'] > 0 or repaired.get('source_node_id') is not None):
+                    note_replication_requeued += 1
+            except OSError as e:
+                # AUDIT FIX E7: one bad row must not abort (and so repeat) the whole pass.
+                print(f'[STARTUP] Skipping note reconcile for {note_id}: {e}')
+                continue
+            except Exception as e:
+                db.session.rollback()
+                print(f'[STARTUP] Skipping note reconcile for {note_id}: {e}')
+                continue
             if idx % 100 == 0:
                 db.session.commit()
         db.session.commit()
@@ -434,44 +443,49 @@ def _startup_reconcile_file_disk_state(file_replication_requeue_ids):
             last_upload_id = file_id
             try:
                 file_path = storage.get_file_path(stored_filename)
+                if not file_path or not os.path.exists(file_path):
+                    continue
+                disk_size = os.path.getsize(file_path)
+                local_checksum = storage._sha256_file(file_path)
+                corroborated = storage._local_payload_corroborated(file_id, local_checksum, disk_size)
+                fill_disk_size = (known_disk_size is None and corroborated)
+                fill_checksum = (not known_checksum and corroborated)
+                if known_disk_size is None and not corroborated:
+                    print(f'[WARNING] File {file_id} has no disk_size and no replica corroborates the '
+                          f'local copy ({disk_size} bytes); leaving it NULL for the integrity scrub')
+                elif known_disk_size is not None and int(known_disk_size or 0) != int(disk_size):
+                    print(f'[WARNING] Local copy of {file_id} is {disk_size} bytes but the authoritative '
+                          f'disk_size is {known_disk_size}; refusing to adopt the local size')
+                if not known_checksum and not corroborated:
+                    print(f'[WARNING] File {file_id} has no payload_checksum and no replica corroborates '
+                          f'the local copy; leaving it NULL for the integrity scrub')
+                if not (fill_disk_size or fill_checksum):
+                    continue
+                file_row = db.session.get(File, file_id)
+                if not file_row:
+                    continue
+                if fill_disk_size:
+                    file_row.disk_size = disk_size
+                    file_disk_state_fixed += 1
+                if fill_checksum:
+                    file_row.payload_checksum = local_checksum
+                    file_disk_state_fixed += 1
+                if file_row.is_e2e_encrypted and not file_row.content_hash and file_row.payload_checksum:
+                    file_row.content_hash = file_row.payload_checksum
+                    file_disk_state_fixed += 1
+                if (file_row.is_e2e_encrypted and file_row.disk_size is not None
+                        and file_row.size != file_row.disk_size):
+                    file_row.size = file_row.disk_size
+                    e2e_size_fixed += 1
+                file_replication_requeue_ids.add(file_id)
             except OSError as e:
                 print(f'[STARTUP] Skipping payload-state reconcile for {file_id}: {e}')
                 continue
-            if not file_path or not os.path.exists(file_path):
+            except Exception as e:
+                # AUDIT FIX E7: as in the note pass, skip the row instead of aborting.
+                db.session.rollback()
+                print(f'[STARTUP] Skipping payload-state reconcile for {file_id}: {e}')
                 continue
-            disk_size = os.path.getsize(file_path)
-            local_checksum = storage._sha256_file(file_path)
-            corroborated = storage._local_payload_corroborated(file_id, local_checksum, disk_size)
-            fill_disk_size = (known_disk_size is None and corroborated)
-            fill_checksum = (not known_checksum and corroborated)
-            if known_disk_size is None and not corroborated:
-                print(f'[WARNING] File {file_id} has no disk_size and no replica corroborates the '
-                      f'local copy ({disk_size} bytes); leaving it NULL for the integrity scrub')
-            elif known_disk_size is not None and int(known_disk_size or 0) != int(disk_size):
-                print(f'[WARNING] Local copy of {file_id} is {disk_size} bytes but the authoritative '
-                      f'disk_size is {known_disk_size}; refusing to adopt the local size')
-            if not known_checksum and not corroborated:
-                print(f'[WARNING] File {file_id} has no payload_checksum and no replica corroborates '
-                      f'the local copy; leaving it NULL for the integrity scrub')
-            if not (fill_disk_size or fill_checksum):
-                continue
-            file_row = db.session.get(File, file_id)
-            if not file_row:
-                continue
-            if fill_disk_size:
-                file_row.disk_size = disk_size
-                file_disk_state_fixed += 1
-            if fill_checksum:
-                file_row.payload_checksum = local_checksum
-                file_disk_state_fixed += 1
-            if file_row.is_e2e_encrypted and not file_row.content_hash and file_row.payload_checksum:
-                file_row.content_hash = file_row.payload_checksum
-                file_disk_state_fixed += 1
-            if (file_row.is_e2e_encrypted and file_row.disk_size is not None
-                    and file_row.size != file_row.disk_size):
-                file_row.size = file_row.disk_size
-                e2e_size_fixed += 1
-            file_replication_requeue_ids.add(file_id)
         db.session.commit()
         if file_pass_complete:
             _persist_job_timestamp('startup_file_state_reconcile_at', file_pass_started_at)

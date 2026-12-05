@@ -89,11 +89,11 @@ type Config struct {
 	} `json:"limits"`
 }
 
-func parseConfig(raw string) Config {
+func parseConfig(raw string) (Config, error) {
 	c := Config{ConflictPolicy: "keep_both", IssueMode: "smart", PropagateDeletes: true, DebrisDays: 30, KeepExecBit: true}
 	c.Schedule.Mode = "live"
-	json.Unmarshal([]byte(raw), &c)
-	return c
+	err := json.Unmarshal([]byte(raw), &c)
+	return c, err
 }
 
 // Stats is the IPC Sync.stats part the runner knows: what is left (counted
@@ -299,7 +299,15 @@ func (r *Runner) Pass(ctx context.Context) error {
 	if row == nil {
 		return ErrGone
 	}
-	cfg := parseConfig(row.Config)
+	cfg, err := parseConfig(row.Config)
+	if err != nil {
+		// AUDIT FIX: never run on defaults the user may have changed (propagate_deletes).
+		slog.Error("sync settings unreadable", "sync_id", r.ID, "err", err)
+		r.setState(ctx, "stalled", false)
+		r.syncIssues(ctx, []reconcile.Issue{{Kind: "sync_error", Message: "This sync's settings cannot be read. Nothing is synced; remove the sync and add the folder again.",
+			Actions: []string{"retry", "remove_sync"}}})
+		return nil
+	}
 	if paused, why := r.pausedBy(row, cfg); paused {
 		r.setDetail(why)
 		r.setState(ctx, "paused", false)

@@ -108,8 +108,13 @@ const OneGyCrypto = (function() {
           const cb = _workerCallbacks.get(id)
           if (cb) {
             _workerCallbacks.delete(id)
-            if (error) cb.reject(new Error(error))
-            else cb.resolve(result)
+            if (error) {
+              // The op itself failed (e.g. a GCM auth failure): not a reason
+              // to rerun it on the main thread (see encryptFileData).
+              const opErr = new Error(error)
+              opErr.workerOpFailed = true
+              cb.reject(opErr)
+            } else cb.resolve(result)
           }
         }
         worker.onerror = function(err) {
@@ -943,8 +948,10 @@ const OneGyCrypto = (function() {
       }, [dataCopy], onProgress)
       if (onProgress) onProgress(100)
       return result.encrypted
-    } catch (_) {
-      // Fall back to main thread
+    } catch (err) {
+      // AUDIT FIX: fall back to the main thread only when the worker is
+      // unavailable; an error from the operation itself is final.
+      if (err && err.workerOpFailed) throw err
     }
     if (typeof Blob !== 'undefined' && data instanceof Blob) {
       return _encryptBlobMainThread(data, fileKey, onProgress)
@@ -1076,8 +1083,9 @@ const OneGyCrypto = (function() {
       }, [dataCopy], onProgress)
       if (onProgress) onProgress(100)
       return result.decrypted
-    } catch (_) {
-      // Fall back to main thread
+    } catch (err) {
+      // AUDIT FIX: as in encryptFileData, only a missing worker falls back.
+      if (err && err.workerOpFailed) throw err
     }
     return _decryptFileDataMainThread(encryptedData, fileKey, onProgress)
   }

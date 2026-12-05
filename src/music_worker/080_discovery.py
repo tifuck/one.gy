@@ -584,6 +584,26 @@ def artists_due(limit=20):
         return [a.id for a in rows]
 
 
+# A failed scan is retried after this, doubling per failure in a row up to a week,
+# so one broken artist cannot hold the top of artists_due().
+SCAN_RETRY = timedelta(hours=1)
+SCAN_RETRY_MAX = timedelta(days=7)
+_SCAN_FAILS = {}
+
+
+def artist_scan_failed(artist_row_id):
+    """Push a failed artist's next scan back and log why."""
+    import traceback
+    fails = _SCAN_FAILS[artist_row_id] = _SCAN_FAILS.get(artist_row_id, 0) + 1
+    delay = min(SCAN_RETRY * 2 ** (fails - 1), SCAN_RETRY_MAX)
+    log(f'artist {artist_row_id}: scan failed ({fails} in a row); next try in {delay}: {traceback.format_exc(limit=5)}')
+    with app.app_context():
+        artist = db.session.get(MusicArtist, artist_row_id)
+        if artist is not None:
+            artist.next_scan_at = now() + delay
+            db.session.commit()
+
+
 def artists_due_count():
     with app.app_context():
         return MusicArtist.query.filter(MusicArtist.next_scan_at.isnot(None), MusicArtist.next_scan_at <= now()).count()

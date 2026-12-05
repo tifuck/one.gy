@@ -1,5 +1,8 @@
 class _StorageManagerReads:
 
+    # Longest a read waits for another request's remote stage of the same object.
+    CACHE_STAGE_LOCK_TIMEOUT_SECONDS = 30
+
     def _mark_replica_verification_error(self, replica, message):
         # AUDIT FIX F-6 (5th audit): this is called from the READ/failover path,
         # which runs inside arbitrary web requests. The previous implementation
@@ -188,21 +191,6 @@ class _StorageManagerReads:
         except OSError:
             pass
 
-    def _log_size_only_read_warning(self, category, disk_id, node_id):
-        key = (category, disk_id, node_id)
-        now = time.monotonic()
-        with self._size_only_read_warnings_lock:
-            last = self._size_only_read_warnings.get(key)
-            if last is not None and (now - last) < self.SIZE_ONLY_READ_WARN_COOLDOWN_SECONDS:
-                return
-            self._size_only_read_warnings[key] = now
-            if len(self._size_only_read_warnings) > 2048:
-                self._size_only_read_warnings = {key: now}
-        print(
-            f'[STORAGE] [WARNING] Serving {category}/{disk_id} from {self._node_name(node_id)} '
-            f'with SIZE-ONLY verification (remote checksum unavailable)'
-        )
-
     def _stage_remote_into_cache(self, backend, category, disk_id, cache_path,
                                  expected_size, expected_checksum, label):
         """AUDIT FIX F6: fetch a remote object into a UNIQUE temp file, validate it,
@@ -219,7 +207,12 @@ class _StorageManagerReads:
         cache_dir = os.path.dirname(cache_path) or '.'
         # AUDIT FIX (S3): single-flight across workers -- concurrent cold reads of one
         # object wait for the first stager and then reuse its verified copy.
-        stage_lock = _acquire_scoped_lock(cache_path, prefix='cache_stage')
+        # AUDIT FIX: bounded wait -- the holder keeps the lock for its whole remote
+        # download, so an unbounded waiter pinned a gthread; fail closed instead.
+        stage_lock = _acquire_scoped_lock(cache_path, prefix='cache_stage',
+                                          timeout=self.CACHE_STAGE_LOCK_TIMEOUT_SECONDS)
+        if stage_lock is None:
+            raise IOError(f'READ CACHE STAGING OF {label} IS BUSY IN ANOTHER REQUEST')
         try:
             if (expected_checksum and os.path.isfile(cache_path)
                     and self._cache_payload_valid(cache_path, expected_size, expected_checksum, label, remember=True)):
@@ -691,22 +684,15 @@ class _StorageManagerReads:
                         f'VERIFICATION FAILED DURING REMOTE READ: files/{filename} SIZE MISMATCH ON NODE {replica.node_id}'
                     )
                     continue
-                remote_checksum = self._remote_checksum_hex(backend, 'files', filename)
-                if remote_checksum and remote_checksum != expected_checksum:
-                    self._mark_replica_verification_error(
-                        replica,
-                        f'VERIFICATION FAILED DURING REMOTE READ: files/{filename} CHECKSUM MISMATCH ON NODE {replica.node_id}'
-                    )
-                    continue
                 if isinstance(backend, _LocalBackend):
                     return backend.get_path('files', filename)
                 # _stage_remote_into_cache re-hashes the downloaded bytes against
                 # expected_checksum before publishing, so an unverified-tier
                 # replica is proven correct here before it is ever served.
+                # AUDIT FIX: hence no remote sha256sum first -- it ran under the
+                # shared SSH connection lock for up to 2x300s per read.
                 if self._stage_remote_into_cache(backend, 'files', filename, cache_path,
                                                  expected_size, expected_checksum, f'files/{filename}'):
-                    if not remote_checksum:
-                        self._log_size_only_read_warning('files', filename, replica.node_id)
                     if _replica_unverified:
                         print(f'[STORAGE] [WARNING] Served files/{filename} via failover from '
                               f'{self._node_name(replica.node_id)} whose replica row carried NO recorded '

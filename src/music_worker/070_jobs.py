@@ -135,17 +135,29 @@ def jobs_lease(limit=1):
 
 
 def _job_update(job_id, **fields):
+    """Write a leased job's result, only while this worker still holds the lease:
+    a result that comes back after the lease expired is logged and dropped."""
+    values = {getattr(MusicJob, key): value for key, value in fields.items()}
+    values.update({MusicJob.lease_owner: None, MusicJob.lease_expires: None, MusicJob.updated_at: now()})
     with app.app_context():
-        job = db.session.get(MusicJob, job_id)
-        if job is None:
-            return None
-        for key, value in fields.items():
-            setattr(job, key, value)
-        job.lease_owner = None
-        job.lease_expires = None
-        job.updated_at = now()
+        n = MusicJob.query.filter(MusicJob.id == job_id, MusicJob.state == 'leased',
+                                  MusicJob.lease_owner == WORKER_ID).update(values, synchronize_session=False)
         db.session.commit()
-        return job
+    if not n:
+        log(f'job {job_id}: lease lost; result dropped ({fields.get("state")} {fields.get("error_code") or ""})')
+    return n
+
+
+def job_renew(job_id):
+    """Extend this worker's lease on a job; False when the lease was lost."""
+    with app.app_context():
+        n = MusicJob.query.filter(MusicJob.id == job_id, MusicJob.state == 'leased',
+                                  MusicJob.lease_owner == WORKER_ID).update(
+            {MusicJob.lease_expires: now() + timedelta(seconds=LEASE_SECONDS)}, synchronize_session=False)
+        db.session.commit()
+    if not n:
+        log(f'job {job_id}: lease lost; dropped')
+    return bool(n)
 
 
 def job_finish(job_id, state, song_id=None, code=None, detail=None):

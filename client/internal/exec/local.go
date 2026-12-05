@@ -145,11 +145,6 @@ func (x *Executor) deleteLocal(ctx context.Context, j *job) error {
 		if err != nil || !ok {
 			return orSuperseded(err)
 		}
-		if o.EntryKind == localfs.KindDir && o.Base != nil {
-			if err := x.subtreeSynced(ctx, o); err != nil {
-				return err
-			}
-		}
 		if err := j.set(ctx, state.OpStaged); err != nil {
 			return err
 		}
@@ -162,6 +157,13 @@ func (x *Executor) deleteLocal(ctx context.Context, j *job) error {
 		if there { // else: moved before a crash, or deleted meanwhile
 			if ok, err := x.matches(o.Path, o.Local); err != nil || !ok {
 				return orSuperseded(err)
+			}
+			// AUDIT FIX: checked when staged, so a folder Recover resumes after a
+			// crash keeps what was added inside it meanwhile.
+			if o.EntryKind == localfs.KindDir && o.Base != nil {
+				if err := x.subtreeSynced(ctx, o); err != nil {
+					return err
+				}
 			}
 			d, err := localfs.MoveToDebris(x.s.Root, o.Path, time.Now())
 			if err != nil {

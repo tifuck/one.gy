@@ -21,6 +21,8 @@ MONITOR_HEARTBEAT_STALE_SECONDS = 120
 MONITOR_DB_BACKUP_MAX_AGE = 13 * 3600
 MONITOR_FULL_BACKUP_MAX_AGE = 50 * 3600
 MONITOR_DISK_WARN_PERCENT = 90
+MONITOR_CLEANUP_OVERDUE_SECONDS = 30 * 60   # cleanup_job runs every 5 min
+MONITOR_STATE_LOCK_TIMEOUT = 20.0
 _MONITOR_KINDS = ('file', 'note', 'thumbnail')
 _monitor_cache = {'at': 0.0, 'state': None}
 _monitor_cache_lock = threading.Lock()
@@ -171,9 +173,11 @@ def _build_monitor_state():
                          'interval': int(get_numeric_setting('health_check_interval') or 0)},
         'integrity_scrub': {'last': int(_load_job_timestamp('last_integrity_scrub_at')),
                             'interval': int(get_numeric_setting('integrity_scrub_interval') or 0)},
+        'cleanup': {'last': int(_load_job_timestamp('last_cleanup_at')), 'interval': 300},
     }
     state['backups'] = _collect_backup_state()
     state['missing_unique_indexes'] = _missing_unique_indexes()
+    state['unwidened_columns'] = [f'{table.name}.{column.name}' for table, column in _unwidened_longtext_columns()]
     try:
         disk = shutil.disk_usage(app.config['UPLOAD_FOLDER'])
         state['disk'] = {'total': int(disk.total), 'free': int(disk.free)}
@@ -189,7 +193,14 @@ def _build_monitor_state():
 
 def _monitor_state(max_age=MONITOR_STATE_TTL_SECONDS):
     """Cached state; one rebuild at a time per worker (others wait briefly)."""
-    with _monitor_cache_lock:
+    # AUDIT FIX E9: a rebuild wedged in the DB must not pin every caller;
+    # past the timeout serve the cached state, or raise into the caller's 503.
+    if not _monitor_cache_lock.acquire(timeout=MONITOR_STATE_LOCK_TIMEOUT):
+        if _monitor_cache['state'] is None:
+            raise RuntimeError('MONITORING STATE REBUILD TIMED OUT')
+        print('[METRICS] Monitoring state rebuild lock timed out; serving the cached state')
+        return _monitor_cache['state']
+    try:
         cached = _monitor_cache['state']
         if cached is not None and time.monotonic() - _monitor_cache['at'] < max_age:
             return cached
@@ -197,6 +208,8 @@ def _monitor_state(max_age=MONITOR_STATE_TTL_SECONDS):
         _monitor_cache['state'] = state
         _monitor_cache['at'] = time.monotonic()
         return state
+    finally:
+        _monitor_cache_lock.release()
 
 
 def _plural(n, word, many=None):
@@ -236,7 +249,7 @@ def _monitor_issues(state):
         if b['last_ok'] and now - b['last_ok']['finished'] > limit:
             add('critical', 'backup_stale', f'No successful {label} backup for {(now - b["last_ok"]["finished"]) // 3600} h', kind)
         elif not b['last']:
-            add('info', 'backup_unrecorded', f'No {label} backup run recorded yet', kind)
+            add('warning', 'backup_unrecorded', f'No {label} backup run recorded yet', kind)
     for n in state['nodes']:
         if n['enabled'] and n.get('missing'):
             add('warning', 'missing_replicas', f'{n["name"]} is missing {_plural(n["missing"], "copy", "copies")} and has no source to re-copy from', n['name'])
@@ -245,6 +258,9 @@ def _monitor_issues(state):
     for index_name in state.get('missing_unique_indexes', []):
         add('warning', 'unique_index_missing', f'UNIQUE index {index_name} is missing: the database does not '
             'enforce that uniqueness (see the db-upgrade log)', index_name)
+    for column_name in state.get('unwidened_columns', []):
+        add('warning', 'column_not_widened', f'{column_name} is still narrower than LONGTEXT: large values do not '
+            'fit (see the db-upgrade log)', column_name)
     if state['parked']:
         add('warning', 'parked_replicas', f'{_plural(state["parked"], "replica")} stopped retrying and need an admin retry')
     if state['remote_deletes']['stalled']:
@@ -253,6 +269,10 @@ def _monitor_issues(state):
         j = state['jobs'][job]
         if j['interval'] > 0 and (not j['last'] or now - j['last'] > 3 * j['interval'] + 120):
             add('warning', 'job_overdue', f'{label} has not run for {(now - j["last"]) // 60 if j["last"] else "?"} min', job)
+    cleanup = state['jobs'].get('cleanup')
+    if cleanup is not None and now - cleanup['last'] > MONITOR_CLEANUP_OVERDUE_SECONDS:
+        add('warning', 'job_overdue', 'Cleanup has not completed a cycle for '
+            f'{(now - cleanup["last"]) // 60 if cleanup["last"] else "?"} min', 'cleanup')
     disk = state['disk']
     if disk and disk['total'] and 100 * (disk['total'] - disk['free']) / disk['total'] >= MONITOR_DISK_WARN_PERCENT:
         add('warning', 'disk_full', f'Local disk is {round(100 * (disk["total"] - disk["free"]) / disk["total"])}% full')

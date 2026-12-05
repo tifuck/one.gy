@@ -157,7 +157,7 @@ function liveRow(t) {
   return h('li', { class: 'tp-tr' },
     icon(t.direction === 'up' ? 'upload' : 'download', `tp-tr-icon is-${t.direction}`),
     h('span', { class: 'tp-tr-name', title: t.path }, basename(t.path)),
-    h('span', { class: 'tp-tr-meta' }, t.state === 'paused' ? 'Paused' : `${Math.floor(percent(t.done, t.size))}%`),
+    h('span', { class: 'tp-tr-meta' }, `${Math.floor(percent(t.done, t.size))}%`),
     h('div', { class: 'rd-meter tp-tr-meter' }, bar),
     h('span', { class: `tp-tr-sub${transferWaits(t) ? ' is-warn' : ''}`, title: status }, status));
 }

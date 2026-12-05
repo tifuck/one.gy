@@ -318,15 +318,20 @@ def _music_commit_taste(user_id, acc):
 
 
 def _music_taste_signal(user_id, song_id, signal):
-    """Explicit signal (like, unlike, playlist add/remove, hide, unhide) on a song."""
-    if not get_setting('music_taste_enabled'):
-        return
-    meta = _music_song_meta([song_id]).get(song_id)
-    if not meta:
-        return
-    acc = {}
-    _music_add_targets(acc, song_id, meta, *_MUSIC_TASTE_SIGNALS[signal])
-    _music_commit_taste(user_id, acc)
+    """Explicit signal (like, unlike, playlist add/remove, hide, unhide) on a song.
+    Never raises: it runs after the action committed."""
+    try:
+        if not get_setting('music_taste_enabled'):
+            return
+        meta = _music_song_meta([song_id]).get(song_id)
+        if not meta:
+            return
+        acc = {}
+        _music_add_targets(acc, song_id, meta, *_MUSIC_TASTE_SIGNALS[signal])
+        _music_commit_taste(user_id, acc)
+    except Exception as e:
+        db.session.rollback()
+        print(f'[MUSIC] Taste signal {signal} failed for user {user_id}: {type(e).__name__}: {e}')
 
 
 # ─── Listen reports ─────────────────────────────────────────────────────────

@@ -234,6 +234,8 @@ def batch_set_link_keys():
         File.registered_user_id == user.id,
         File.is_e2e_encrypted == True,
     ).all()
+    # The collation matches ids case-/trailing-space-insensitively; key only exact ids.
+    files = [file for file in files if file.id in keys]
     for file in files:
         wrap = keys[file.id]
         if scope == 'folder':
@@ -393,15 +395,20 @@ def bulk_move():
     moved_folder_tokens_before = {}
     rewrap_folders = []
     affected_folder_ids = set()
+    skipped = []
 
     # AUDIT FIX D3 (cycle TOCTOU): serialize this user's folder re-parenting so a
     # concurrent move cannot slip between the ancestor check and the assignment
     # and leave a parent cycle behind. Moved folder names are checked against the
     # target's siblings under the folder creation lock, as create/rename do.
-    name_lock = _acquire_folder_creation_lock(user.id, target_folder_id)
-    lifecycle_lock = _acquire_user_lifecycle_lock(user.id)
-    tree_lock = _acquire_user_folder_tree_lock(user.id)
+    name_lock = lifecycle_lock = tree_lock = None
     try:
+        try:
+            name_lock = _acquire_folder_creation_lock(user.id, target_folder_id)
+        except RuntimeError as e:
+            return _folder_lock_busy_response(user.id, e)
+        lifecycle_lock = _acquire_user_lifecycle_lock(user.id)
+        tree_lock = _acquire_user_folder_tree_lock(user.id)
         db.session.rollback()  # fresh snapshot: see siblings committed while waiting
         # Verify target folder (must not be trashed)
         if target_folder_id:
@@ -430,11 +437,14 @@ def bulk_move():
                 continue
             folder = Folder.query.filter_by(id=fid, user_id=user.id, is_trashed=False).first()
             if not folder:
+                skipped.append({'type': 'folder', 'id': fid, 'reason': 'not_found'})
                 continue
             # Cannot move a folder into itself or into one of its descendants
             if target_folder_id == fid:
+                skipped.append({'type': 'folder', 'id': fid, 'reason': 'into_itself'})
                 continue
             if target_folder_id is not None and (fid in target_ancestor_ids or not target_ancestry_complete):
+                skipped.append({'type': 'folder', 'id': fid, 'reason': 'into_descendant'})
                 continue
             if folder.encrypted_name is None and folder.parent_id != target_folder_id:
                 placed = SimpleNamespace(id=folder.id, user_id=folder.user_id, parent_id=target_folder_id)
@@ -483,6 +493,13 @@ def bulk_move():
                 file.folder_id = target_folder_id
                 file.original_folder_id = None  # explicit move supersedes the restore breadcrumb
                 moved_files += 1
+            else:
+                skipped.append({'type': 'file', 'id': file_id, 'reason': 'not_found'})
+
+        # AUDIT FIX: report skipped items instead of a silent success:true.
+        if skipped and not (moved_files or moved_folders):
+            db.session.rollback()
+            return jsonify({'error': 'NOTHING COULD BE MOVED', 'skipped': skipped}), 409
 
         for file_id, old_share_token in moved_e2e_before.items():
             moved_file = db.session.get(File, file_id)
@@ -509,6 +526,8 @@ def bulk_move():
     
     # If E2E files moved into a shared folder tree, tell client to generate link keys
     result = {'success': True, 'moved': total_moved}
+    if skipped:
+        result['skipped'] = skipped
     if (moved_e2e_ids or rewrap_folders) and target_folder_id:
         ancestor_info = get_shared_ancestor_info(target_folder_id)
         if ancestor_info:

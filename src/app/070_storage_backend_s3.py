@@ -351,19 +351,11 @@ class _S3Backend(_StorageBackend):
         return _b64.b64encode(bytes.fromhex(hex_digest)).decode('ascii')
 
     def checksum(self, category, file_id):
-        """Return the object's SHA-256 hex digest when the provider exposes it."""
-        try:
-            client = self._get_client()
-            head_kwargs = {'Bucket': self._bucket, 'Key': self._key(category, file_id)}
-            if self._checksum_mode_allowed():
-                head_kwargs['ChecksumMode'] = 'ENABLED'
-            resp = client.head_object(**head_kwargs)
-            checksum_b64 = resp.get('ChecksumSHA256')
-            if not checksum_b64 or '-' in checksum_b64:
-                return None
-            return base64.b64decode(checksum_b64).hex()
-        except Exception:
-            return None
+        """Return the object's SHA-256 hex digest when the provider exposes it.
+
+        AUDIT FIX: None only when the object or its checksum is absent; a
+        network/auth error raises (unknown) instead of reading as 'no checksum'."""
+        return self.stat(category, file_id, want_checksum=True)['checksum']
 
     def put(self, category, file_id, local_path, verify_checksum=False, local_hash=None):
         """Upload a file to S3 with post-upload size verification.

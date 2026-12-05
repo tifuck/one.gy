@@ -1244,17 +1244,26 @@ def get_float_setting(key, default=None):
             pass
     return default
 
-def get_trash_retention_hours():
+def get_trash_retention_hours(strict=False):
     """Hours a trashed file/folder is kept before the auto-purge destroys it.
 
     AUDIT FIX D5: this used to be a magic `timedelta(hours=48)` inside
     cleanup_expired_files(). It is now an AppSetting so operators can lengthen
     the safety net without a code change. Clamped to at least 1 hour so a bad
-    value can never turn the trash into an instant shredder."""
-    try:
-        hours = get_numeric_setting('trash_retention_hours')
-    except Exception:
-        hours = 48
+    value can never turn the trash into an instant shredder.
+
+    strict=True (the auto-purge) raises when the setting cannot be read or
+    parsed instead of falling back to 48h, which could purge items early."""
+    if strict:
+        raw = _get_raw_setting('trash_retention_hours')
+        if raw is _DB_ERROR_SENTINEL:
+            raise RuntimeError('COULD NOT READ trash_retention_hours')
+        hours = int(raw if raw is not None else _SETTING_DEFAULTS['trash_retention_hours'])
+    else:
+        try:
+            hours = get_numeric_setting('trash_retention_hours')
+        except Exception:
+            hours = 48
     if not hours or hours < 1:
         return 48
     return hours

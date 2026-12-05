@@ -8,6 +8,8 @@ DISK_CHECK_EVERY = 300
 HEARTBEAT_EVERY = 10
 # A worker not seen for this long is offline (and loses the discovery role).
 WORKER_ONLINE_S = 60
+# All threads together get this long to finish on stop (systemd kills at 180 s).
+SHUTDOWN_JOIN_S = 120
 STARTED_AT = now()
 
 
@@ -111,6 +113,27 @@ def _discovery_allowed():
     return _no_connection()
 
 
+# A failed roster build is retried after this, doubling per failure up to a day.
+ROSTER_RETRY_S = 1800
+ROSTER_RETRY_MAX_S = 86400
+_ROSTER_RETRY = {'at': 0.0, 'fails': 0}
+
+
+def _roster_build_safe():
+    """roster_build, with a failure backed off instead of rerun every cycle."""
+    try:
+        roster_build()
+        _ROSTER_RETRY.update(at=0.0, fails=0)
+    except (DiscoveryStopped, SourcePaused):
+        raise
+    except Exception:
+        import traceback
+        _ROSTER_RETRY['fails'] += 1
+        delay = min(ROSTER_RETRY_S * 2 ** (_ROSTER_RETRY['fails'] - 1), ROSTER_RETRY_MAX_S)
+        _ROSTER_RETRY['at'] = time.time() + delay
+        log(f'roster: build failed; next try in {delay} s: {traceback.format_exc(limit=5)}')
+
+
 def discovery_loop():
     floored = frozenset()
     while not STOP.is_set():
@@ -119,9 +142,10 @@ def discovery_loop():
             if blocked:
                 set_activity(blocked)
             else:
-                if _due('roster_at', ROSTER_EVERY) or meta_get('roster_rules') != rules_signature():
+                if (_due('roster_at', ROSTER_EVERY) or meta_get('roster_rules') != rules_signature()) \
+                        and time.time() >= _ROSTER_RETRY['at']:
                     set_activity('Ranking artists')
-                    roster_build()
+                    _roster_build_safe()
                 if _due('charts_at', CHARTS_EVERY):
                     set_activity('Checking the charts')
                     charts_scan()
@@ -133,7 +157,14 @@ def discovery_loop():
                 for artist_id in due:
                     if STOP.is_set() or _discovery_allowed():
                         break
-                    artist_sync(artist_id)
+                    # AUDIT FIX: one failing artist no longer stalls the scans behind it.
+                    try:
+                        artist_sync(artist_id)
+                        _SCAN_FAILS.pop(artist_id, None)
+                    except (DiscoveryStopped, SourcePaused):
+                        raise
+                    except Exception:
+                        artist_scan_failed(artist_id)
                 if not _discovery_allowed():
                     left = artists_due_count()
                     set_activity(f'Scanning artists: {left:,} left' if left else 'Up to date')
@@ -215,25 +246,36 @@ def rescore_due(state):
         state['hot'] = time.time()
 
 
+def _reap_leases():
+    reaped = jobs_reap()
+    if reaped:
+        log(f'returned {reaped} expired leases to the queue')
+
+
+def _ytdlp_update_if_on():
+    if setting_on('music_downloads_enabled'):
+        ytdlp_maybe_update()
+
+
+def _hourly_status(state):
+    if time.time() - state['report'] >= 3600:
+        state['report'] = time.time()
+        s = status()
+        log(f'status: library {s["library"]["songs"]} songs / {s["library"]["bytes"] / 1024 ** 3:.1f} GB; '
+            f'queue {s["jobs"]["open_by_bucket"]}; monitored artists {s["roster"]["monitored"]}')
+
+
 def housekeeping_loop():
-    last_report = 0.0
-    rescore_state = {'hot': 0.0}
+    state = {'hot': 0.0, 'report': 0.0}
+    tasks = (('budgets', flush_budgets), ('leases', _reap_leases), ('rescore', lambda: rescore_due(state)),
+             ('yt-dlp update', _ytdlp_update_if_on), ('status', lambda: _hourly_status(state)))
     while not STOP.wait(60):
-        try:
-            reaped = jobs_reap()
-            if reaped:
-                log(f'returned {reaped} expired leases to the queue')
-            rescore_due(rescore_state)
-            flush_budgets()
-            if setting_on('music_downloads_enabled'):
-                ytdlp_maybe_update()
-            if time.time() - last_report >= 3600:
-                last_report = time.time()
-                s = status()
-                log(f'status: library {s["library"]["songs"]} songs / {s["library"]["bytes"] / 1024 ** 3:.1f} GB; '
-                    f'queue {s["jobs"]["open_by_bucket"]}; monitored artists {s["roster"]["monitored"]}')
-        except Exception as e:
-            log(f'housekeeping error: {e}')
+        # AUDIT FIX: each task on its own, budgets first, so one failure skips nothing else.
+        for name, task in tasks:
+            try:
+                task()
+            except Exception as e:
+                log(f'housekeeping error ({name}): {e}')
 
 
 def status():
@@ -262,6 +304,10 @@ def run():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     jobs_release_mine()
+    try:
+        lib_sweep()
+    except Exception as e:
+        log(f'library sweep error: {e}')
     heartbeat()
     log(f'worker {WORKER_NAME} ({WORKER_ID}) started; library {LIB_DIR}')
     # Before the download threads start, so no job's payload changes under them.
@@ -275,11 +321,24 @@ def run():
         thread.start()
     while not STOP.wait(1):
         pass
+    _shutdown(threads)
+
+
+def _shutdown(threads):
+    """Budgets first, then one shared join deadline, then the leases, so all of it
+    fits in systemd's TimeoutStopSec (180 s); a failed step skips none after it."""
+    def safely(step, *args):
+        try:
+            step(*args)
+        except Exception as e:
+            log(f'shutdown error: {e}')
+    safely(flush_budgets)
+    deadline = time.time() + SHUTDOWN_JOIN_S
     for thread in threads:
-        thread.join(timeout=120)
-    jobs_release_mine()
-    flush_budgets()
-    heartbeat(stopping=True)
+        thread.join(timeout=max(0.0, deadline - time.time()))
+    safely(jobs_release_mine)
+    safely(flush_budgets)
+    safely(heartbeat, True)
     log('stopped')
 
 

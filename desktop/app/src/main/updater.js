@@ -30,6 +30,8 @@ const CHECK_EVERY_MS = 30 * 60 * 1000;
 const RESTART_POLL_MS = 60 * 1000;
 const SYSTEM_UNIT = 'onegy-desktop-update.service';
 const SYSTEM_INSTALL_TIMEOUT_MS = 30 * 60 * 1000;
+// A stalled request would leave the state at 'checking', which blocks check() and install().
+const FETCH_TIMEOUT_MS = 30 * 1000;
 
 // 'nsis' | 'appimage' | 'deb' | 'rpm', or null when this build cannot update itself.
 function installKind() {
@@ -131,7 +133,7 @@ function startUpdater({
       if (busy()) return s;
       set({ state: 'checking', error: null, failed: null });
       try {
-        const res = await net.fetch(`${FEED_URL}/latest-linux.yml`, { cache: 'no-store' });
+        const res = await net.fetch(`${FEED_URL}/latest-linux.yml`, { cache: 'no-store', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const latest = feedVersion(await res.text());
         if (!latest) throw new Error('no version in latest-linux.yml');
@@ -217,7 +219,7 @@ function startUpdater({
   // The server's version floor; offline or an older server: unchanged.
   const checkFloor = async () => {
     try {
-      const res = await net.fetch(`${serverOrigin()}/api/build`, { cache: 'no-store' });
+      const res = await net.fetch(`${serverOrigin()}/api/build`, { cache: 'no-store', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
       if (!res.ok) return;
       const required = isNewer((await res.json()).desktop_min, s.current);
       if (required !== s.required) {

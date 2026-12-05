@@ -61,7 +61,9 @@ func (x *Executor) downloadSteps(ctx context.Context, j *job, t *Transfer) error
 		if o.Kind == reconcile.VerifyLink {
 			plain = ""
 		}
-		got, err := x.fetch(t.Observe(ctx), n, x.tmpPath(j.row.ID, ".enc"), plain, t, !noMeta)
+		enc := x.tmpPath(j.row.ID, ".enc")
+		os.Rename(x.stashPath(o), enc) // resume what an op of the same content left (stashDownload)
+		got, err := x.fetch(t.Observe(ctx), n, enc, plain, t, !noMeta)
 		if err != nil {
 			return err
 		}
@@ -111,6 +113,34 @@ func (x *Executor) downloadSteps(ctx context.Context, j *job, t *Transfer) error
 	})
 }
 
+// stashMaxAge: a stashed partial download nobody resumed for this long goes.
+const stashMaxAge = 24 * time.Hour
+
+// stashPath is where a partial container waits for the next download of the
+// same content (the same file and payload_checksum).
+func (x *Executor) stashPath(o reconcile.Op) string {
+	k := sha256.Sum256([]byte(o.RemoteID + "\n" + o.PayloadChecksum))
+	return filepath.Join(x.s.Root, ".onegy", "tmp", "dl-"+hex.EncodeToString(k[:16])+".enc")
+}
+
+// stashDownload keeps the partial container of a planned download Recover
+// drops, so a large download resumes (Range) instead of starting over; the
+// checksum check still verifies whatever it resumes from.
+func (x *Executor) stashDownload(opID int64, o reconcile.Op) {
+	if (o.Kind == reconcile.Download || o.Kind == reconcile.VerifyLink) && o.PayloadChecksum != "" {
+		os.Rename(x.tmpPath(opID, ".enc"), x.stashPath(o))
+	}
+}
+
+func (x *Executor) dropStaleStashes() {
+	old, _ := filepath.Glob(filepath.Join(x.s.Root, ".onegy", "tmp", "dl-*.enc"))
+	for _, p := range old {
+		if fi, err := os.Stat(p); err == nil && time.Since(fi.ModTime()) > stashMaxAge {
+			os.Remove(p)
+		}
+	}
+}
+
 // place moves the verified temp file to the target, the old target to debris.
 func (x *Executor) place(ctx context.Context, j *job) error {
 	o := j.rec.Op
@@ -139,7 +169,7 @@ func (x *Executor) place(ctx context.Context, j *job) error {
 		}
 		j.rec.Debris = d
 		if err := j.set(ctx, state.OpStaged); err != nil {
-			return err
+			return errors.Join(err, x.undoDebris(ctx, j)) // AUDIT FIX: never leave the old file in unrecorded debris
 		}
 	}
 	err = renamed(plain, localfs.RenameNoReplace(plain, x.abs(o.Path)))

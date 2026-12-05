@@ -4,8 +4,12 @@
 ;(function(mp) {
   'use strict'
 
-  const { _lsSet, audio, _setVolume } = mp
-  const _FX_FRAME_MS = 30  // drawn at 30 fps: every other frame at 60 Hz
+  const { _lsGet, _lsSet, audio, _setVolume } = mp
+  const _FX_MIN_FRAME = 0.012  // s: drawn every frame at 60 Hz, every other one at 120 Hz
+  // Band smoothing time constants (s): a rise shows within a frame, a fall glides
+  const _FX_ATTACK = 0.012
+  const _FX_DECAY = 0.14
+  const _FX_FFT = 2048
 
   // ─── Visualizer State ──────────────────────────────────────────
   let _analyser = null
@@ -13,31 +17,38 @@
   let _fxRafId = null
   let _fxSmoothed = null  // smoothed band levels for silky animation
   let _fxRgb = [55, 182, 255]  // line colour, refreshed from --accent-rgb on resize
+  let _fxHue = 200             // its hue: chaos mode's colours start from it
   // Kept between frames (set on resize): no per-frame allocation or layout read
   let _fxData = null      // analyser bins
+  let _fxWave = null      // analyser samples (wave look)
   let _fxYs = null        // horizon points
   let _fxW = 0, _fxH = 0  // canvas size in CSS px
   let _fxFill = null      // horizon fill gradient
   let _fxStroke = ''
+  let _fxDim = ''
   let _fxResizeObs = null
   let _fxLastT = 0        // rAF time of the last drawn frame
+
+  // ─── Looks (FX button menu) ────────────────────────────────────
+  const _LOOKS = { line: _drawHorizon, bars: _drawBars, dots: _drawDots, wave: _drawWave }
+  let _fxLook = _LOOKS[_lsGet('mp_fx_look')] ? _lsGet('mp_fx_look') : 'line'
+  const _fxPanel = document.getElementById('mpFxPanel')
 
   // ─── Chaos Mode State ──────────────────────────────────────────
   let _chaosClickTimes = []
   const _CHAOS_CLICKS = 10
   const _CHAOS_WINDOW = 2500 // ms
-  const _CHAOS_PINK = [255, 61, 200]
-  const _CHAOS_CYAN = [60, 242, 255]
-  const _CHAOS_GOLD = [255, 211, 110]
-  let _chaosStars = []
-  let _chaosWaves = []
-  let _chaosShooters = []
-  let _chaosSpin = 0
+  const _SPARK_MAX = 400
+  let _chaosPeaks = null       // falling peak cap per column
+  let _chaosSparks = []
+  let _chaosBurst = false      // opening salvo pending
   let _chaosPrevBass = 0
-  let _chaosLastT = 0
+  let _chaosT = 0
   let _chaosLockedUntil = 0        // timestamp: ignore clicks until this time after activation
 
   // ─── Audio Visualizer ─────────────────────────────────────────
+  // FX button: opens the look menu. Ten rapid clicks start chaos mode; a
+  // click while it runs ends it.
   function _toggleFx() {
     // ── Chaos mode cooldown: swallow all clicks for 3s after activation ──
     const now = Date.now()
@@ -49,19 +60,64 @@
     if (_chaosClickTimes.length === _CHAOS_CLICKS &&
         now - _chaosClickTimes[0] <= _CHAOS_WINDOW) {
       _chaosClickTimes = []
+      _setFxMenu(false)
       _toggleChaosMode()
-      return  // don't toggle FX on/off during chaos activation
+      return
     }
 
-    mp._fxEnabled = !mp._fxEnabled
+    if (mp._chaosMode) { _stopChaos(); return }
+    _setFxMenu(!(_fxPanel && _fxPanel.classList.contains('mp-fx-visible')))
+  }
+
+  function _setFxMenu(open) {
+    if (!_fxPanel) return
+    if (open) {
+      if (mp.playlistPanel) mp.playlistPanel.classList.remove('mp-playlist-visible')
+      if (mp.playlistBtn) mp.playlistBtn.classList.remove('mp-btn-active')
+      if (mp.devicesPanel) mp.devicesPanel.classList.remove('mp-devices-visible')
+      _syncFxMenu()
+    }
+    _fxPanel.classList.toggle('mp-fx-visible', open)
+    if (mp.fxBtn) mp.fxBtn.setAttribute('aria-expanded', open ? 'true' : 'false')
+  }
+
+  function _syncFxMenu() {
+    const current = mp._fxEnabled ? _fxLook : 'off'
+    _fxPanel.querySelectorAll('[data-fx-look]').forEach(function(opt) {
+      opt.setAttribute('aria-checked', opt.dataset.fxLook === current ? 'true' : 'false')
+    })
+  }
+
+  // 'off' or a look; the menu stays open so looks can be compared
+  function _setFxLook(look) {
+    if (_LOOKS[look]) {
+      _fxLook = look
+      _lsSet('mp_fx_look', look)
+    }
+    mp._fxEnabled = look !== 'off'
     _lsSet('mp_fx', mp._fxEnabled ? '1' : '0')
     if (mp.fxBtn) mp.fxBtn.classList.toggle('mp-btn-active', mp._fxEnabled)
-
+    _syncFxMenu()
     if (mp._fxEnabled) {
       _startFx()
+      _fxRun()  // paused: redraw the resting state in the new look
     } else {
       _stopFx()
     }
+  }
+
+  if (_fxPanel) {
+    _fxPanel.addEventListener('click', function(e) {
+      const opt = e.target.closest && e.target.closest('[data-fx-look]')
+      if (opt) _setFxLook(opt.dataset.fxLook)
+    })
+    document.addEventListener('click', function(e) {
+      if (!_fxPanel.classList.contains('mp-fx-visible')) return
+      if (!_fxPanel.contains(e.target) && !(e.target.closest && e.target.closest('#mpFxBtn'))) _setFxMenu(false)
+    })
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape' && _fxPanel.classList.contains('mp-fx-visible')) _setFxMenu(false)
+    })
   }
 
   function _connectSource() {
@@ -70,8 +126,9 @@
     try {
       if (!_analyser) {
         _analyser = mp._audioCtx.createAnalyser()
-        _analyser.fftSize = 2048
-        _analyser.smoothingTimeConstant = 0.6
+        _analyser.fftSize = _FX_FFT
+        // No smoothing here: it would lag every rise. _fxLoop smooths the fall only.
+        _analyser.smoothingTimeConstant = 0
         _analyser.minDecibels = -85
         _analyser.maxDecibels = -20
       }
@@ -156,11 +213,14 @@
     var rgb = getComputedStyle(mp._fxCanvas).getPropertyValue('--accent-rgb').split(',').map(Number)
     if (rgb.length === 3 && rgb.every(function(n) { return n >= 0 && n <= 255 })) _fxRgb = rgb
     const r = _fxRgb[0], g = _fxRgb[1], b = _fxRgb[2]
+    const mx = Math.max(r, g, b), span = mx - Math.min(r, g, b)
+    if (span) _fxHue = 60 * (mx === r ? ((g - b) / span + 6) % 6 : mx === g ? (b - r) / span + 2 : (r - g) / span + 4)
     const base = _fxH - 0.75
     _fxFill = mp._fxCtx.createLinearGradient(0, base - Math.min(26, _fxH - 2), 0, base)
     _fxFill.addColorStop(0, 'rgba(' + r + ',' + g + ',' + b + ',0)')
     _fxFill.addColorStop(1, 'rgba(' + r + ',' + g + ',' + b + ',0.22)')
     _fxStroke = 'rgba(' + r + ',' + g + ',' + b + ',0.9)'
+    _fxDim = 'rgba(' + r + ',' + g + ',' + b + ',0.3)'
     _fxRun()  // resizing cleared the canvas: a paused bar gets its resting line back
   }
 
@@ -180,7 +240,9 @@
   function _fxLoop(t) {
     _fxRafId = null
     if (!mp._fxShown() || !_analyser || !mp._fxCtx || !mp._fxCanvas) return
-    if (t - _fxLastT < _FX_FRAME_MS) { _fxRafId = requestAnimationFrame(_fxLoop); return }
+    // After a pause the gap is long: treat it as one slow frame
+    const dt = Math.min(0.1, (t - _fxLastT) / 1000)
+    if (dt < _FX_MIN_FRAME) { _fxRafId = requestAnimationFrame(_fxLoop); return }
     _fxLastT = t
     if (!_fxFill) _resizeFxCanvas()
 
@@ -202,7 +264,7 @@
     // Derive bin boundaries from actual sample rate for accurate mapping.
     // fftSize=2048 -> 1024 bins. Each bin = sampleRate / fftSize Hz wide.
     const sampleRate = mp._audioCtx ? mp._audioCtx.sampleRate : 48000
-    const binHz = sampleRate / 2048  // Hz per bin
+    const binHz = sampleRate / _FX_FFT  // Hz per bin
 
     // Map bars to frequency range 30 Hz – 18 kHz using exponential (octave-based)
     // scaling. Each bar spans a roughly equal musical interval (~1/5 octave).
@@ -210,10 +272,9 @@
     const freqMax = 18000
     const logMin = Math.log(freqMin)
     const logMax = Math.log(freqMax)
-    // Asymmetric smoothing, per 60 Hz frame (chaos mode: snappier attack for
-    // punchier bass), applied twice per drawn frame at 30 fps
-    const attack = 1 - Math.pow(1 - (mp._chaosMode ? 0.6 : 0.45), 2)
-    const decay = 1 - Math.pow(1 - (mp._chaosMode ? 0.15 : 0.12), 2)
+    // Asymmetric smoothing by elapsed time, so it feels the same at any frame rate
+    const attack = 1 - Math.exp(-dt / _FX_ATTACK)
+    const decay = 1 - Math.exp(-dt / _FX_DECAY)
 
     for (let i = 0; i < barCount; i++) {
       // Exponential frequency boundaries for this bar
@@ -263,8 +324,8 @@
       if (_fxSmoothed[i] > peak) peak = _fxSmoothed[i]
     }
 
-    _drawHorizon(mp._fxCtx, W, H)
-    if (mp._chaosMode) _renderChaos(W, H, data, bufLen)
+    if (mp._chaosMode) _renderChaos(W, H, data, bufLen, dt)
+    else _LOOKS[_fxLook](mp._fxCtx, W, H, peak)
     // Paused (or mirroring): run on until the line has settled flat, then stop
     if ((!audio.paused && !mp._syncPhantomMode) || peak > 0.01) {
       if (!_fxRafId) _fxRafId = requestAnimationFrame(_fxLoop)
@@ -279,19 +340,20 @@
     return _fxSmoothed[i] + (next - _fxSmoothed[i]) * (f - i)
   }
 
-  // Horizon: the bar's top hairline becomes a spectrum line, bass in the
-  // middle, rising at most 26px into the page.
+  // Height 0..1 at x 0..1 across the bar: bass in the middle, lower at the ends
+  function _levelAt(x) {
+    const v = _bandAt(Math.abs(x - 0.5) * 2)
+    return v * v * (0.35 + 0.65 * Math.sin(Math.PI * x))
+  }
+
+  // Line: the bar's top hairline becomes a spectrum line, rising at most
+  // 26px into the page.
   function _drawHorizon(ctx, W, H) {
     const base = H - 0.75
     const amp = Math.min(26, H - 2)
     const n = Math.max(48, Math.floor(W / 6))
     if (!_fxYs || _fxYs.length !== n + 1) _fxYs = new Float64Array(n + 1)
-    for (let j = 0; j <= n; j++) {
-      const x = j / n
-      const v = _bandAt(Math.abs(x - 0.5) * 2)
-      const taper = 0.35 + 0.65 * Math.sin(Math.PI * x)
-      _fxYs[j] = base - v * v * amp * taper
-    }
+    for (let j = 0; j <= n; j++) _fxYs[j] = base - _levelAt(j / n) * amp
     ctx.beginPath()
     ctx.moveTo(0, base)
     for (let k = 0; k < n; k++) {
@@ -306,9 +368,77 @@
     ctx.stroke()
   }
 
+  // Bars: thin columns standing on the bar's top edge
+  function _drawBars(ctx, W, H) {
+    const amp = Math.min(26, H - 2)
+    const pitch = 6, bw = 3
+    const n = Math.max(2, Math.floor(W / pitch))
+    const left = (W - (n * pitch - (pitch - bw))) / 2
+    ctx.beginPath()
+    for (let j = 0; j < n; j++) {
+      const h = Math.max(1, _levelAt(j / (n - 1)) * amp)
+      ctx.rect(left + j * pitch, H - h, bw, h)
+    }
+    ctx.fillStyle = _fxStroke
+    ctx.fill()
+  }
+
+  // Dots: a five-row matrix; the bottom row stays lit dimly
+  function _drawDots(ctx, W, H) {
+    const pitch = 6, rad = 1.5, rows = 5
+    const rowH = Math.min(26, H - 2) / rows
+    const n = Math.max(2, Math.floor(W / pitch))
+    const left = (W - (n - 1) * pitch) / 2
+    const dot = function(j, row) {
+      const x = left + j * pitch, y = H - rad - 0.5 - row * rowH
+      ctx.moveTo(x + rad, y)
+      ctx.arc(x, y, rad, 0, Math.PI * 2)
+    }
+    ctx.beginPath()
+    for (let j = 0; j < n; j++) dot(j, 0)
+    ctx.fillStyle = _fxDim
+    ctx.fill()
+    ctx.beginPath()
+    for (let j = 0; j < n; j++) {
+      const lit = Math.round(_levelAt(j / (n - 1)) * rows)
+      for (let row = 0; row < lit; row++) dot(j, row)
+    }
+    ctx.fillStyle = _fxStroke
+    ctx.fill()
+  }
+
+  // Wave: the sound itself, as an oscilloscope trace
+  function _drawWave(ctx, W, H, peak) {
+    if (!_fxWave) _fxWave = new Uint8Array(_FX_FFT)
+    _analyser.getByteTimeDomainData(_fxWave)
+    const half = _FX_FFT / 2
+    // Start at a rising zero crossing so the trace holds still
+    let start = 0
+    for (let i = 1; i < half; i++) {
+      if (_fxWave[i - 1] < 128 && _fxWave[i] >= 128) { start = i; break }
+    }
+    const amp = Math.min(26, H - 2) / 2
+    const mid = H - 1 - amp
+    // Paused, the analyser keeps its last samples: sink with the settling bands
+    const k = audio.paused ? Math.min(1, peak * 2) : 1
+    const n = Math.max(48, Math.min(half, Math.floor(W / 3)))
+    ctx.beginPath()
+    for (let j = 0; j <= n; j++) {
+      const s = (_fxWave[start + Math.floor(j / n * (half - 1))] - 128) / 128
+      const y = mid - Math.max(-1, Math.min(1, s * 1.6)) * amp * k
+      if (j) ctx.lineTo(j / n * W, y)
+      else ctx.moveTo(0, y)
+    }
+    ctx.lineWidth = 1.5
+    ctx.lineJoin = 'round'
+    ctx.strokeStyle = _fxStroke
+    ctx.stroke()
+  }
+
   // ─── Chaos Mode (Easter Egg) ──────────────────────────────────
-  // A neon spectrum ring around the cover with a warp starfield, shooting
-  // stars and bass shockwaves. Nothing is filled: the page stays visible.
+  // A light show: the spectrum as a wall of LED columns in shifting colours,
+  // peak caps that hang and fall, and confetti thrown off the columns on
+  // every bass hit. The gaps between segments keep the page visible.
 
   function _toggleChaosMode() {
     mp._chaosMode = !mp._chaosMode
@@ -321,31 +451,21 @@
         mp._fxEnabled = true
         _lsSet('mp_fx', '1')
         if (mp.fxBtn) mp.fxBtn.classList.add('mp-btn-active')
-        if (mp.isVisible) _startFx()
       }
       if (mp.playerEl) mp.playerEl.classList.add('mp-fx-chaos')
-      mp._upgradePlayerArt()  // the ring draws the cover large
-      _chaosWaves = [{ r: 0, a: 0.8 }, { r: -40, a: 0.8 }, { r: -80, a: 0.8 }]  // activation burst
-      // Resize canvas after CSS transition for new height
-      setTimeout(() => { _resizeFxCanvas() }, 350)
-      // Button celebration wiggle
-      if (mp.fxBtn) {
-        mp.fxBtn.classList.add('mp-btn-chaos-wiggle')
-        setTimeout(() => { mp.fxBtn.classList.remove('mp-btn-chaos-wiggle') }, 600)
-      }
+      if (mp.isVisible) _startFx()
+      _chaosBurst = true
     } else {
       if (mp.playerEl) mp.playerEl.classList.remove('mp-fx-chaos')
-      setTimeout(() => { _resizeFxCanvas() }, 350)
     }
   }
 
   function _resetChaos() {
-    _chaosStars = []
-    _chaosWaves = []
-    _chaosShooters = []
-    _chaosSpin = 0
+    _chaosPeaks = null
+    _chaosSparks = []
+    _chaosBurst = false
     _chaosPrevBass = 0
-    _chaosLastT = 0
+    _chaosT = 0
   }
 
   function _stopChaos() {
@@ -354,215 +474,85 @@
     if (mp.playerEl) mp.playerEl.classList.remove('mp-fx-chaos')
   }
 
-  function _rgba(c, a) {
-    return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a + ')'
-  }
-
-  function _renderChaos(W, H, freqData, bufLen) {
+  function _renderChaos(W, H, freqData, bufLen, dt) {
     const ctx = mp._fxCtx
-    const now = performance.now()
-    const dt = _chaosLastT ? Math.min(0.05, (now - _chaosLastT) / 1000) : 0.016
-    _chaosLastT = now
-    const bands = _chaosBands(freqData, bufLen)
-    const bass = bands.bass
-
-    // Bass transient detection
-    const bassDelta = bass - _chaosPrevBass
-    const isBassHit = bassDelta > 0.12 && bass > 0.3
-    const isHardBassHit = bassDelta > 0.2 && bass > 0.5
+    _chaosT += dt
+    const bass = _chaosBass(freqData, bufLen)
+    const hit = bass - _chaosPrevBass > 0.12 && bass > 0.3
     _chaosPrevBass = bass
 
-    const cx = W / 2
-    const cy = H * 0.55
-    const R = Math.max(44, Math.min(W, H) * 0.12) + bass * 14
-    _chaosSpin += dt * (0.15 + bands.mid * 0.8)
-
-    _chaosDrawStars(ctx, W, H, cx, cy, bass, bands.treble, dt)
-    _chaosDrawShooters(ctx, W, H, isHardBassHit, dt)
-    _chaosDrawWaves(ctx, cx, cy, R, bass, isBassHit, dt)
-    _chaosDrawRing(ctx, cx, cy, R, H)
-    _chaosDrawCover(ctx, cx, cy, R)
-  }
-
-  // Average energy (0-1) of the bass, mid and treble bands
-  function _chaosBands(freqData, bufLen) {
-    const sampleRate = mp._audioCtx ? mp._audioCtx.sampleRate : 48000
-    const binHz = sampleRate / 2048
-
-    // ── Extract energy bands ──
-    // Bass: 30-150 Hz
-    const bassLow = Math.max(1, Math.floor(30 / binHz))
-    const bassHigh = Math.min(bufLen - 1, Math.ceil(150 / binHz))
-    let bassSum = 0
-    for (let b = bassLow; b <= bassHigh; b++) bassSum += freqData[b]
-    const bass = bassSum / ((bassHigh - bassLow + 1) * 255)
-
-    // Mid: 400-4000 Hz
-    const midLow = Math.floor(400 / binHz)
-    const midHigh = Math.min(bufLen - 1, Math.ceil(4000 / binHz))
-    let midSum = 0
-    for (let b = midLow; b <= midHigh; b++) midSum += freqData[b]
-    const mid = midSum / ((midHigh - midLow + 1) * 255)
-
-    // Treble: 6000-18000 Hz
-    const trebLow = Math.floor(6000 / binHz)
-    const trebHigh = Math.min(bufLen - 1, Math.ceil(18000 / binHz))
-    let trebSum = 0
-    for (let b = trebLow; b <= trebHigh; b++) trebSum += freqData[b]
-    const treble = trebSum / ((trebHigh - trebLow + 1) * 255)
-    return { bass: bass, mid: mid, treble: treble }
-  }
-
-  // Warp starfield flying out of the ring; bass sets the speed
-  function _chaosDrawStars(ctx, W, H, cx, cy, bass, treble, dt) {
-    if (!_chaosStars.length) {
-      for (let i = 0; i < 240; i++) {
-        _chaosStars.push({ x: Math.random() * 2 - 1, y: Math.random() * 2 - 1, z: Math.random(), c: i % 7 === 0 ? _CHAOS_PINK : i % 5 === 0 ? _CHAOS_CYAN : null })
-      }
+    const pitch = 14, bw = 9
+    const n = Math.max(2, Math.floor(W / pitch))
+    const left = (W - (n - 1) * pitch) / 2
+    const amp = H * 0.6
+    if (!_chaosPeaks || _chaosPeaks.length !== n) _chaosPeaks = new Float32Array(n)
+    // Column j: height 0..1 (bass in the middle) and hue (drifting, mirrored)
+    const level = function(j) {
+      const pos = j / (n - 1)
+      return Math.min(1, _bandAt(Math.abs(pos - 0.5) * 2) * (0.35 + 0.65 * Math.sin(Math.PI * pos)))
     }
-    const speed = 0.06 + bass * bass * 0.9
-    const fov = Math.max(W, H) * 0.15
-    const white = [255, 255, 255]
-    for (const s of _chaosStars) {
-      const z0 = s.z
-      s.z -= speed * dt
-      if (s.z <= 0.02) {
-        s.x = Math.random() * 2 - 1
-        s.y = Math.random() * 2 - 1
-        s.z = 1
-        continue
-      }
-      const b = Math.min(1, (1 - s.z) * 1.3)
-      ctx.strokeStyle = _rgba(s.c || white, b * (0.5 + treble * 0.4))
-      ctx.lineWidth = 0.5 + b * 1.4
+    const hueAt = function(j) {
+      return (_fxHue + Math.abs(j / (n - 1) - 0.5) * 400 + _chaosT * 25) % 360
+    }
+
+    ctx.save()
+    ctx.lineWidth = bw
+    ctx.setLineDash([7, 3])  // from the bottom up: segments line up across columns
+    for (let j = 0; j < n; j++) {
+      const x = left + j * pitch
+      const v = level(j)
+      const hue = hueAt(j)
+      ctx.strokeStyle = 'hsla(' + hue + ',90%,56%,0.85)'
       ctx.beginPath()
-      ctx.moveTo(cx + s.x / z0 * fov, cy + s.y / z0 * fov)
-      ctx.lineTo(cx + s.x / s.z * fov, cy + s.y / s.z * fov)
+      ctx.moveTo(x, H)
+      ctx.lineTo(x, H - (Math.ceil(v * amp / 10) * 10 || 10) + 3)  // whole segments only
       ctx.stroke()
+      const p = _chaosPeaks[j] = Math.max(v, _chaosPeaks[j] - 0.3 * dt)
+      ctx.fillStyle = 'hsla(' + hue + ',95%,74%,0.95)'
+      ctx.fillRect(x - bw / 2, H - p * amp - 8, bw, 3)
     }
-  }
+    ctx.restore()
 
-  // Occasional shooting stars across the upper sky, more on hard hits
-  function _chaosDrawShooters(ctx, W, H, isHardBassHit, dt) {
-    if (_chaosShooters.length < 3 && (isHardBassHit || Math.random() < dt * 0.25)) {
-      _chaosShooters.push({ x: W * (0.3 + Math.random() * 0.8), y: H * (0.1 + Math.random() * 0.3), vx: -(400 + Math.random() * 300), vy: 150 + Math.random() * 100, life: 1 })
+    // Confetti: off the tall columns on a bass hit, from everywhere at the start
+    if (hit || _chaosBurst) {
+      const count = _chaosBurst ? 140 : 36
+      for (let k = 0; k < count && _chaosSparks.length < _SPARK_MAX; k++) {
+        const j = Math.floor(Math.random() * n)
+        const v = level(j)
+        if (v < 0.15 && !_chaosBurst) continue
+        _chaosSparks.push({
+          x: left + j * pitch, y: H - v * amp,
+          vx: (Math.random() - 0.5) * 300, vy: -(250 + Math.random() * 450) * (0.6 + bass),
+          size: 3 + Math.random() * 4, hue: hueAt(j), life: 1,
+        })
+      }
+      _chaosBurst = false
     }
-    _chaosShooters = _chaosShooters.filter(s => {
+    _chaosSparks = _chaosSparks.filter(function(s) {
+      s.vy += 900 * dt
       s.x += s.vx * dt
       s.y += s.vy * dt
-      s.life -= dt * 0.9
-      if (s.life <= 0) return false
-      const len = 120 / Math.hypot(s.vx, s.vy)
-      const tx = s.x - s.vx * len
-      const ty = s.y - s.vy * len
-      const tail = ctx.createLinearGradient(s.x, s.y, tx, ty)
-      tail.addColorStop(0, 'rgba(255,255,255,' + s.life + ')')
-      tail.addColorStop(1, _rgba(_CHAOS_PINK, 0))
-      ctx.strokeStyle = tail
-      ctx.lineWidth = 1.5
-      ctx.beginPath()
-      ctx.moveTo(s.x, s.y)
-      ctx.lineTo(tx, ty)
-      ctx.stroke()
+      s.life -= dt / 1.4
+      if (s.life <= 0 || s.y > H) return false
+      ctx.globalAlpha = Math.min(1, s.life * 2)
+      ctx.fillStyle = 'hsl(' + s.hue + ',95%,62%)'
+      // Narrowing and widening reads as a tumbling piece of paper
+      const w = s.size * Math.abs(Math.cos(s.life * 9 + s.hue))
+      ctx.fillRect(s.x - w / 2, s.y, w, s.size)
       return true
     })
+    ctx.globalAlpha = 1
   }
 
-  // Thin shockwaves leaving the ring on each kick
-  function _chaosDrawWaves(ctx, cx, cy, R, bass, isBassHit, dt) {
-    if (isBassHit && _chaosWaves.length < 6) _chaosWaves.push({ r: 0, a: 0.5 })
-    ctx.lineWidth = 1.5
-    _chaosWaves = _chaosWaves.filter(w => {
-      w.r += (140 + bass * 200) * dt
-      w.a -= 0.7 * dt
-      if (w.a <= 0) return false
-      if (w.r > 0) {
-        ctx.strokeStyle = _rgba(_CHAOS_CYAN, w.a)
-        ctx.beginPath()
-        ctx.arc(cx, cy, R + w.r, 0, Math.PI * 2)
-        ctx.stroke()
-      }
-      return true
-    })
-  }
-
-  function _chaosRingPath(ctx, cx, cy, radiusAt, n) {
-    const pts = []
-    for (let i = 0; i < n; i++) {
-      const a = i / n * Math.PI * 2 - Math.PI / 2
-      const r = radiusAt(i < n / 2 ? i / (n / 2) : (n - i) / (n / 2))  // mirrored: bass on top
-      pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r])
-    }
-    ctx.beginPath()
-    ctx.moveTo((pts[n - 1][0] + pts[0][0]) / 2, (pts[n - 1][1] + pts[0][1]) / 2)
-    for (let k = 0; k < n; k++) {
-      const p = pts[k]
-      const q = pts[(k + 1) % n]
-      ctx.quadraticCurveTo(p[0], p[1], (p[0] + q[0]) / 2, (p[1] + q[1]) / 2)
-    }
-    ctx.closePath()
-  }
-
-  // Spectrum ring: neon outer line, cyan inner echo and a slow dashed orbit
-  function _chaosDrawRing(ctx, cx, cy, R, H) {
-    const len = Math.min(H * 0.18, 110)
-    let stroke = _rgba(_CHAOS_PINK, 0.95)
-    if (ctx.createConicGradient) {
-      stroke = ctx.createConicGradient(_chaosSpin, cx, cy)
-      stroke.addColorStop(0, _rgba(_CHAOS_PINK, 0.95))
-      stroke.addColorStop(0.33, _rgba(_CHAOS_GOLD, 0.95))
-      stroke.addColorStop(0.66, _rgba(_CHAOS_CYAN, 0.95))
-      stroke.addColorStop(1, _rgba(_CHAOS_PINK, 0.95))
-    }
-    ctx.save()
-    ctx.shadowColor = _rgba(_CHAOS_PINK, 0.8)
-    ctx.shadowBlur = 12
-    ctx.lineWidth = 2
-    ctx.strokeStyle = stroke
-    _chaosRingPath(ctx, cx, cy, f => { const v = _bandAt(f); return R + 4 + v * v * len }, 96)
-    ctx.stroke()
-    ctx.restore()
-
-    ctx.lineWidth = 1
-    ctx.strokeStyle = _rgba(_CHAOS_CYAN, 0.6)
-    _chaosRingPath(ctx, cx, cy, f => R + 2 + _bandAt(f) * len * 0.35, 96)
-    ctx.stroke()
-
-    const orbit = R + len * 0.8
-    ctx.save()
-    ctx.setLineDash([2, 10])
-    ctx.lineDashOffset = -_chaosSpin * 40
-    ctx.strokeStyle = 'rgba(255,255,255,0.22)'
-    ctx.beginPath()
-    ctx.arc(cx, cy, orbit, 0, Math.PI * 2)
-    ctx.stroke()
-    ctx.restore()
-    const sa = _chaosSpin * 2
-    ctx.fillStyle = _rgba(_CHAOS_GOLD, 0.9)
-    ctx.beginPath()
-    ctx.arc(cx + Math.cos(sa) * orbit, cy + Math.sin(sa) * orbit, 2.5, 0, Math.PI * 2)
-    ctx.fill()
-  }
-
-  // The current cover inside the ring, or a hairline circle without one
-  function _chaosDrawCover(ctx, cx, cy, R) {
-    const img = mp.playerEl && mp.playerEl.querySelector('.music-player-art img')
-    const r = R - 6
-    if (img && img.complete && img.naturalWidth) {
-      ctx.save()
-      ctx.globalAlpha = 0.9
-      ctx.beginPath()
-      ctx.arc(cx, cy, r, 0, Math.PI * 2)
-      ctx.clip()
-      ctx.drawImage(img, cx - r, cy - r, r * 2, r * 2)
-      ctx.restore()
-    } else {
-      ctx.lineWidth = 1
-      ctx.strokeStyle = 'rgba(255,255,255,0.25)'
-      ctx.beginPath()
-      ctx.arc(cx, cy, r, 0, Math.PI * 2)
-      ctx.stroke()
-    }
+  // Bass energy 0..1 (30-150 Hz)
+  function _chaosBass(freqData, bufLen) {
+    const sampleRate = mp._audioCtx ? mp._audioCtx.sampleRate : 48000
+    const binHz = sampleRate / _FX_FFT
+    const low = Math.max(1, Math.floor(30 / binHz))
+    const high = Math.min(bufLen - 1, Math.ceil(150 / binHz))
+    let sum = 0
+    for (let b = low; b <= high; b++) sum += freqData[b]
+    return sum / ((high - low + 1) * 255)
   }
 
   // The canvas follows the bar through the ResizeObserver (_startFx); the

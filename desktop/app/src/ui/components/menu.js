@@ -13,7 +13,7 @@ function closeMenu() {
   anchor.focus();
 }
 
-// items: [{label, icon, run, danger, disabled}] or 'sep'
+// items: [{label, icon, run, danger, disabled, checked}] or 'sep'; checked (true/false) makes a pick-one item with a tick
 export function openMenu(anchor, items) {
   closeMenu();
   const buttons = [];
@@ -22,11 +22,12 @@ export function openMenu(anchor, items) {
       if (item === 'sep') return h('div', { class: 'rd-cmenu-sep', role: 'separator' });
       const b = h('button', {
         type: 'button',
-        role: 'menuitem',
+        role: item.checked === undefined ? 'menuitem' : 'menuitemradio',
+        'aria-checked': item.checked === undefined ? null : String(item.checked),
         class: `rd-cmenu-item${item.danger ? ' rd-cmenu-danger' : ''}`,
         disabled: item.disabled,
         onclick: () => { closeMenu(); item.run(); },
-      }, item.icon ? icon(item.icon) : null, item.label);
+      }, item.checked === undefined ? (item.icon ? icon(item.icon) : null) : icon('check', item.checked ? null : 'is-off'), item.label);
       if (!item.disabled) buttons.push(b);
       return b;
     }));

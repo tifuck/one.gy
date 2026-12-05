@@ -407,7 +407,7 @@ def browse_folder_thumbnail(share_token, file_id):
         _heal_has_thumbnail_flag(file)
         return _send_cached_thumbnail(thumb_bytes)
 
-    if not file.is_trashed and _is_thumbnailable_name(file.orig_name):
+    if is_thumb_owner and not file.is_trashed and _is_thumbnailable_name(file.orig_name):
         generate_thumbnail(file, wait=False)
         thumb_bytes = load_thumbnail_from_disk(file.id, is_e2e=False)
         if thumb_bytes:
@@ -506,7 +506,14 @@ def browse_folder_list_files(share_token, subfolder_id):
         ).all():
             files_by_folder.setdefault(f.folder_id, []).append(f)
 
-        def _walk(fld_obj, path_prefix):
+        # Iterative with a visited set: recursion hit RecursionError on
+        # ~1000-deep trees (same pattern as folder_files_list).
+        stack, visited = [(root_obj, '')], set()
+        while stack:
+            fld_obj, path_prefix = stack.pop()
+            if fld_obj.id in visited:
+                continue
+            visited.add(fld_obj.id)
             fld_e2e_boundary = _e2e_upload_boundary_for_folder(fld_obj)
             for f in files_by_folder.get(fld_obj.id, []):
                 # AUDIT FIX P1: do not offer an expired file to the client-side
@@ -533,6 +540,7 @@ def browse_folder_list_files(share_token, subfolder_id):
                 }
                 entry.update(_client_zip_file_fields(f, is_owner, share_token))
                 result.append(entry)
+            kids = []
             for sf in children_map.get(fld_obj.id, []):
                 # AUDIT FIX P2: an expired sub-folder cuts off everything below it.
                 if not _folder_not_expired(sf) or _locked_folder_share(sf, folder):
@@ -551,9 +559,9 @@ def browse_folder_list_files(share_token, subfolder_id):
                         fn_entry['link_encrypted_name_key'] = sf.link_encrypted_name_key
                         fn_entry['link_name_key_nonce'] = sf.link_name_key_nonce
                     _fl_folder_name_map.append(fn_entry)
-                _walk(sf, sf_path)
-
-        _walk(root_obj, '')
+                kids.append((sf, sf_path))
+            # reversed() so children pop in their original order, as in the old recursion.
+            stack.extend(reversed(kids))
         return result
     
     files = collect_files_json(subfolder_id)
@@ -604,7 +612,14 @@ def browse_folder_all_files(share_token):
         ).all():
             files_by_folder.setdefault(f.folder_id, []).append(f)
 
-        def _walk(fld_obj, path_prefix):
+        # Iterative with a visited set: recursion hit RecursionError on
+        # ~1000-deep trees (same pattern as folder_files_list).
+        stack, visited = [(root_obj, '')], set()
+        while stack:
+            fld_obj, path_prefix = stack.pop()
+            if fld_obj.id in visited:
+                continue
+            visited.add(fld_obj.id)
             fld_e2e_boundary = _e2e_upload_boundary_for_folder(fld_obj)
             for f in files_by_folder.get(fld_obj.id, []):
                 # AUDIT FIX P1: expired files are not offered for download-all.
@@ -625,6 +640,7 @@ def browse_folder_all_files(share_token):
                 }
                 entry.update(_client_zip_file_fields(f, is_owner, share_token))
                 result.append(entry)
+            kids = []
             for sf in children_map.get(fld_obj.id, []):
                 # AUDIT FIX P2: an expired sub-folder cuts off everything below it.
                 if not _folder_not_expired(sf) or _locked_folder_share(sf, folder):
@@ -640,9 +656,9 @@ def browse_folder_all_files(share_token):
                         fn_entry['link_encrypted_name_key'] = sf.link_encrypted_name_key
                         fn_entry['link_name_key_nonce'] = sf.link_name_key_nonce
                     _af_folder_name_map.append(fn_entry)
-                _walk(sf, sf_path)
-
-        _walk(root_obj, '')
+                kids.append((sf, sf_path))
+            # reversed() so children pop in their original order, as in the old recursion.
+            stack.extend(reversed(kids))
         return result
 
     files = collect_all_files_json(folder.id)

@@ -268,11 +268,6 @@ func (s *Service) syncsCreate(ctx context.Context, params json.RawMessage) (any,
 	if !res.OK {
 		return nil, validationFailed(res.Errors)
 	}
-	if c.Type == "backup" {
-		if err := s.setBackup(ctx, *c.RemoteFolderID, true); err != nil {
-			return nil, err
-		}
-	}
 	c.LocalPath = res.localRoot
 	if c.Name == "" {
 		c.Name = filepath.Base(c.LocalPath)
@@ -298,6 +293,17 @@ func (s *Service) syncsCreate(ctx context.Context, params json.RawMessage) (any,
 	}
 	if err := s.db.PutSync(ctx, row); err != nil {
 		return nil, err
+	}
+	// AUDIT FIX: one.gy marks the backup only once the sync is stored; a failed
+	// mark undoes the sync.
+	if c.Type == "backup" {
+		if err := s.setBackup(ctx, *c.RemoteFolderID, true); err != nil {
+			if derr := s.db.DeleteSync(ctx, row.ID); derr != nil {
+				return nil, errors.Join(err, derr)
+			}
+			os.Remove(filepath.Join(row.LocalRoot, ".onegy", "sync.json"))
+			return nil, err
+		}
 	}
 	s.mgr.Add(row.ID)
 	s.explorer.Start(row)

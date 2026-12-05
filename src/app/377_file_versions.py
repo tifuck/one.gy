@@ -49,8 +49,11 @@ def _snapshot_file_version(file, new_disk_size):
         return None
     src = storage._local_backend.get_path('files', file.filename)
     if not os.path.isfile(src):
-        src = storage.get_file_path(file.filename)  # cache mode: staged from a remote copy
-    if not src or not _payload_disk_size_matches(src, file.disk_size):
+        # AUDIT FIX: never fetch a remote copy here; the caller holds the rewrite,
+        # quota and user-row locks. Cache mode without a local copy keeps no version.
+        print(f'[VERSIONS] Not keeping a version of {file.id}: current payload is not on local disk')
+        return None
+    if not _payload_disk_size_matches(src, file.disk_size):
         print(f'[VERSIONS] [WARNING] Not keeping a version of {file.id}: current payload unavailable')
         return None
     version_id = str(uuid.uuid4())

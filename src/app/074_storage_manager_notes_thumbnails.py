@@ -367,15 +367,9 @@ class _StorageManagerNotesThumbnails:
                             f'VERIFICATION FAILED DURING REMOTE READ: notes/{note_id} SIZE MISMATCH ON NODE {replica.node_id}'
                         )
                         continue
-                remote_checksum = self._remote_checksum_hex(backend, 'notes', note_id)
-                if remote_checksum and remote_checksum != note_checksum:
-                    self._mark_replica_verification_error(
-                        replica,
-                        f'VERIFICATION FAILED DURING REMOTE READ: notes/{note_id} CHECKSUM MISMATCH ON NODE {replica.node_id}'
-                    )
-                    continue
                 if isinstance(backend, _LocalBackend):
                     return backend.get_path('notes', note_id)
+                # No remote sha256sum: the stage re-hashes the fetched bytes (see get_file_path).
                 if self._stage_remote_into_cache(backend, 'notes', note_id, cache_path,
                                                  expected_size, note_checksum, f'notes/{note_id}'):
                     return cache_path
@@ -439,6 +433,7 @@ class _StorageManagerNotesThumbnails:
     def write_note(self, note_id, content):
         """Write note content atomically.
         Always writes to local disk first for speed."""
+        self._require_local_backend()
         self._invalidate_note_cache(note_id)
         self._local_backend.put_data_atomic('notes', note_id, content)
 
@@ -450,6 +445,7 @@ class _StorageManagerNotesThumbnails:
     def write_note_staged(self, note_id, content, staging_id=None):
         """Stage a note content update without replacing the original.
         Call finalize_staged_note() after DB commit, or rollback_staged_note() on failure."""
+        self._require_local_backend()
         self._invalidate_note_cache(note_id)
         self._local_backend.put_data_atomic('notes', self._note_stage_id(note_id, staging_id, 'new'), content)
 
@@ -458,6 +454,7 @@ class _StorageManagerNotesThumbnails:
         Call this AFTER db.session.commit() succeeds but BEFORE finalize_staged_note().
         Startup recovery uses this marker to distinguish 'commit succeeded, finalize needed'
         from 'commit failed, discard the .new file'."""
+        self._require_local_backend()
         marker_path = self._local_backend.get_path('notes', self._note_stage_id(note_id, staging_id, 'committed'))
         try:
             with open(marker_path, 'wb') as f:
@@ -470,6 +467,7 @@ class _StorageManagerNotesThumbnails:
         """Write expected DB metadata for a staged note before committing.
         Startup recovery finalizes a staged note only when this file matches the
         committed row, so callers must not commit when this returns False."""
+        self._require_local_backend()
         meta_path = self._local_backend.get_path('notes', self._note_stage_id(note_id, staging_id, 'meta'))
         tmp_path = meta_path + '.tmp'
         try:
@@ -491,6 +489,7 @@ class _StorageManagerNotesThumbnails:
     def finalize_staged_note(self, note_id, staging_id=None):
         """Atomically replace the original note with the staged .new copy.
         Call this AFTER a successful DB commit (and mark_staged_note_committed)."""
+        self._require_local_backend()
         staged_path = self._local_backend.get_path('notes', self._note_stage_id(note_id, staging_id, 'new'))
         final_path = self._local_backend.get_path('notes', note_id)
         os.replace(staged_path, final_path)
@@ -518,6 +517,7 @@ class _StorageManagerNotesThumbnails:
 
     def rollback_staged_note(self, note_id, staging_id=None):
         """Discard the staged .new note copy (e.g. on DB commit failure)."""
+        self._require_local_backend()
         staged_path = self._local_backend.get_path('notes', self._note_stage_id(note_id, staging_id, 'new'))
         try:
             if os.path.exists(staged_path):
@@ -734,7 +734,12 @@ class _StorageManagerNotesThumbnails:
             # recorded checksum first. Previously the local thumbnail was returned
             # unconditionally, so local bit-rot was served to clients with no
             # failover (unlike files/notes, whose read paths verify integrity).
-            if local_backend.exists('thumbnails', thumb_id):
+            try:
+                local_exists = local_backend.exists('thumbnails', thumb_id)
+            except OSError as e:
+                print(f'[STORAGE] Local thumbnail {thumb_id} unreadable ({e}); attempting remote failover')
+                local_exists = False
+            if local_exists:
                 local_thumb_path = local_backend.get_path('thumbnails', thumb_id)
                 if not expected_checksum or self._cache_payload_valid(
                     local_thumb_path, None, expected_checksum, f'thumbnails/{thumb_id}'
@@ -774,21 +779,20 @@ class _StorageManagerNotesThumbnails:
                     if not backend.exists('thumbnails', thumb_id):
                         continue
                     remote_size = backend.size('thumbnails', thumb_id)
-                    remote_checksum = self._remote_checksum_hex(backend, 'thumbnails', thumb_id)
                     if expected_size is not None and remote_size is not None:
                         if int(remote_size) != int(expected_size):
                             print(f'[STORAGE] Thumbnail size mismatch on node {nid} for {thumb_id}')
                             continue
-                    if expected_checksum and remote_checksum and remote_checksum != expected_checksum:
-                        self._mark_replica_verification_error(
-                            ThumbnailReplica.query.filter_by(file_id=file_id, thumb_type=thumb_type, node_id=nid).first(),
-                            f'THUMBNAIL CHECKSUM MISMATCH ON NODE {nid}'
-                        )
-                        continue
+                    # No remote sha256sum: the stage re-hashes the fetched bytes (see get_file_path).
                     if self._stage_remote_into_cache(backend, 'thumbnails', thumb_id, cache_path,
                                                      expected_size, expected_checksum, f'thumbnails/{thumb_id}'):
                         with open(cache_path, 'rb') as f:
                             return f.read()
+                    if expected_checksum:
+                        self._mark_replica_verification_error(
+                            ThumbnailReplica.query.filter_by(file_id=file_id, thumb_type=thumb_type, node_id=nid).first(),
+                            f'THUMBNAIL DOWNLOADED CHECKSUM MISMATCH ON NODE {nid}'
+                        )
                 except Exception as e:
                     print(f'[STORAGE] Failed to fetch thumbnail {thumb_id} from node {nid}: {e}')
 

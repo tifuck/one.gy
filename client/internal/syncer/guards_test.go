@@ -45,6 +45,25 @@ func TestClearMassDecisionsKeepsNewAnswer(t *testing.T) {
 	}
 }
 
+// Unreadable sync settings stall the sync instead of running on defaults
+// (which would propagate deletes the user may have turned off).
+func TestCorruptConfigStallsSync(t *testing.T) {
+	ctx := context.Background()
+	db, err := state.Open(filepath.Join(t.TempDir(), "e.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.PutSync(ctx, &state.SyncRow{ID: "s1", Name: "S", LocalRoot: t.TempDir(), Type: "two_way", Encryption: "e2ee", Config: `{"propagate_deletes": false`, State: "scanning", CreatedAt: "t"})
+	r := NewRunner(&Env{Exec: &exec.Env{DB: db}}, "s1")
+	if err := r.Pass(ctx); err != nil || r.State() != "stalled" {
+		t.Fatalf("pass: %v, state %q", err, r.State())
+	}
+	if open, _ := db.OpenIssues(ctx, "s1"); len(open) != 1 || open[0].Kind != "sync_error" {
+		t.Fatalf("open %+v", open)
+	}
+}
+
 // Both mass-delete questions (no path) are stored when both sides trip.
 func TestMassDeleteIssuesPerSide(t *testing.T) {
 	ctx := context.Background()

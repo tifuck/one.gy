@@ -23,6 +23,7 @@ const {
 const { mayUnlock } = require('./sync-status');
 
 const MAX_PARAMS_BYTES = 1024 * 1024;
+const PROBE_TIMEOUT_MS = 30 * 1000;
 const PANEL_SCREENS = new Set(['syncs', 'transfers', 'issues', 'settings', ...SETTINGS_SCREENS]);
 // Calls that can remove a sync (the engine sends no event for a removal).
 const REMOVES_SYNCS = new Set(['syncs.remove', 'issues.resolve']);
@@ -44,7 +45,7 @@ async function probeServer(raw) {
   const origin = normalizeServerUrl(raw);
   if (!origin) return { ok: false, origin: null, message: 'Enter an https:// address.' };
   try {
-    const res = await net.fetch(`${origin}/apiv1/sync/capabilities`, { method: 'GET', redirect: 'error', cache: 'no-store' });
+    const res = await net.fetch(`${origin}/apiv1/sync/capabilities`, { method: 'GET', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
     const body = await res.json().catch(() => null);
     const code = body && body.code;
     if ((res.ok && body && body.protocol) || (res.status === 401 && (code === 'invalid_token' || code === 'not_authenticated'))) return { ok: true, origin, message: 'Server supports desktop sync.' };

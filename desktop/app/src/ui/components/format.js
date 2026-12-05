@@ -55,16 +55,28 @@ export function percent(done, total) {
   return Math.min(100, Math.max(0, (done / total) * 100));
 }
 
-// What a transfer that has not finished is doing (engine-ipc.md "Transfer"):
-// its phase and numbers, plus the engine's note when it waits or stopped moving.
+// What a transfer that has not finished is doing (engine-ipc.md "Transfer"),
+// in a few words: its phase, or speed and time left while bytes move, plus the
+// engine's note when it waits or stopped moving. How far it is (percent, size)
+// is shown next to it, not in here: byte counts made the text change shape
+// with every phase.
 export function transferStatus(t) {
-  if (t.state === 'queued') return [`Queued · ${bytes(t.size)}`, t.note].filter(Boolean).join(' · ');
-  if (t.state === 'paused') return `Paused · ${bytes(t.done)} of ${bytes(t.size)}`;
+  if (t.state === 'queued') return t.note || 'Queued';
+  if (t.state === 'paused') return 'Paused';
   if (t.phase === 'retrying') return t.note || 'Trying again';
-  let parts = [`${bytes(t.done)} of ${bytes(t.size)}`, speed(t.bps), eta(t) ? `${eta(t)} left` : ''];
-  if (t.phase === 'preparing') parts = [`Preparing · ${bytes(t.done)} of ${bytes(t.size)}`];
-  if (t.phase === 'finishing') parts = [t.direction === 'up' ? 'Saving on one.gy' : 'Checking the download'];
-  return [...parts, t.note].filter(Boolean).join(' · ');
+  let text = [speed(t.bps), eta(t) ? `${eta(t)} left` : ''].filter(Boolean).join(' · ') || (t.direction === 'up' ? 'Uploading' : 'Downloading');
+  if (t.phase === 'preparing') text = 'Preparing';
+  if (t.phase === 'finishing') text = t.direction === 'up' ? 'Saving on one.gy' : 'Checking the download';
+  return [text, t.note].filter(Boolean).join(' · ');
+}
+
+// Row order that does not jump (Transfers > Active): ids still wanted keep
+// their place, a new id takes the place of one that left, the rest go last.
+export function keepSlots(prev, ids) {
+  const want = new Set(ids);
+  const had = new Set(prev);
+  const fresh = ids.filter((id) => !had.has(id));
+  return [...prev.map((id) => (want.has(id) ? id : fresh.shift())).filter((id) => id !== undefined), ...fresh];
 }
 
 // The transfer waits for another try or shows no sign of life.

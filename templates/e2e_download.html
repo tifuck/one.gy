@@ -14,41 +14,50 @@
 {% block head_extra %}<link rel="stylesheet" href="{{ versioned_static('gateway.css') }}">{% endblock %}
 
 {% block content %}
-{% set ext = get_compound_ext(file.orig_name).rsplit('.', 1)[-1] %}
 <section class="gw-section">
-  <div class="gw-card">
-    <div class="gw-ico is-accent" id="decryptIcon">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="10.5" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><path d="M12 15v2"/></svg>
-    </div>
-    <h1 class="gw-title" id="decryptTitle">End-to-end encrypted</h1>
-    <p class="gw-sub" id="decryptSubtitle">Checking encryption…</p>
-
-    <div class="gw-file">
-      <span class="gw-doc" data-ext="{{ ext }}"><svg viewBox="0 0 40 48" aria-hidden="true"><path class="gw-page-body" d="M7 1.5h18.5L37.5 13.5V42A4.5 4.5 0 0 1 33 46.5H7A4.5 4.5 0 0 1 2.5 42V6A4.5 4.5 0 0 1 7 1.5z"/><path class="gw-page-fold" d="M25.5 1.5v8.5a3.5 3.5 0 0 0 3.5 3.5h8.5z"/></svg><span class="gw-doc-ext">{{ ext[:4] }}</span></span>
-      <div class="gw-file-text">
-        <div class="gw-file-name" id="e2eProgressTitle">{{ 'Encrypted file' if file.encrypted_name else file.orig_name }}</div>
-        <div class="gw-file-meta">{{ (file.size or 0)|filesize }} · End-to-end encrypted</div>
+  <div class="gw-card gw-dl" id="e2eCard">
+    {# Outer arc: download, inner arc: decryption (pathLength 100 = percent). #}
+    <div class="gw-ring is-accent" id="e2eRing">
+      <svg viewBox="0 0 184 184" aria-hidden="true">
+        <circle class="gw-ring-track" cx="92" cy="92" r="84" stroke-width="6"/>
+        <circle class="gw-ring-arc" id="e2eRingDl" cx="92" cy="92" r="84" stroke-width="6" pathLength="100"/>
+        <circle class="gw-ring-track" cx="92" cy="92" r="72" stroke-width="3"/>
+        <circle class="gw-ring-arc is-inner" id="e2eRingDec" cx="92" cy="92" r="72" stroke-width="3" pathLength="100"/>
+      </svg>
+      <div class="gw-ring-in">
+        <span class="gw-ring-ico" id="decryptIcon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="10.5" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><path d="M12 15v2"/></svg></span>
+        <span class="gw-ring-pct" id="e2eProgressPercent">0%</span>
+        <span class="gw-ring-phase" id="e2eRingPhase">Downloading</span>
       </div>
     </div>
 
-    <!-- Account-password form (only shown when the owner's key must be unlocked) -->
-    <form id="passphraseForm" class="gw-form" style="display:none">
-      <div class="rd-field">
-        <label class="rd-field-label" for="passphrase">Account password</label>
-        <input type="password" id="passphrase" class="form-input" placeholder="Enter your password" required autofocus autocomplete="current-password" aria-describedby="passphraseError">
-        <p class="rd-field-error" id="passphraseError" role="alert"></p>
-      </div>
-      <button type="submit" class="rd-btn rd-btn-primary rd-btn-lg" id="decryptBtn">Decrypt and download</button>
-    </form>
+    {% set display_name = 'Encrypted file' if file.encrypted_name else file.orig_name %}
+    <h1 class="gw-title gw-dl-name" id="e2eProgressTitle" title="{{ display_name }}">{{ display_name }}</h1>
+    <p class="gw-dl-meta">{{ (file.size or 0)|filesize }} · End-to-end encrypted</p>
 
-    <!-- Progress -->
-    <div id="e2eProgressPanel" class="gw-prog" style="display:none">
-      <div class="gw-prog-track"><div class="gw-prog-fill" id="e2eProgressFill"></div></div>
-      <div class="gw-prog-row">
-        <span class="gw-prog-status" id="e2eProgressStatus">Preparing…</span>
-        <span class="gw-prog-speed" id="e2eProgressSpeed"></span>
-        <span class="gw-prog-pct" id="e2eProgressPercent">0%</span>
+    {# Every state uses the same two slots (a title line + a two-line sub, then
+       one 40px action row), stacked in place, so nothing below the ring moves
+       when the state changes. #}
+    <div class="gw-dl-lines">
+      <div class="gw-dl-view">
+        <p class="gw-dl-title" id="decryptTitle">End-to-end encrypted</p>
+        <p class="gw-dl-sub" id="decryptSubtitle">Checking encryption…</p>
+        <p class="gw-dl-sub is-bad" id="passphraseError" role="alert"></p>
       </div>
+      <div id="e2eProgressPanel" class="gw-dl-prog">
+        <p class="gw-dl-title" id="e2eProgressStatus">Preparing…</p>
+        <p class="gw-dl-sub" id="e2eProgressSpeed"></p>
+      </div>
+    </div>
+
+    <div class="gw-dl-act">
+      <!-- Account-password form (only shown when the owner's key must be unlocked) -->
+      <form id="passphraseForm" class="gw-dl-form is-off">
+        <input type="password" id="passphrase" class="form-input" placeholder="Account password" aria-label="Account password" required autofocus autocomplete="current-password" aria-describedby="passphraseError">
+        <button type="submit" class="rd-btn rd-btn-primary rd-btn-lg" id="decryptBtn">Unlock</button>
+      </form>
+      <button type="button" class="rd-btn rd-btn-primary rd-btn-lg is-off" id="e2eRetryBtn">Retry download</button>
+      <button type="button" class="rd-btn rd-btn-ghost rd-btn-lg is-off" id="e2eAgainBtn">Download again</button>
     </div>
 
     <p class="gw-note">
@@ -76,6 +85,7 @@ async function _tryDecryptOrigName(keyInfo, fileKey) {
     if (realName) {
       origName = realName
       _el('e2eProgressTitle').textContent = realName
+      _el('e2eProgressTitle').title = realName
     }
   } catch (e) {
     // Non-critical — keep placeholder name
@@ -91,64 +101,101 @@ const _VIEW_ICONS = {
   good: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
   bad: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5M12 16.5h.01"/></svg>'
 }
-function _setView(tone, title, sub) {
-  const ico = _el('decryptIcon')
-  ico.className = 'gw-ico is-' + tone
-  ico.innerHTML = _VIEW_ICONS[tone]
-  _el('decryptTitle').textContent = title
-  if (sub !== undefined) _el('decryptSubtitle').textContent = sub
+// Replays the short fade-and-rise on an element whose content just changed,
+// so a swap reads as a transition instead of a jump. Text that ticks (bytes,
+// percent, speed) is set directly and never animated.
+function _enter(el) {
+  el.classList.remove('gw-enter')
+  void el.offsetWidth
+  el.classList.add('gw-enter')
+}
+function _setText(el, text) {
+  if (el.textContent === text) return
+  el.textContent = text
+  _enter(el)
 }
 
+function _setView(tone, title, sub) {
+  _el('e2eRing').className = 'gw-ring is-' + tone
+  const ico = _el('decryptIcon')
+  if (ico.dataset.tone !== tone) {
+    ico.dataset.tone = tone
+    ico.innerHTML = _VIEW_ICONS[tone]
+    _enter(ico)
+  }
+  _setText(_el('decryptTitle'), title)
+  if (sub !== undefined) {
+    _setText(_el('decryptSubtitle'), sub)
+    _el('decryptSubtitle').title = sub
+  }
+}
+
+// The ring has two arcs; _ringArc is the one _updateProgress drives.
+let _ringArc = 'e2eRingDl'
+function _setArc(id, pct) { _el(id).style.strokeDashoffset = 100 - pct }
+
 function _showProgress(title) {
-  _el('e2eProgressPanel').style.display = 'block'
+  _el('e2eCard').classList.add('is-run')
+  _el('e2eAgainBtn').classList.add('is-off')
+  _el('e2eRetryBtn').classList.add('is-off')
+  _ringArc = 'e2eRingDl'
+  _el('e2eRingPhase').textContent = 'Downloading'
   _el('e2eProgressStatus').textContent = 'Preparing…'
   _el('e2eProgressPercent').textContent = '0%'
   _el('e2eProgressSpeed').textContent = ''
-  _el('e2eProgressFill').style.width = '0%'
-  _el('e2eProgressFill').classList.remove('is-done', 'is-error')
+  _enter(_el('e2eProgressPercent'))
+  _enter(_el('e2eRingPhase'))
+  _setArc('e2eRingDl', 0)
+  _setArc('e2eRingDec', 0)
 }
 
 function _hideProgress() {
-  _el('e2eProgressPanel').style.display = 'none'
+  _el('e2eCard').classList.remove('is-run')
+  _enter(_el('decryptIcon'))
 }
 
 function _updateProgress(status, pct, speed) {
-  _el('e2eProgressStatus').textContent = status
-  _el('e2eProgressFill').style.width = Math.round(pct) + '%'
+  // Leaving or entering a "…" placeholder (Preparing…, Retry…) is a step and
+  // animates; byte counts and speed just tick.
+  const st = _el('e2eProgressStatus')
+  if (/…$/.test(st.textContent) || /…$/.test(status)) _setText(st, status)
+  else st.textContent = status
+  _setArc(_ringArc, Math.round(pct))
   _el('e2eProgressPercent').textContent = Math.round(pct) + '%'
-  if (speed !== undefined) _el('e2eProgressSpeed').textContent = speed
+  if (speed !== undefined) {
+    const sp = _el('e2eProgressSpeed')
+    if (!sp.textContent || !speed) _setText(sp, speed)
+    else sp.textContent = speed
+  }
 }
 
 function _resetForDecrypt() {
-  // Briefly disable transition so the bar resets instantly
-  const fill = _el('e2eProgressFill')
-  fill.style.transition = 'none'
-  fill.style.width = '0%'
-  // Force reflow so the browser applies width:0 before re-enabling transition
-  fill.offsetWidth
-  fill.style.transition = ''
+  _setArc('e2eRingDl', 100)
+  _ringArc = 'e2eRingDec'
+  _setText(_el('e2eRingPhase'), 'Decrypting')
   _el('e2eProgressPercent').textContent = '0%'
-  _el('e2eProgressSpeed').textContent = ''
-  _el('e2eProgressStatus').textContent = 'Unwrapping file key…'
+  _setText(_el('e2eProgressSpeed'), 'It saves to your downloads when done.')
+  _setText(_el('e2eProgressStatus'), 'Unwrapping file key…')
 }
 
+// Complete and error leave the progress text as it was: it is fading out.
 function _completeProgress() {
-  _el('e2eProgressStatus').textContent = 'Decrypted and saved'
-  _el('e2eProgressFill').style.width = '100%'
-  _el('e2eProgressFill').classList.remove('is-error')
-  _el('e2eProgressFill').classList.add('is-done')
-  _el('e2eProgressPercent').textContent = '100%'
-  _el('e2eProgressSpeed').textContent = ''
+  _setArc('e2eRingDl', 100)
+  _setArc('e2eRingDec', 100)
+  _hideProgress()
+  _el('e2eAgainBtn').classList.remove('is-off')
   _setView('good', 'Download complete', 'The decrypted file was handed to your browser. Check your downloads.')
 }
 
-function _errorProgress(msg) {
-  _el('e2eProgressStatus').textContent = msg || 'Failed'
-  _el('e2eProgressPercent').textContent = ''
-  _el('e2eProgressSpeed').textContent = ''
-  _el('e2eProgressFill').style.width = '100%'
-  _el('e2eProgressFill').classList.remove('is-done')
-  _el('e2eProgressFill').classList.add('is-error')
+function _errorProgress() {
+  _hideProgress()
+}
+
+_el('e2eAgainBtn').addEventListener('click', () => location.reload())
+
+function _formatLeft(sec) {
+  if (!isFinite(sec) || sec <= 0) return ''
+  return sec < 60 ? ', ' + Math.ceil(sec) + ' s left' : ', ' + Math.ceil(sec / 60) + ' min left'
 }
 
 function _formatSpeed(bytesPerSec) {
@@ -163,22 +210,23 @@ function _xhrDownload(url, pw) {
     xhr.open('GET', url, true)
     if (pw) xhr.setRequestHeader('X-Share-Password', pw)
     xhr.responseType = 'arraybuffer'
-    let lastTime = Date.now(), lastLoaded = 0
+    let lastTime = Date.now(), lastLoaded = 0, rate = 0
     xhr.onprogress = (e) => {
       if (e.lengthComputable) {
         const pct = Math.round((e.loaded / e.total) * 100)
         const now = Date.now()
         const dt = (now - lastTime) / 1000
         let speedText = _el('e2eProgressSpeed').textContent
-        if (dt > 0.2) {
+        if (dt > 0.5) {
           const bytesPerSec = (e.loaded - lastLoaded) / dt
-          speedText = _formatSpeed(bytesPerSec)
+          rate = rate ? rate * 0.7 + bytesPerSec * 0.3 : bytesPerSec
+          speedText = _formatSpeed(rate) + _formatLeft((e.total - e.loaded) / rate)
           lastTime = now
           lastLoaded = e.loaded
         }
         const mb = (e.loaded / 1048576).toFixed(1)
         const totalMb = (e.total / 1048576).toFixed(1)
-        _updateProgress('Downloading ' + mb + ' of ' + totalMb + ' MB', pct, speedText)
+        _updateProgress(mb + ' of ' + totalMb + ' MB', pct, speedText)
       }
     }
     xhr.onload = () => {
@@ -207,7 +255,6 @@ async function fetchEncryptedWithProgress(pw) {
       if (err.retryable && attempt < maxRetries) {
         const delay = Math.pow(2, attempt) * 1000
         _updateProgress('Retry ' + attempt + ' of ' + (maxRetries - 1) + ' in ' + (delay / 1000) + 's…', 0, '')
-        _el('e2eProgressFill').style.width = '0%'
         await new Promise(r => setTimeout(r, delay))
         continue
       }
@@ -220,7 +267,7 @@ async function fetchEncryptedWithProgress(pw) {
 
 // ─── Phase 2: Decrypt progress callback (progress bar 0-100%) ───────
 function onDecryptProgress(pct) {
-  _updateProgress('Decrypting', pct, '')
+  _updateProgress('Decrypting in your browser', pct)
 }
 
 // ─── Determine decryption method and auto-start ─────────────────────
@@ -310,7 +357,7 @@ _whenReady(async function() {
       } else {
         // Master key not in session -- ask for account password
         _setView('accent', 'Unlock to decrypt', 'Enter your account password to unlock your decryption key.')
-        document.getElementById('passphraseForm').style.display = 'flex'
+        _el('passphraseForm').classList.remove('is-off')
         document.getElementById('passphrase').focus()
         setupPasswordUnlockFlow(keyInfo, pw)
         return
@@ -319,7 +366,7 @@ _whenReady(async function() {
 
     // Case 3: Passphrase-wrapped file key but no passphrase in URL fragment
     // The share link must contain the decryption key — if it's missing, the link was truncated or corrupted
-    _setView('bad', 'Decryption key missing', 'This link is incomplete. The key is part of the link and cannot be recovered separately. Ask the sender for a new link.')
+    _setView('bad', 'Decryption key missing', 'This link is incomplete and the key cannot be recovered. Ask the sender for a new link.')
     showFlash('SHARE LINK IS MISSING ITS DECRYPTION KEY', 'error')
 
   } catch (err) {
@@ -347,22 +394,13 @@ function _handleDecryptError(err, context, retryFn) {
 }
 
 function _showRetryButton(retryFn) {
-  // Remove any existing retry button
-  const existing = document.getElementById('e2eRetryBtn')
-  if (existing) existing.remove()
-
-  const btn = document.createElement('button')
-  btn.id = 'e2eRetryBtn'
-  btn.type = 'button'
-  btn.textContent = 'Retry download'
-  btn.className = 'rd-btn rd-btn-primary rd-btn-lg gw-retry'
+  const btn = _el('e2eRetryBtn')
   btn.onclick = () => {
-    btn.remove()
     _setView('accent', 'Decrypting in your browser', 'Retrying the download…')
     _showProgress('DOWNLOADING ENCRYPTED FILE')
     retryFn()
   }
-  _el('e2eProgressPanel').parentNode.insertBefore(btn, _el('e2eProgressPanel').nextSibling)
+  btn.classList.remove('is-off')
 }
 
 // ─── Decrypt with master key (auto, logged-in user) ─────────────────
@@ -458,7 +496,10 @@ function setupPasswordUnlockFlow(keyInfo, pw) {
 
     btn.disabled = true
     btn.textContent = 'Unlocking…'
-    errorEl.textContent = ''
+    if (errorEl.textContent) {
+      errorEl.textContent = ''
+      _enter(_el('decryptSubtitle'))
+    }
     passphraseInput.removeAttribute('aria-invalid')
 
     try {
@@ -498,7 +539,7 @@ function setupPasswordUnlockFlow(keyInfo, pw) {
 
       await OneGyCrypto.storeMasterKeyInSession(masterKey)
 
-      document.getElementById('passphraseForm').style.display = 'none'
+      _el('passphraseForm').classList.add('is-off')
       _setView('accent', 'Decrypting in your browser', 'Using your account key…')
       _showProgress('DOWNLOADING ENCRYPTED FILE')
       await decryptWithMasterKey(masterKey, keyInfo, pw)
@@ -508,11 +549,12 @@ function setupPasswordUnlockFlow(keyInfo, pw) {
         // Download error already handled by decryptWithMasterKey
       } else {
         errorEl.textContent = 'Could not unlock. Check your password and try again.'
+        _enter(errorEl)
         passphraseInput.setAttribute('aria-invalid', 'true')
         showFlash('FAILED TO UNLOCK. CHECK YOUR PASSWORD.', 'error')
       }
       btn.disabled = false
-      btn.textContent = 'Decrypt and download'
+      btn.textContent = 'Unlock'
     }
   })
 }

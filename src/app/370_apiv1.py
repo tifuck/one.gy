@@ -216,6 +216,7 @@ def apiv1_upload():
     file_id = str(uuid.uuid4())
     management_token = str(uuid.uuid4())
     encrypted_filename = f'{file_id}.enc'
+    remaining_bytes = None
 
     try:
         _install_request_body_counter()
@@ -454,7 +455,11 @@ def apiv1_upload():
             db.session.rollback()
         except Exception:
             pass
-        return jsonify({'error': f'Storage limit exceeded. You have {user.get_storage_remaining_gb():.2f}GB remaining.'}), 413
+        # Quota message only when the quota, not the global body cap, was binding.
+        global_cap = app.config.get('MAX_CONTENT_LENGTH')
+        if remaining_bytes is not None and (not global_cap or remaining_bytes + _UPLOAD_MULTIPART_OVERHEAD_BYTES < int(global_cap)):
+            return jsonify({'error': f'Storage limit exceeded. You have {user.get_storage_remaining_gb():.2f}GB remaining.'}), 413
+        return jsonify({'error': 'Upload exceeds the maximum request size.'}), 413
     except MemoryError:
         try:
             db.session.rollback()
@@ -1070,7 +1075,7 @@ def apiv1_permanent_delete_file(file_id):
         if not file:
             return jsonify({'error': 'File not found in trash'}), 404
 
-        paths_to_delete = _file_payload_delete_keys(file)
+        paths_to_delete = _file_payload_delete_keys(file) + _delete_file_versions_of([file.id])
         orig_name = file.orig_name
         local_targets = storage.stage_payload_deletes(paths_to_delete)
         db.session.delete(file)
@@ -1106,6 +1111,7 @@ def apiv1_empty_trash():
         for f in trashed_files:
             paths_to_delete.extend(_file_payload_delete_keys(f))
             db.session.delete(f)
+        paths_to_delete.extend(_delete_file_versions_of([f.id for f in trashed_files]))
 
         top_level_trashed = [fld for fld in trashed_folders if fld.parent_id is None]
         for fld in top_level_trashed:

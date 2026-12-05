@@ -103,7 +103,9 @@ def _totp_step_up_failure(user, totp_code, action, what):
     if lock_remaining > 0:
         print(f'[AUTH] {what} 2FA blocked by lockout for user: {user.username} ({lock_remaining}s remaining)')
         return f'TOO MANY INVALID 2FA CODES. TRY AGAIN IN {lock_remaining} SECONDS.', 429
-    totp = pyotp.TOTP(_decrypt_totp_secret(user.two_factor_secret, user))
+    totp = _user_totp(user)
+    if totp is None:
+        return '2FA UNAVAILABLE, CONTACT ADMIN', 503
     if (_totp_is_replayed(user.id, totp_code)
             or not totp.verify(totp_code, valid_window=1)
             or not _totp_try_consume(user.id, totp_code)):

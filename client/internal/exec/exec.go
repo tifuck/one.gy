@@ -22,6 +22,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/tifuck/one.gy/client/internal/api"
 	"github.com/tifuck/one.gy/client/internal/ignore"
@@ -207,6 +208,7 @@ func (x *Executor) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	x.dropStaleStashes()
 	for _, row := range ops {
 		var rec record
 		if err := json.Unmarshal([]byte(row.Pre), &rec); err != nil {
@@ -217,6 +219,7 @@ func (x *Executor) Recover(ctx context.Context) error {
 			continue
 		}
 		if row.State == state.OpPlanned {
+			x.stashDownload(row.ID, rec.Op)
 			x.cleanup(row.ID)
 			if err := x.env.DB.DeleteOp(ctx, row.ID); err != nil {
 				return err
@@ -252,6 +255,7 @@ func (x *Executor) run(ctx context.Context, j *job, before func()) (err error) {
 		// plan starts it afresh, with the usual retry backoff).
 		slog.Error("op panicked", "op", j.row.ID, "kind", j.row.Kind, "panic", r, "stack", string(debug.Stack()))
 		err = fmt.Errorf("%w: %v", logx.ErrPanic, r)
+		x.abortSession(j.row.ID)
 		x.cleanup(j.row.ID)
 		if ferr := x.finish(j.row.ID, state.OpFailed, err.Error()); ferr != nil {
 			err = errors.Join(err, ferr)
@@ -268,12 +272,14 @@ func (x *Executor) run(ctx context.Context, j *job, before func()) (err error) {
 	case unfinished(err) || ctx.Err() != nil:
 		return err
 	case errors.Is(err, ErrSuperseded):
+		x.abortSession(j.row.ID)
 		x.cleanup(j.row.ID)
 		if ferr := x.finish(j.row.ID, state.OpSuperseded, ""); ferr != nil {
 			return ferr // not dropped quietly: the journal still has the op
 		}
 		return err
 	}
+	x.abortSession(j.row.ID)
 	x.cleanup(j.row.ID)
 	if ferr := x.finish(j.row.ID, state.OpFailed, err.Error()); ferr != nil {
 		return errors.Join(err, ferr)
@@ -331,6 +337,24 @@ func (x *Executor) cleanup(opID int64) {
 	os.Remove(filepath.Join(x.s.Root, ".onegy", "tmp", id+".enc"))
 	os.Remove(filepath.Join(x.s.Root, ".onegy", "tmp", id+".plain"))
 	x.env.DB.DeleteUploadSession(context.Background(), opID)
+}
+
+// abortSession ends the one.gy upload session of a dropped op, whose local
+// record cleanup deletes (best effort: it also expires on its own).
+func (x *Executor) abortSession(opID int64) {
+	sess, err := x.env.DB.GetUploadSession(context.Background(), opID)
+	if err != nil || sess == nil {
+		return
+	}
+	c, err := x.client()
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := c.AbortSession(ctx, sess.SessionID); err != nil {
+		slog.Debug("upload session not aborted", "op", opID, "err", err)
+	}
 }
 
 // Root is the sync root this executor works in.

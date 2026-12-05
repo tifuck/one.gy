@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -284,6 +285,86 @@ func TestDownloadPlaceFailureKeepsOldFile(t *testing.T) {
 		if old, _ := os.ReadFile(debris[0]); string(old) != "old local" {
 			t.Fatalf("debris holds %q", old)
 		}
+	}
+}
+
+// A folder delete Recover resumes after a crash keeps what was added inside
+// the folder meanwhile (re-checked when staged, not only when planned).
+func TestDeleteLocalRecoverKeepsNewFiles(t *testing.T) {
+	f := setup(t, "standard")
+	ctx := context.Background()
+	e := f.write("d/a.txt", []byte("a"))
+	din, _ := localfs.Lstat(filepath.Join(f.root, "d"))
+	base := &state.SyncedRow{SyncID: "s1", RelPath: "d", Kind: "folder", RemoteID: "77", LocalFID: string(din.ID)}
+	if err := f.db.Tx(ctx, func(tx *sql.Tx) error {
+		if err := state.PutSynced(tx, base); err != nil {
+			return err
+		}
+		return state.PutSynced(tx, &state.SyncedRow{SyncID: "s1", RelPath: "d/a.txt", Kind: "file", RemoteID: "u1", Size: e.Size, MtimeNs: e.MtimeNs})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	op := reconcile.Op{Kind: reconcile.DeleteLocal, Path: "d", EntryKind: localfs.KindDir, RemoteID: "77",
+		Local: &reconcile.Expect{Kind: localfs.KindDir, ID: din.ID}, Base: base}
+	x := f.exec("standard")
+	x.Crash = func(point string, _ reconcile.OpKind) bool { return point == "staged" }
+	if err := x.Execute(ctx, op); !errors.Is(err, ErrCrashed) {
+		t.Fatalf("want crash, got %v", err)
+	}
+	f.write("d/new.txt", []byte("added after the crash"))
+	x.Crash = nil
+	if err := x.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "d", "new.txt")); err != nil {
+		t.Fatalf("the new file went with the folder: %v", err)
+	}
+}
+
+// A planned download Recover drops leaves its partial container for the next
+// download of the same content, which resumes from it.
+func TestRecoverKeepsPartialDownload(t *testing.T) {
+	f := setup(t, "e2ee")
+	ctx := context.Background()
+	data := bytes.Repeat([]byte("x"), 100000)
+	id := f.srv.AddFile(&f.rootID, "big.bin", data)
+	f.sync()
+	n, _ := f.db.GetNode(ctx, "file", id)
+	op := reconcile.Op{Kind: reconcile.Download, Path: "big.bin", EntryKind: localfs.KindFile, RemoteID: id, RemoteName: "big.bin",
+		ContentVersion: n.ContentVersion, PayloadChecksum: n.PayloadChecksum, Local: &reconcile.Expect{Absent: true}}
+	c, _ := f.env.Acct.Client()
+	var blob bytes.Buffer
+	if _, err := c.Content(ctx, id, &blob, 0, n.CipherSize, n.PayloadChecksum); err != nil {
+		t.Fatal(err)
+	}
+	pre, _ := json.Marshal(&record{Op: op})
+	row := &state.OpRow{SyncID: "s1", Kind: string(op.Kind), RelPath: op.Path, RemoteID: id, Pre: string(pre)}
+	if err := f.db.InsertOp(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	x := f.exec("e2ee")
+	os.MkdirAll(filepath.Dir(x.tmpPath(row.ID, ".enc")), 0o700)
+	os.WriteFile(x.tmpPath(row.ID, ".enc"), blob.Bytes(), 0o600) // all of it: nothing is left to fetch
+	if err := x.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gets := func() (k int) {
+		for r, v := range f.srv.Requests {
+			if strings.HasPrefix(r, "GET ") && strings.HasSuffix(r, "/content") {
+				k += v
+			}
+		}
+		return k
+	}
+	before := gets()
+	if err := x.Execute(ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(f.root, "big.bin")); !bytes.Equal(b, data) {
+		t.Fatalf("target holds %d bytes", len(b))
+	}
+	if gets() != before {
+		t.Fatal("the download started over")
 	}
 }
 

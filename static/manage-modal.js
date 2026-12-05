@@ -1558,6 +1558,24 @@ window.ManageModal = (function() {
   }
 
   // ─── Save shareable ─────────────────────────────────────────
+  // Turns sharing back off after E2E link-key provisioning failed. Runs whether
+  // or not the modal still shows the item; only the DOM reset needs it to.
+  async function _rollbackShareable(field, targetData, targetType, isActive) {
+    try {
+      await saveManageSetting(field, false, targetData, targetType)
+    } catch (rollbackErr) {
+      throw new Error('E2E LINK KEY PROVISIONING FAILED AND SHARING MAY STILL BE ENABLED. RETRY DISABLING VISIBILITY')
+    }
+    if (field === 'public') targetData.is_public = false
+    else targetData.is_browsable = false
+    if (!isActive()) return
+    hideShareLinkSpinner()
+    refs.shareableToggle.checked = false
+    refs.shareSection.style.display = 'none'
+    refs.shareableHint.textContent = 'Only you can access'
+    if (refs.regenerateBtn) refs.regenerateBtn.style.display = 'none'
+  }
+
   async function saveShareable(checked) {
     if (savingShareable || !currentManageData) return
     const targetType = currentManageType
@@ -1581,45 +1599,36 @@ window.ManageModal = (function() {
         }
 
         await saveManageSetting('public', checked, targetData, targetType)
-        if (!isTargetActive()) return
         targetData.is_public = checked
+
+        // AUDIT FIX: only DOM updates need the modal to still show this item;
+        // the E2E link key is provisioned (or sharing rolled back) after a close too.
+        if (checked && targetData.is_e2e) {
+          if (isTargetActive()) {
+            refs.shareSection.style.display = ''
+            showShareLinkSpinner()
+          }
+          const isPassphraseFile = !!targetData.file_key_salt
+          const hasSessionKeys = typeof OneGyCrypto !== 'undefined' && OneGyCrypto.hasSessionKeys()
+          let linkOk = false
+          if (!isPassphraseFile && hasSessionKeys) {
+            linkOk = await generateE2EShareLink(targetData, targetType, isTargetActive)
+          } else {
+            linkOk = await _buildPassphraseShareLink(targetData, isTargetActive)
+          }
+          if (linkOk !== true) {
+            await _rollbackShareable('public', targetData, targetType, isTargetActive)
+            throw new Error('SHARING WAS NOT ENABLED BECAUSE THE E2E LINK KEY COULD NOT BE PROVISIONED')
+          }
+        }
+        if (!isTargetActive()) return
 
         if (checked) {
           refs.shareSection.style.display = ''
           refs.shareableHint.textContent = 'Anyone with the link can access'
           if (refs.regenerateBtn) refs.regenerateBtn.style.display = ''
-          if (targetData.is_e2e) {
-            showShareLinkSpinner()
-            const isPassphraseFile = !!targetData.file_key_salt
-            const hasSessionKeys = typeof OneGyCrypto !== 'undefined' && OneGyCrypto.hasSessionKeys()
-            let linkOk = false
-            if (!isPassphraseFile && hasSessionKeys) {
-              linkOk = await generateE2EShareLink(targetData, targetType, isTargetActive)
-            } else {
-              linkOk = await _buildPassphraseShareLink(targetData, isTargetActive)
-            }
-            if (!isTargetActive()) return
-            hideShareLinkSpinner()
-            if (linkOk !== true) {
-              try {
-                await saveManageSetting('public', false, targetData, targetType)
-                if (!isTargetActive()) return
-              } catch (rollbackErr) {
-                if (!isTargetActive()) return
-                refs.shareableToggle.checked = true
-                throw new Error('E2E LINK KEY PROVISIONING FAILED AND SHARING MAY STILL BE ENABLED. RETRY DISABLING VISIBILITY')
-              }
-              targetData.is_public = false
-              refs.shareableToggle.checked = false
-              refs.shareSection.style.display = 'none'
-              refs.shareableHint.textContent = 'Only you can access'
-              if (refs.regenerateBtn) refs.regenerateBtn.style.display = 'none'
-              throw new Error('SHARING WAS NOT ENABLED BECAUSE THE E2E LINK KEY COULD NOT BE PROVISIONED')
-            }
-          } else {
-            hideShareLinkSpinner()
-            refs.shareLink.value = targetData.share_url
-          }
+          hideShareLinkSpinner()
+          if (!targetData.is_e2e) refs.shareLink.value = targetData.share_url
         } else {
           refs.shareSection.style.display = 'none'
           refs.shareableHint.textContent = 'Only you can access'
@@ -1652,45 +1661,32 @@ window.ManageModal = (function() {
           headers: { 'X-Requested-With': 'XMLHttpRequest' },
           body: formData
         })
-        if (!isTargetActive()) return
         const result = await resp.json().catch(() => ({}))
-        if (!isTargetActive()) return
         if (!resp.ok) throw new Error(result.error || `FAILED TO UPDATE VISIBILITY (HTTP ${resp.status})`)
         if (result.success) {
           // Turning sharing off rotates the token; re-enabling must use the new one.
           if (result.share_token) targetData.share_token = result.share_token
           targetData.is_browsable = checked
+          if (checked) targetData.share_url = `https://${window.location.host}/f/${targetData.share_token}`
+          // AUDIT FIX: as for files, provisioning or rollback outlives a modal close.
+          if (checked && _folderHasE2EContent(targetData)) {
+            if (isTargetActive()) {
+              refs.shareSection.style.display = ''
+              showShareLinkSpinner()
+            }
+            const folderLinkOk = await generateE2EFolderShareLink(targetData, isTargetActive)
+            if (folderLinkOk !== true) {
+              await _rollbackShareable('browsable', targetData, targetType, isTargetActive)
+              throw new Error('SHARING WAS NOT ENABLED BECAUSE ALL E2E LINK KEYS COULD NOT BE PROVISIONED')
+            }
+          }
+          if (!isTargetActive()) return
           if (checked) {
-            const newUrl = `https://${window.location.host}/f/${targetData.share_token}`
             refs.shareSection.style.display = ''
-            targetData.share_url = newUrl
             refs.shareableHint.textContent = 'Anyone with the link can access'
             if (refs.regenerateBtn) refs.regenerateBtn.style.display = ''
-            if (_folderHasE2EContent(targetData)) {
-              showShareLinkSpinner()
-              const folderLinkOk = await generateE2EFolderShareLink(targetData, isTargetActive)
-              if (!isTargetActive()) return
-              hideShareLinkSpinner()
-              if (folderLinkOk !== true) {
-                try {
-                  await saveManageSetting('browsable', false, targetData, targetType)
-                  if (!isTargetActive()) return
-                } catch (rollbackErr) {
-                  if (!isTargetActive()) return
-                  refs.shareableToggle.checked = true
-                  throw new Error('E2E LINK KEY PROVISIONING FAILED AND SHARING MAY STILL BE ENABLED. RETRY DISABLING VISIBILITY')
-                }
-                targetData.is_browsable = false
-                refs.shareableToggle.checked = false
-                refs.shareSection.style.display = 'none'
-                refs.shareableHint.textContent = 'Only you can access'
-                if (refs.regenerateBtn) refs.regenerateBtn.style.display = 'none'
-                throw new Error('SHARING WAS NOT ENABLED BECAUSE ALL E2E LINK KEYS COULD NOT BE PROVISIONED')
-              }
-            } else {
-              hideShareLinkSpinner()
-              refs.shareLink.value = newUrl
-            }
+            hideShareLinkSpinner()
+            if (!_folderHasE2EContent(targetData)) refs.shareLink.value = targetData.share_url
           } else {
             refs.shareSection.style.display = 'none'
             refs.shareableHint.textContent = 'Only you can access'
@@ -1706,16 +1702,19 @@ window.ManageModal = (function() {
           cfg.showToast('VISIBILITY UPDATED', 'success')
           if (cfg.onAfterSave) cfg.onAfterSave()
         } else {
+          if (!isTargetActive()) return
           refs.shareableToggle.checked = !checked
           cfg.showToast(result.error || 'FAILED TO UPDATE VISIBILITY', 'error')
         }
       }
     } catch (err) {
-      if (!isTargetActive()) return
       console.error('[MANAGE MODAL] Shareable save error:', err)
-      refs.shareableToggle.checked = targetType === 'file'
-        ? !!targetData.is_public
-        : !!targetData.is_browsable
+      // A failed share after the modal closed is still reported.
+      if (isTargetActive()) {
+        refs.shareableToggle.checked = targetType === 'file'
+          ? !!targetData.is_public
+          : !!targetData.is_browsable
+      }
       cfg.showToast(err.message || 'FAILED TO UPDATE VISIBILITY', 'error')
     } finally {
       savingShareable = false
