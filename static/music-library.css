@@ -246,6 +246,7 @@ body.music-player-active .mu-shell{ height:calc(100dvh - var(--nav-h) - 68px); }
   background:linear-gradient(135deg, var(--accent), color-mix(in srgb,var(--accent) 35%,var(--on-media)));
 }
 .mu-liked-art svg{ width:42%; height:42%; fill:currentColor; }
+.mu-history-art svg{ fill:none; }
 .mu-quick-art .mu-round{ border-radius:50%; }
 .mu-quick-art:has(.mu-round){ box-shadow:none; }
 /* "New from artists you play" follows the tiles like any section */

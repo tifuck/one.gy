@@ -17,7 +17,7 @@ _MUSIC_CONTEXT_MAX = 100             # MusicListen.context
 _MUSIC_AFFINITY_KEY_MAX = 100        # MusicAffinity.key
 _MUSIC_START_REASONS = ('pick', 'next', 'prev', 'auto', 'autoplay', 'remote', 'repeat', 'restore')
 _MUSIC_END_REASONS = ('done', 'next', 'prev', 'pick', 'stop', 'unload', 'handoff', 'error', 'remote')
-_MUSIC_CONTEXT_WORDS = ('liked', 'autoplay', 'queue')
+_MUSIC_CONTEXT_WORDS = ('liked', 'autoplay', 'queue', 'history')
 _MUSIC_CONTEXT_PREFIXES = ('album:', 'playlist:', 'artist:', 'genre:', 'search:')
 # A reported play must have started in [now - past, now + future]: page
 # backlogs flush late, client clocks drift.
@@ -34,6 +34,11 @@ _MUSIC_SKIP_WEIGHTS = {'autoplay': -1.0, 'auto': -0.3, 'next': -0.3, 'prev': -0.
 _MUSIC_BROWSE_WINDOW = timedelta(seconds=60)
 _MUSIC_DAMPING_WINDOW = timedelta(hours=24)
 _MUSIC_REPLAY_WINDOW = timedelta(minutes=10)
+# Recently played: plays of the last 30 days that were heard for 30 s (or 80 %
+# of a shorter track) and not muted; quick skips stay out.
+_MUSIC_HISTORY_WINDOW = timedelta(days=30)
+_MUSIC_HISTORY_MIN_MS = 30000
+_MUSIC_HISTORY_PAGE = 500
 # Explicit signals: (song, album, artists, genres split across the song's genres).
 _MUSIC_TASTE_SIGNALS = {
     'like': (5.0, 2.0, 3.0, 2.0),
@@ -576,6 +581,46 @@ def music_api_listen():
     if stored:
         _music_taste_bump(user_id)
     return '', 204
+
+
+@app.route('/music/api/history')
+@limiter.limit(music_api_rate_limit)
+@_music_required
+def music_api_history():
+    """Recently played, newest first: {tracks: [song + played_at], next, total}.
+    ?before=<next> pages on (started_at, id), which ix_music_listen_user_time
+    serves in order. total (first page only) counts the plays in the window."""
+    user_id = session['logged_in_user_id']
+    query = MusicListen.query.filter(
+        MusicListen.user_id == user_id,
+        MusicListen.started_at >= datetime.now(timezone.utc) - _MUSIC_HISTORY_WINDOW,
+        MusicListen.outcome != 'muted',
+        db.or_(MusicListen.ms_played >= _MUSIC_HISTORY_MIN_MS,
+               db.and_(MusicListen.duration_ms > 0, MusicListen.ms_played * 5 >= MusicListen.duration_ms * 4)),
+    )
+    before = request.args.get('before')
+    total = None
+    if before is None:
+        total = query.count()
+    else:
+        at, _, row_id = before.partition('~')
+        try:
+            at, row_id = datetime.fromisoformat(at), int(row_id)
+        except ValueError:
+            return jsonify({'error': 'INVALID CURSOR'}), 400
+        query = query.filter(db.or_(MusicListen.started_at < at,
+                                    db.and_(MusicListen.started_at == at, MusicListen.id < row_id)))
+    rows = query.with_entities(MusicListen.id, MusicListen.song_id, MusicListen.started_at).order_by(
+        MusicListen.started_at.desc(), MusicListen.id.desc()).limit(_MUSIC_HISTORY_PAGE + 1).all()
+    more = len(rows) > _MUSIC_HISTORY_PAGE
+    rows = rows[:_MUSIC_HISTORY_PAGE]
+    songs = {song['id']: song for song in _enrich_songs_from_library([row.song_id for row in rows])}
+    # Songs that left the library are skipped; the cursor still moves past them.
+    tracks = [dict(songs[row.song_id], played_at=_utc_aware(row.started_at).isoformat())
+              for row in rows if row.song_id in songs]
+    last = rows[-1] if more else None
+    return jsonify({'tracks': tracks, 'total': total,
+                    'next': f'{last.started_at.isoformat()}~{last.id}' if last else None})
 
 
 # ─── Prefs, clear, hide ─────────────────────────────────────────────────────

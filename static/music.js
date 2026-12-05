@@ -350,6 +350,7 @@
     if (at[0] !== 'search') setSearchText('')   // the box shows a query only with its results
     S.scrollTo = restoreScroll; restoreScroll = 0
     spotStop()
+    if (histObs) { histObs.disconnect(); histObs = null }
     setAt(at)
     current = { tracks: [], albumName: '' }; loading(); view.scrollTop = 0
     return ++viewEpoch
@@ -449,13 +450,25 @@
     return '<div class="mu-track' + (unavailable ? ' is-unavail' : '') + (S.hidden.has(t.id) ? ' is-hidden' : '') + (t.id && t.id === currentTrackId() ? ' is-current' : '') + '" data-track-index="' + i + '" data-song-id="' + esc(t.id) + '"' + (unavailable ? '' : ' tabindex="0"') + '>' +
       '<span class="mu-track-num">' + esc(opts.art ? i + 1 : (t.track_number || (i + 1))) + icon(ICON_PLAY, 'mu-track-play') + icon(ICON_PAUSE, 'mu-track-pause') + (t.id && t.id === currentTrackId() ? EQ : '') + '</span>' +
       (opts.art ? '<span class="mu-track-art">' + cover(t.cover_path, '', 96) + '</span>' : '') +
-      '<span class="mu-track-main"><span class="mu-track-title" title="' + esc(title) + '">' + esc(title) + '</span><span class="mu-track-artist">' + artists + '</span></span>' +
+      '<span class="mu-track-main"><span class="mu-track-title" title="' + esc(title) + '">' + esc(title) + '</span><span class="mu-track-artist">' + artists + (opts.when && t.played_at ? ' · ' + esc(playedTime(t.played_at)) : '') + '</span></span>' +
       (opts.album ? '<span class="mu-track-album">' + (t.album_id ? '<button type="button" class="mu-link" data-album="' + esc(t.album_id) + '">' + esc(t.album_name || '') + '</button>' : '') + '</span>' : '') +
       '<button type="button" class="mu-track-like' + (liked ? ' is-liked' : '') + '" data-like="' + esc(t.id) + '" aria-label="' + (liked ? 'Unlike' : 'Like') + '">' + ICON_HEART + '</button>' +
       '<span class="mu-track-dur">' + fmtDur(t.duration_ms) + '</span></div>'
   }
   var ICON_CLOCK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>'
-  // opts: { art, album, discs }. Header row + rows; discs adds a heading per disc.
+  // Recently played: a heading where the local day changes, the time on each row
+  function localDay (iso) { return new Date(iso).toDateString() }
+  function dayHead (tracks, i) {
+    var d = localDay(tracks[i].played_at)
+    if (i && localDay(tracks[i - 1].played_at) === d) return ''
+    var now = new Date(), yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString()
+    var label = d === now.toDateString() ? 'Today' : d === yesterday ? 'Yesterday'
+      : new Date(tracks[i].played_at).toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })
+    return '<div class="mu-disc">' + esc(label) + '</div>'
+  }
+  function playedTime (iso) { return new Date(iso).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) }
+  // opts: { art, album, discs, days, when }. Header row + rows; discs adds a heading per disc,
+  // days one per day played (rows need played_at), when the time played after the artists.
   function trackList (tracks, opts) {
     opts = opts || {}
     var head = '<div class="mu-thead" aria-hidden="true"><span>#</span>' + (opts.art ? '<span></span>' : '') + '<span>Title</span>' +
@@ -465,6 +478,7 @@
     return '<div class="mu-tracks' + (opts.art ? ' has-art' : '') + (opts.album ? ' has-album' : '') + '">' + head + chunked(tracks, function (t, i) {
       var h = ''
       if (multiDisc && (t.disc_number || 1) !== lastDisc) { lastDisc = t.disc_number || 1; h = '<div class="mu-disc">Disc ' + lastDisc + '</div>' }
+      if (opts.days) h = dayHead(tracks, i)
       return h + trackRow(t, i, opts)
     }) + '</div>'
   }
@@ -879,6 +893,50 @@
       render(h)
     } catch (e) { if (isCurrentView(epoch)) view.innerHTML = empty('Could not load liked songs', 'Check your connection and try again.') }
   }
+  // Recently played (/music/api/history): the server sends pages of 500; the
+  // next one loads when the end of the list comes near.
+  var HIST_OPTS = { art: true, album: true, days: true, when: true }, histObs = null
+  async function viewHistory (_, again) {
+    setActive('history'); var epoch = startView(['history'], again); wash(null)
+    try {
+      var d = await jget('/music/api/history')
+      if (!isCurrentView(epoch)) return
+      var arr = d.tracks || []
+      current = { tracks: arr, albumName: '', key: 'history' }
+      var h = hero({ html: ICON_CLOCK, cls: 'mu-liked-art mu-history-art' }, 'History', 'Recently played', facts([plural(d.total || 0, 'play'), 'Last 30 days']))
+      h += arr.length ? playButton() + trackList(arr, HIST_OPTS) + (d.next ? '<button type="button" class="mu-sec-more mu-show-more" data-hist-more>Load more</button>' : '')
+        : empty('Nothing played lately', 'Songs you listen to for at least 30 seconds show up here for 30 days.')
+      render(h)
+      if (d.next) historyMore(epoch, d.next)
+    } catch (e) { if (isCurrentView(epoch)) view.innerHTML = empty('Could not load your listening history', 'Check your connection and try again.') }
+  }
+  // Rows of the next pages go after the first page's (and its chunked rest's
+  // marker), so the order holds. A failed page leaves the button to retry.
+  function historyMore (epoch, next) {
+    var el = view.querySelector('[data-hist-more]'), busy = false
+    async function load () {
+      if (busy) return
+      busy = true
+      if (histObs) histObs.unobserve(el)
+      try {
+        var d = await jget('/music/api/history?before=' + encodeURIComponent(next))
+        if (!isCurrentView(epoch)) return
+        var more = d.tracks || [], start = current.tracks.length
+        // A new array: the chunked rest of the first page renders from its own
+        current.tracks = current.tracks.concat(more)
+        view.querySelector('.mu-tracks').insertAdjacentHTML('beforeend', more.map(function (t, k) { return dayHead(current.tracks, start + k) + trackRow(t, start + k, HIST_OPTS) }).join(''))
+        next = d.next
+        if (!next) { el.remove(); if (histObs) { histObs.disconnect(); histObs = null } }
+        else if (histObs) histObs.observe(el)   // reports at once if still in range
+        syncPlaying()
+      } catch (e) { toast('Could not load more history', 'error') }
+      busy = false
+    }
+    el.onclick = load
+    if (typeof IntersectionObserver !== 'function') return
+    histObs = new IntersectionObserver(function (entries) { if (entries[0].isIntersecting) load() }, { root: view, rootMargin: '1200px 0px' })
+    histObs.observe(el)
+  }
   async function viewPlaylist (id, again) {
     setActive('', id); var epoch = startView(['playlist', id], again)
     try {
@@ -1048,6 +1106,7 @@
       FY.at = 0   // For you is stale now: Home asks again (If-None-Match)
       toast('Listening history cleared', 'success')
       if (S.at && S.at[0] === 'home') refreshForyou()
+      if (S.at && S.at[0] === 'history') viewHistory(null, true)
     }, function () { toast('Could not clear your listening history', 'error') })
   }
 
@@ -1063,9 +1122,9 @@
     })
     railEl.querySelectorAll('[data-playlist]').forEach(function (b) { b.classList.toggle('is-active', b.getAttribute('data-playlist') === S.playlistId) })
   }
-  var VIEWS = { home: viewHome, albums: viewAlbums, artists: viewArtists, genres: viewGenres, genre: viewGenre, album: viewAlbum, artist: viewArtist, liked: viewLiked, playlist: viewPlaylist, search: viewSearch }
+  var VIEWS = { home: viewHome, albums: viewAlbums, artists: viewArtists, genres: viewGenres, genre: viewGenre, album: viewAlbum, artist: viewArtist, liked: viewLiked, history: viewHistory, playlist: viewPlaylist, search: viewSearch }
   // Views without an id (rail, Home, Browse, "Show all")
-  function go (v) { if (/^(home|albums|artists|genres|liked)$/.test(v)) VIEWS[v]() }
+  function go (v) { if (/^(home|albums|artists|genres|liked|history)$/.test(v)) VIEWS[v]() }
   function setSearchText (q) {
     var si = $('muSearch'); if (!si) return
     if (si.value.trim() !== q) si.value = q
