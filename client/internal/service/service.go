@@ -177,6 +177,7 @@ func (s *Service) Serve(ctx context.Context, ln net.Listener) error {
 	s.rpc.Close()
 	loops.Wait()
 	s.keysMu.Lock() // a maintainKeys started by the poller; later ones skip
+	s.acct.StopBackground()
 	s.db.Close()
 	return err
 }
@@ -401,7 +402,8 @@ func (s *Service) recordTransfer(v exec.TransferView) {
 }
 
 func (s *Service) onAccountChange() {
-	if s.mgr == nil { // during New
+	ctx := s.root()
+	if s.mgr == nil || ctx.Err() != nil {
 		return
 	}
 	s.mu.Lock()
@@ -411,8 +413,8 @@ func (s *Service) onAccountChange() {
 		s.tree.ResetKeys() // locked: drop every key unwrapped with the master key
 	}
 	s.publishStatus()
-	s.rpc.Broadcast("account", s.acct.Status(context.Background()))
-	s.pushScope(context.Background())
+	s.rpc.Broadcast("account", s.acct.Status(ctx))
+	s.pushScope(ctx)
 	s.mgr.Wake("")
 }
 

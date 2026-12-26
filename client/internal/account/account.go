@@ -130,6 +130,9 @@ type Manager struct {
 	failPending int    // failed local unlocks not reported yet (offline)
 	ksErr       string // why the key store could not be read or written ("" = fine)
 
+	background sync.WaitGroup
+	stopping   bool
+
 	// OnChange runs (in its own goroutine) after sign-in or lock state changes;
 	// OnRevoked after the server reported device_revoked.
 	OnChange  func()
@@ -1224,16 +1227,32 @@ func (m *Manager) revoked() {
 	if err := m.wipe(context.Background()); err != nil {
 		slog.Error("wipe after revoke failed", "err", err)
 	}
-	if m.OnRevoked != nil {
-		go m.OnRevoked()
-	}
+	m.runBackground(m.OnRevoked)
 	m.changed()
 }
 
 func (m *Manager) changed() {
-	if m.OnChange != nil {
-		go m.OnChange()
+	m.runBackground(m.OnChange)
+}
+
+func (m *Manager) runBackground(f func()) {
+	if f == nil {
+		return
 	}
+	m.mu.Lock()
+	if !m.stopping {
+		m.background.Go(f)
+	}
+	m.mu.Unlock()
+}
+
+// StopBackground stops accepting work and drains callbacks and /me refreshes
+// before the engine closes the state DB. A refresh can itself report revocation.
+func (m *Manager) StopBackground() {
+	m.mu.Lock()
+	m.stopping = true
+	m.mu.Unlock()
+	m.background.Wait()
 }
 
 // Status returns account.status; storage numbers and the lock state are
@@ -1302,7 +1321,7 @@ func (m *Manager) Versioning(ctx context.Context) bool {
 	have := m.me != nil
 	m.mu.Unlock()
 	if have {
-		go m.refreshMe(context.Background())
+		m.runBackground(func() { m.refreshMe(context.Background()) })
 	} else {
 		m.refreshMe(ctx)
 	}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tifuck/one.gy/client/internal/api"
@@ -326,6 +327,45 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// An account notification can still be opening the status reader when the
+// app disconnects. The reader must finish before Serve closes SQLite.
+func TestShutdownDrainsAccountChange(t *testing.T) {
+	keyring.MockInit()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		svc, err := New(ctx, Options{StateDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := ipc.Listen(filepath.Join(t.TempDir(), "engine.sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln.Close() // Accept returns immediately, starting shutdown.
+
+		resume := make(chan struct{})
+		read := make(chan error, 1)
+		svc.acct.OnChange = func() {
+			<-resume
+			_, err := svc.db.Read().ListSyncs(ctx)
+			read <- err
+		}
+		if err := svc.acct.SignOut(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- svc.Serve(ctx, ln) }()
+		synctest.Wait()
+		close(resume)
+		if err := <-read; err != nil {
+			t.Fatalf("database closed before the account notification finished: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // The app that started the engine (--ipc-stdio) has its own trusted
