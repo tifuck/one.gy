@@ -72,8 +72,7 @@ body.rd-app{ background:transparent; }
 .dk-numbox-unit{ position:absolute; top:50%; right:12px; transform:translateY(-50%); font-size:.8rem; color:var(--text-faint); pointer-events:none; }
 .dk-row-value{ max-width:18rem; margin-right:4px; font-size:.84rem; color:var(--text-dim); }
 .rd-field-hint > .dk-path{ display:block; }
-.dk-row-form{ display:flex; flex-direction:column; gap:10px; padding-top:14px; border-top:1px solid var(--line); }
-.dk-row-form[hidden]{ display:none; }
+.dk-server-text{ overflow-wrap:anywhere; }
 .ui-v2 code{ font-family:var(--font-mono); font-size:.8em; padding:1px 5px; border-radius:5px; background:var(--press); }
 /* dom.js icon() wraps the svg in a span; the site styles a bare svg */
 .ui-v2 .rd-callout > .dk-icon{ margin-top:1px; color:var(--text-dim); }

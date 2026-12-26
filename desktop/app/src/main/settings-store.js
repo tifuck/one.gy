@@ -13,6 +13,7 @@ const NOTIFY_KINDS = ['conflict', 'issue', 'mass_delete', 'transfer', 'revoked',
 
 const DEFAULTS = Object.freeze({
   server_url: DEFAULT_SERVER,
+  saved_servers: Object.freeze([]),
   launch_at_login: true,
   start_minimized: false,
   close_to_tray: true,
@@ -46,6 +47,17 @@ function normalizeServerUrl(value) {
 
 const VALIDATORS = {
   server_url: normalizeServerUrl,
+  saved_servers: (items) => {
+    if (!Array.isArray(items) || items.length > 64) return undefined;
+    const servers = new Map();
+    for (const item of items) {
+      const url = normalizeServerUrl(item?.url);
+      const name = typeof item?.name === 'string' && item.name.trim();
+      if (!url || servers.has(url) || !name || name.length > 64) return undefined;
+      servers.set(url, { name, url });
+    }
+    return [...servers.values()];
+  },
   launch_at_login: bool,
   start_minimized: bool,
   close_to_tray: bool,
@@ -115,7 +127,8 @@ class SettingsStore {
   }
 
   get() {
-    return { ...this.data, notify: { ...this.data.notify } };
+    const { saved_servers, notify } = this.data;
+    return { ...this.data, saved_servers: saved_servers.map((s) => ({ ...s })), notify: { ...notify } };
   }
 
   // Validates and persists; returns { settings, errors }.

@@ -277,7 +277,6 @@ def files_audio_recursive(folder_id=None):
     """Return audio files from all subfolders (recursively) of the given folder.
     Used by the music player to build playlists that include subfolder tracks.
     Does NOT include files in the current folder (those are already in the DOM)."""
-    audio_exts = {'mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac'}
     user = _current_session_user()
     if not user:
         return jsonify({'error': 'NOT AUTHENTICATED'}), 401
@@ -331,7 +330,7 @@ def files_audio_recursive(folder_id=None):
                 if f.get_expires_at_aware() is not None and f.get_expires_at_aware() < now_utc:
                     continue
                 ext = _get_compound_ext(f.orig_name)
-                if ext not in audio_exts:
+                if ext not in _PREVIEW_AUDIO_EXTS:
                     continue
                 entry = {
                     'id': f.id,

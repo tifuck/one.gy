@@ -29,13 +29,13 @@
       {% for file in temp_files %}
       {% set extension = get_compound_ext(file.orig_name) %}
       {% set ext = extension.rsplit('.', 1)[-1] %}
-      {% if ext in ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'svg', 'webp', 'ico', 'heic', 'avif'] %}{% set kind = 'image' %}
+      {% if ext in ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'avif', 'apng', 'ico', 'jfif', 'heic', 'heif', 'tif', 'tiff', 'psd', 'raw', 'dng', 'cr2', 'cr3', 'nef', 'arw', 'raf', 'orf', 'rw2'] %}{% set kind = 'image' %}
       {% elif ext == 'pdf' %}{% set kind = 'pdf' %}
       {% elif ext in ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'iso', 'dmg'] %}{% set kind = 'archive' %}
       {% elif ext in ['csv', 'tsv', 'xls', 'xlsx', 'ods'] %}{% set kind = 'sheet' %}
       {% elif ext in ['doc', 'docx', 'txt', 'rtf', 'odt', 'md', 'ppt', 'pptx', 'odp'] %}{% set kind = 'doc' %}
       {% elif ext in ['py', 'js', 'ts', 'java', 'cpp', 'c', 'h', 'cs', 'php', 'rb', 'go', 'rs', 'swift', 'html', 'css', 'xml', 'json', 'yaml', 'yml', 'sh', 'sql', 'toml', 'ini'] %}{% set kind = 'code' %}
-      {% elif ext in ['mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac', 'mp4', 'avi', 'mkv', 'mov', 'wmv', 'webm', 'm4v'] %}{% set kind = 'media' %}
+      {% elif ext in ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'oga', 'weba', 'm4b', 'mp4', 'webm', 'mov', 'mkv', 'avi', 'wmv', 'flv', 'm4v', '3gp', 'mpg', 'mpeg'] %}{% set kind = 'media' %}
       {% else %}{% set kind = 'file' %}{% endif %}
       {% set icon_cls = 'file-icon-small share-ico' ~ (' file-icon-preview' if extension in previewable_exts else '') %}
       {% set glyph = '<svg viewBox="0 0 40 48" aria-hidden="true"><path class="share-page-body" d="M7 1.5h18.5L37.5 13.5V42A4.5 4.5 0 0 1 33 46.5H7A4.5 4.5 0 0 1 2.5 42V6A4.5 4.5 0 0 1 7 1.5z"/><path class="share-page-fold" d="M25.5 1.5v8.5a3.5 3.5 0 0 0 3.5 3.5h8.5z"/></svg>' %}

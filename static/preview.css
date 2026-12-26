@@ -83,6 +83,36 @@
 }
 .preview-image.is-stale{ opacity:.4; }
 .preview-video{ max-width:100%; max-height:100%; border-radius:6px; background:#000; }
+/* Quick Share's player keeps the same controls when a local preview replaces the source. */
+.preview-video-wrap{ position:relative; width:100%; height:100%; min-width:0; }
+.preview-video-wrap video{ display:block; width:100%; height:100%; object-fit:contain; }
+.pvp-play-overlay{ display:none; position:absolute; inset:0; margin:auto; width:52px; height:52px; pointer-events:none; }
+.pvp-play-overlay.pvp-flash{ display:block; }
+.preview-video-wrap svg{ width:100%; height:100%; fill:currentColor; }
+.pvp-controls{
+  position:absolute; inset:auto 6px 6px; margin:auto; max-width:760px; display:flex; align-items:center; gap:6px;
+  padding:2px 4px; border:1px solid var(--pv-line); border-radius:12px; color:var(--pv-fg); background:var(--pv-glass);
+}
+.pvp-hidden:not(:hover,:focus-within){ opacity:0; pointer-events:none; }
+.pvp-controls button{ height:44px; min-width:44px; padding:10px; background:transparent; border:0; border-radius:8px; color:inherit; cursor:pointer; }
+.pvp-controls button:hover, .pvp-controls .pvp-speed-option-active{ background:var(--pv-press); }
+.pvp-time{ font-size:.75rem; font-variant-numeric:tabular-nums; white-space:nowrap; margin-left:6px; }
+.pvp-speed-wrap{ position:relative; }
+.pvp-speed-menu{
+  display:none; position:absolute; bottom:100%; right:0; max-height:55vh; overflow:auto; padding:4px;
+  border:1px solid var(--pv-line); border-radius:10px; background:var(--pv-bg);
+}
+.pvp-speed-menu-open{ display:grid; }
+.pvp-vol-wrap{ display:flex; align-items:center; }
+.pvp-seek-wrap, .pvp-vol-track{ position:relative; display:flex; align-items:center; height:44px; cursor:pointer; touch-action:none; }
+.pvp-seek-wrap{ flex:1; }
+.pvp-vol-track{ width:70px; }
+.pvp-vol-track::before, .pvp-seek-track{ content:''; width:100%; height:4px; border-radius:4px; background:var(--pv-faint); }
+.pvp-seek-buffer, .pvp-seek-fill, .pvp-vol-fill{ position:absolute; top:calc(50% - 2px); height:4px; border-radius:4px; width:0; background:var(--pv-fg); }
+.pvp-vol-fill{ width:100%; }
+.pvp-seek-buffer{ background:var(--pv-dim); }
+.pvp-seek-thumb{ position:absolute; width:12px; height:12px; margin-left:-6px; border-radius:50%; background:var(--pv-fg); }
+@media (max-width:600px){ .pvp-vol-slider-wrap, .pvp-time{ display:none; } }
 .preview-pdf{ width:min(1000px,100%); height:100%; border:0; border-radius:6px; background:#fff; }
 .preview-audio-wrap{ display:flex; flex-direction:column; align-items:center; gap:1.5rem; }
 .preview-audio-ico{ width:120px; height:120px; border-radius:20px; display:grid; place-items:center; background:var(--pv-bg); color:var(--accent); }

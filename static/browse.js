@@ -94,11 +94,11 @@
   }
   // File kinds drive the glyph tint (data-kind -> --k in browse.css)
   var KIND = {}
-  ;[['image', 'jpg jpeg png gif webp bmp svg heic heif tif tiff avif ico'], ['pdf', 'pdf'],
+  ;[['image', 'jpg jpeg png gif webp bmp svg avif apng ico jfif heic heif tif tiff psd raw dng cr2 cr3 nef arw raf orf rw2'], ['pdf', 'pdf'],
     ['archive', 'zip rar 7z tar gz tgz bz2 xz zst iso dmg'], ['sheet', 'csv tsv xls xlsx ods numbers'],
     ['doc', 'doc docx odt rtf txt md pages ppt pptx odp key'],
     ['code', 'js ts tsx jsx py go rs c cpp h hpp java rb php sh bash html css scss json xml yaml yml toml sql lua swift kt ini cfg conf env bat ps1 r pl diff makefile log'],
-    ['media', 'mp3 wav ogg m4a aac flac opus wma mp4 webm mov mkv avi wmv flv m4v 3gp']
+    ['media', 'mp3 wav ogg m4a aac flac opus oga weba m4b wma mp4 webm mov mkv avi wmv flv m4v 3gp mpg mpeg']
   ].forEach(function (g) { g[1].split(' ').forEach(function (e) { KIND[e] = g[0] }) })
   var TEXT_KIND = { doc: 1, code: 1 }
   function extOf (name) {
@@ -650,7 +650,7 @@
     var ext = String(f.extension || '').replace(/^\./, '').toLowerCase()
     var text = { txt:1, md:1, log:1, csv:1, json:1, xml:1, yaml:1, yml:1, py:1, js:1, html:1, css:1, sh:1, bat:1, ini:1, cfg:1, conf:1, c:1, cpp:1, h:1, hpp:1, lua:1, rb:1, rs:1, go:1, java:1, ts:1, tsx:1, jsx:1, toml:1, ps1:1, sql:1, r:1, swift:1, kt:1, php:1, pl:1, diff:1, makefile:1, env:1 }
     var video = { mp4:1, webm:1, ogg:1, mov:1, mkv:1, avi:1, wmv:1, flv:1, m4v:1, '3gp':1 }
-    var image = { jpg:1, jpeg:1, png:1, gif:1, bmp:1, webp:1 }
+    var image = { jpg:1, jpeg:1, png:1, gif:1, bmp:1, webp:1, avif:1, apng:1, ico:1, jfif:1 }
     var base = String(f.name || '').split(/[/\\]/).pop().toLowerCase()
     return !!(image[ext] || text[ext] || video[ext] || base === '.env' || base.indexOf('.env.') === 0)
   }

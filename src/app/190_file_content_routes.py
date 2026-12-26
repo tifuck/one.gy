@@ -270,7 +270,7 @@ def file_preview(file_id):
         # decrypted to a temp file once and reused briefly (_audio_preview_plaintext).
         # A 50 MB size guard prevents unbounded disk use from very large uploads that
         # happen to have an audio MIME type; those stream in full without seeking.
-        audio_mimes = ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/mp4', 'audio/aac', 'audio/flac']
+        audio_mimes = ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/webm', 'audio/mp4', 'audio/aac', 'audio/flac']
         MAX_AUDIO_PREVIEW_BYTES = 50 * 1024 * 1024  # 50 MB
         audio_ranges = mimetype in audio_mimes and (file.size or 0) <= MAX_AUDIO_PREVIEW_BYTES
         if audio_ranges and request.headers.get('Range'):

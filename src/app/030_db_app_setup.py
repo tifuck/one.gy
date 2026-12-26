@@ -804,6 +804,9 @@ def log_request_info(response):
         "object-src 'none'; "
         "base-uri 'self'"
     )
+    # Only the local decoder worker needs WebAssembly, never a page or upload.
+    if request.endpoint == 'static' and request.path == '/static/preview-worker.js':
+        _csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; frame-ancestors 'none'"
     # User content opened from /file/<id>/preview runs in an opaque origin.
     # Chrome refuses to render a sandboxed PDF, so PDFs keep the plain policy.
     if request.endpoint == 'file_preview' and response.mimetype != 'application/pdf':

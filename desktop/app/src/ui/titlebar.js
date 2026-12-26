@@ -6,11 +6,12 @@ const els = {
   back: document.getElementById('back'),
   forward: document.getElementById('forward'),
   reload: document.getElementById('reload'),
+  servers: document.getElementById('servers'),
   title: document.getElementById('title'),
 };
 let theme = null;
 
-for (const name of ['back', 'forward', 'reload']) els[name].addEventListener('click', () => bar.command(name));
+for (const name of ['back', 'forward', 'reload', 'servers']) els[name].addEventListener('click', () => bar.command(name));
 
 bar.onState((s) => {
   els.title.textContent = s.title || 'ONE.GY';
@@ -18,6 +19,7 @@ bar.onState((s) => {
   els.back.disabled = !s.canGoBack;
   els.forward.disabled = !s.canGoForward;
   els.reload.disabled = !s.canReload;
+  els.servers.disabled = !s.canReload;
   const t = s.theme === 'frost' ? 'frost' : 'frost-dark';
   if (t === theme) return;
   theme = t;

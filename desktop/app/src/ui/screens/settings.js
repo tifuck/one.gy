@@ -12,7 +12,7 @@
 import {
   h, icon, clear, append, fill, field, row, select, switchInput, pageHead, nextId,
 } from '../components/dom.js';
-import { confirmDialog } from '../components/dialog.js';
+import { confirmDialog, openDialog } from '../components/dialog.js';
 import {
   pinDialog, removePinDialog, pinSummary, systemUnlockDialog, systemSummary, SYSTEM_LABEL,
 } from '../components/pin.js';
@@ -147,9 +147,10 @@ export function updateRow({ locked = false, signal } = {}) {
     btn);
 }
 
-function general() {
+function general(_render, signal) {
   const a = store.app;
   return [
+    server(signal),
     panel('Startup and window', null,
       row('Open at login', 'Start ONE.GY in the tray when you sign in to this computer.', switchInput(a.launch_at_login, (v) => saveApp({ launch_at_login: v }))),
       row('Start minimized', 'Open in the tray instead of showing the window.', switchInput(a.start_minimized, (v) => saveApp({ start_minimized: v }))),
@@ -165,7 +166,6 @@ function general() {
           switchInput(a.linux_x11, (v) => saveApp({ linux_x11: v })))
         : null),
     notifyPanel(APP_NOTIFY, 'Sync notifications are in Sync › Settings › Notifications.'),
-    server(),
   ];
 }
 
@@ -191,34 +191,96 @@ function notifyPanel(kinds, sub) {
 
 const notifications = () => [notifyPanel(SYNC_NOTIFY, 'Update and device notifications are in App settings › General.')];
 
-function server() {
+function server(signal) {
   const current = store.app.server_url;
-  const input = h('input', { class: 'form-input', type: 'url', value: current, spellcheck: 'false' });
-  const result = h('p', { class: 'rd-field-hint', 'aria-live': 'polite' });
-  const check = button('Check and use', async () => {
-    result.textContent = 'Checking…';
-    const res = await bridge('probeServer', input.value).catch((e) => ({ ok: false, message: e.message }));
-    result.textContent = res.message;
-    if (!res.ok || res.origin === current) return;
+  const servers = [...store.app.saved_servers];
+  // Older settings and the sign-in screen can supply an address not on the list.
+  let active = servers.find((s) => s.url === current);
+  if (!active) {
+    active = { name: new URL(current).host.slice(0, 64), url: current };
+    if (servers.length < 64) servers.unshift(active);
+  }
+  const section = panel('Servers', 'Switching websites keeps file sync on its current server.');
+  const body = section.querySelector('.rd-panel-body');
+  body.classList.add('dk-server-text');
+  const status = h('p', { class: 'rd-field-hint', role: 'status' });
+
+  async function check(address) {
+    const res = await bridge('probeServer', address);
+    if (!res.ok) throw new Error(res.message);
+    return res.origin;
+  }
+
+  async function save(list, url = current) {
+    if (signal.aborted || !section.isConnected || store.app.server_url !== current) return;
+    store.app = await appSettings.set({ saved_servers: list, server_url: url });
+    if (signal.aborted || !section.isConnected) return;
+    if (url !== current) navigate('close');
+    else section.replaceWith(server(signal));
+  }
+
+  async function activate(item, entry) {
+    const controls = section.querySelectorAll('button');
+    for (const b of controls) b.disabled = true;
+    entry.querySelector('.rd-field-text').append(status);
+    status.textContent = `Checking ${item.name}…`;
     try {
-      store.app = await appSettings.set({ server_url: res.origin });
+      const url = await check(item.url);
+      await save(servers, url);
     } catch (err) {
-      result.textContent = `Could not save the address: ${err.message}`;
-      return;
+      status.textContent = err.message;
+    } finally {
+      for (const b of controls) b.disabled = false;
     }
-    input.value = res.origin;
-    result.textContent = `${res.message} The website now loads from ${res.origin}.`;
-  });
-  const form = h('div', { class: 'dk-row-form', hidden: true },
-    h('p', { class: 'rd-field-hint' }, 'For self-hosted one.gy servers. The address must use https. Sync keeps using the server this computer was set up with until you sign out of sync.'),
-    h('div', { class: 'dk-inline' }, field('New address', input), check),
-    result);
-  const toggle = button('Change…', () => {
-    form.hidden = !form.hidden;
-    toggle.textContent = form.hidden ? 'Change…' : 'Cancel';
-    if (!form.hidden) input.focus();
-  });
-  return panel('Server', null, action('Server address', current, toggle), form);
+  }
+
+  function dialog(title, fields, submit) {
+    const dlg = openDialog({
+      title, body: fields, actions: [{ label: 'Cancel', kind: 'ghost' }, submit],
+      onClose: () => signal.removeEventListener('abort', dlg.close),
+    });
+    signal.addEventListener('abort', dlg.close, { once: true });
+    return dlg;
+  }
+
+  function edit(item) {
+    const name = h('input', { class: 'form-input', maxlength: 64, value: item?.name || '' });
+    const address = h('input', { class: 'form-input', type: 'url', spellcheck: 'false', placeholder: 'https://one.gy', value: item?.url || '' });
+    const hint = item === active ? 'Changing this address switches the active website.' : 'Use an HTTPS address.';
+    const dlg = dialog(item ? 'Edit server' : 'Add server', [field('Name', name), field('Server address', address, hint)], {
+      label: item === active ? 'Save and use' : 'Save', kind: 'primary',
+      run: async () => {
+        const label = name.value.trim();
+        if (!label) throw new Error('Enter a server name.');
+        const raw = address.value.trim();
+        const url = raw === item?.url ? raw : await check(raw);
+        if (!dlg.el.open || address.value.trim() !== raw || name.value.trim() !== label) return true;
+        if (servers.some((s) => s !== item && s.url === url)) throw new Error('This server is already saved.');
+        const next = { name: label, url };
+        const list = item ? servers.map((s) => s === item ? next : s) : [...servers, next];
+        await save(list, item === active ? url : current);
+      },
+    });
+    dlg.el.addEventListener('input', () => { dlg.error.textContent = ''; });
+    name.focus();
+  }
+
+  function remove(item) {
+    dialog('Remove server?', h('p', { class: 'dk-server-text' }, `Remove ${item.url} from saved servers?`), {
+      label: 'Remove', kind: 'danger', run: () => save(servers.filter((s) => s !== item)),
+    });
+  }
+
+  if (servers.length < 64) section.querySelector('.rd-panel-head').append(button('Add server', () => edit(null), 'primary', 'plus'));
+  body.append(action([active.name, ' ', h('span', { class: 'rd-pill is-good is-dot' }, 'Active')], active.url,
+    button('Open', () => navigate('close', { path: '/files' })), servers.includes(active) && button('Edit', () => edit(active))));
+  for (const item of servers) {
+    if (item === active) continue;
+    const entry = action(item.name, item.url,
+      button('Switch', () => activate(item, entry)), button('Edit', () => edit(item)), button('Remove', () => remove(item)));
+    body.append(entry);
+  }
+  return section;
 }
 
 // Signs this computer out of sync. The engine signs out here even when one.gy
@@ -470,7 +532,7 @@ const RENDER = {
 const NEEDS_ENGINE = new Set(['defaults', 'network', 'advanced', 'security']);
 
 // tabList: [[id, label]] for a tab bar, or null for a single section.
-function settingsPage(container, title, sub, tabList, first) {
+function settingsPage(container, title, sub, tabList, first, signal) {
   let tab = first;
   const explorer = () => tab === 'general' && store.version && store.version.platform === 'win32';
   const tabs = tabList ? h('div', { class: 'rd-tabs', role: 'tablist', 'aria-label': 'Settings sections' }) : null;
@@ -502,7 +564,7 @@ function settingsPage(container, title, sub, tabList, first) {
     if (!store.app) store.app = await appSettings.get();
     // The account's own settings need this computer signed in; account() says so.
     const signedIn = store.account && store.account.signed_in;
-    fill(body, ...(tab === 'security' && !signedIn ? account() : RENDER[tab](render)));
+    fill(body, ...(tab === 'security' && !signedIn ? account() : RENDER[tab](render, signal)));
   }
 
   append(container, h('div', { class: 'dk-settings' }, pageHead(title, sub), tabs, body));
@@ -517,7 +579,7 @@ export function mount(container, params = {}) {
 }
 
 // One App settings section (app.js APP_SECTIONS).
-export function mountApp(container, { section }) {
+export function mountApp(container, { section, signal }) {
   const [title, sub] = APP_PAGES[section];
-  return settingsPage(container, title, sub, null, section);
+  return settingsPage(container, title, sub, null, section, signal);
 }

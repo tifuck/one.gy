@@ -212,5 +212,5 @@ window.__FX_INITIAL_TRASH__ = {{ (true if is_trash_view else false)|tojson }};</
         data-manage-css="{{ versioned_static('manage.css') }}"
         data-manage-js="{{ versioned_static('manage-e2e.js') }} {{ versioned_static('manage-modal.js') }} {{ versioned_static('file-versions.js') }}"
         data-preview-css="{{ versioned_static('preview.css') }}"
-        data-preview-js="{{ versioned_static('preview.js') }}" defer></script>
+        data-preview-js="{{ versioned_static('preview-media.js') }} {{ versioned_static('preview.js') }}" defer></script>
 {% endblock %}

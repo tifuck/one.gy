@@ -18,7 +18,7 @@ import { openDialog, confirmDialog } from './components/dialog.js';
 import { toastError } from './components/toast.js';
 import { manualUpload } from './components/manual.js';
 import {
-  api, rpc, bridge, appSettings, store, on, handleEvent, refreshAll, issueCount, activeTransferCount, sameUser,
+  api, rpc, bridge, appSettings, store, on, handleEvent, refreshAll, issueCount, activeTransferCount, sameUser, onAccountServer,
 } from './store.js';
 import * as syncsScreen from './screens/syncs.js';
 import * as transfersScreen from './screens/transfers.js';
@@ -84,6 +84,7 @@ let current = null; // mounted screen
 let mode = 'sync'; // sync | app: which sidebar shows
 let mountedGate = null;
 let unmount = null;
+let screenLife = new AbortController();
 let wanted = 'syncs'; // the section to show once the panel may show sections
 let shown = false; // the panel is on screen (faded in)
 let showing = 0; // bumped by every open and close, so a stale one stops
@@ -95,15 +96,19 @@ function gate() {
   if (store.engine !== 'connected' || !a) return 'starting';
   if (!a.signed_in) return 'setup';
   if (a.lock_enabled && a.app_locked) return 'lock';
-  if (store.panelUser && !sameUser(a.username, store.panelUser)) return 'other';
+  if (!onAccountServer() || (store.panelUser && !sameUser(a.username, store.panelUser))) return 'other';
   return 'ready';
 }
 
 // ---- Router ----------------------------------------------------------------
 // On screen, switches crossfade like the site's pages (nav and sidebar stay).
 function go(screen, params = {}) {
-  if (shown && document.startViewTransition) document.startViewTransition(() => mountScreen(screen, params));
-  else mountScreen(screen, params);
+  screenLife.abort();
+  screenLife = new AbortController();
+  const { signal } = screenLife;
+  const mount = () => { if (!signal.aborted) mountScreen(screen, { ...params, signal }); };
+  if (shown && document.startViewTransition) document.startViewTransition(mount);
+  else mount();
 }
 
 function mountScreen(screen, params) {
@@ -156,6 +161,7 @@ function regate() {
 // (force: the sign-in's way to the website without sync).
 async function close(siteReady, force) {
   if (gate() === 'lock' || (current === 'signin' && !force)) return;
+  screenLife.abort();
   const n = ++showing;
   const was = shown;
   shown = false;
@@ -180,9 +186,14 @@ const MESSAGES = {
   missing: (el) => el.append(message('alert', 'Sync engine not found', 'Reinstall ONE.GY to fix this.')),
   other: (el) => {
     const mine = store.account.username;
+    const otherServer = !onAccountServer();
     el.append(message('lock', `This computer syncs ${mine}'s files`,
-      `You are signed in on the website as ${store.panelUser}. A computer syncs one account at a time. To sync ${store.panelUser}'s files here, sign out of sync on this computer first. Files on this computer stay where they are.`,
-      h('button', { type: 'button', class: 'rd-btn rd-btn-ghost', onclick: () => close() }, 'Cancel'),
+      otherServer
+        ? `Sync uses ${store.account.server}. Switch back to that server to manage your files, or sign out of sync to set up another account.`
+        : `You are signed in on the website as ${store.panelUser}. A computer syncs one account at a time. To sync ${store.panelUser}'s files here, sign out of sync on this computer first. Files on this computer stay where they are.`,
+      otherServer
+        ? h('button', { type: 'button', class: 'rd-btn rd-btn-primary', onclick: () => go('general') }, 'Switch server')
+        : h('button', { type: 'button', class: 'rd-btn rd-btn-ghost', onclick: () => close() }, 'Cancel'),
       h('button', {
         type: 'button', class: 'rd-btn rd-btn-danger',
         onclick: async () => {

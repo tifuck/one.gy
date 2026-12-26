@@ -32,11 +32,12 @@
 
   var mp = window._mpCore = {}
 
-  const AUDIO_EXTS = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac']
   const AUDIO_MIME = {
     mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg',
-    m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac'
+    m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac',
+    opus: 'audio/ogg', oga: 'audio/ogg', weba: 'audio/webm', m4b: 'audio/mp4'
   }
+  const AUDIO_EXTS = Object.keys(AUDIO_MIME)
 
   function _csrfToken() {
     var input = document.getElementById('csrf_token') || document.querySelector('input[name="csrf_token"]')

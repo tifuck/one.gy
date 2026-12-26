@@ -4,11 +4,19 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
 const {
-  SyncStatus, bridgeStatus, bridgeSyncs, sameUser, mayUnlock, throttle,
+  SyncStatus, bridgeStatus, bridgeSyncs, sameUser, sameServer, mayUnlock, throttle,
 } = require('../src/main/sync-status');
 
 const HOME = 'https://one.gy';
 const alice = { signed_in: true, locked: false, username: 'alice', server: HOME };
+
+test('device sign-in requires the same server origin, including the port', () => {
+  assert.equal(sameServer({ ...alice, server: HOME + '/files' }, HOME), true);
+  assert.equal(sameServer(alice, HOME + ':8443'), false);
+  assert.equal(sameServer(alice, 'https://other.example'), false);
+  assert.equal(sameServer(null, HOME), false);
+});
+
 const base = { engineState: 'connected', account: alice, status: { state: 'up_to_date', pending: 0 }, issueCount: 0 };
 
 test('only a page of this computer\'s account gets the key', () => {

@@ -79,11 +79,11 @@
   // File kinds drive the type colour (data-kind → --k in files.css) and the
   // list view's Kind column.
   var KIND = {}
-  ;[['image', 'jpg jpeg png gif webp bmp svg heic heif tif tiff avif ico'], ['pdf', 'pdf'],
+  ;[['image', 'jpg jpeg png gif webp bmp svg avif apng ico jfif heic heif tif tiff psd raw dng cr2 cr3 nef arw raf orf rw2'], ['pdf', 'pdf'],
     ['archive', 'zip rar 7z tar gz tgz bz2 xz zst iso dmg'], ['sheet', 'csv tsv xls xlsx ods numbers'],
     ['doc', 'txt md rtf doc docx odt pages ppt pptx odp key log epub'],
     ['code', 'js ts tsx jsx py go rs c cpp h hpp java rb php sh bash html css scss json xml yaml yml toml sql lua swift kt ini cfg conf env bat ps1 r pl diff makefile'],
-    ['audio', 'mp3 wav ogg m4a aac flac opus wma'], ['video', 'mp4 webm mov mkv avi wmv flv m4v 3gp']
+    ['audio', 'mp3 wav ogg m4a aac flac opus oga weba m4b wma'], ['video', 'mp4 webm mov mkv avi wmv flv m4v 3gp mpg mpeg']
   ].forEach(function (g) { g[1].split(' ').forEach(function (e) { KIND[e] = g[0] }) })
   var KIND_NOUN = { image: 'image', pdf: 'document', archive: 'archive', sheet: 'spreadsheet', doc: 'document', code: 'file', audio: 'audio', video: 'video', file: 'file' }
   function kindOf (item) { var e = extOf(item.name, item.extension); return KIND[e] || (isDotenvName(item.name) ? 'code' : 'file') }
@@ -104,10 +104,10 @@
     var ext = extOf(item.name, item.extension)
     return '<span class="fx-doc" data-kind="' + kindOf(item) + '">' + pageIcon() + (ext ? '<span class="fx-doc-ext">' + esc(ext.slice(0, 4)) + '</span>' : '') + '</span>'
   }
-  var IMG_EXT = { jpg: 1, jpeg: 1, png: 1, gif: 1, webp: 1, bmp: 1, svg: 1 }
-  var AUDIO_EXT = { mp3: 1, wav: 1, ogg: 1, m4a: 1, aac: 1, flac: 1 }
+  var IMG_EXT = { jpg: 1, jpeg: 1, png: 1, gif: 1, webp: 1, bmp: 1, svg: 1, avif: 1, apng: 1, ico: 1, jfif: 1 }
+  var AUDIO_EXT = { mp3: 1, wav: 1, ogg: 1, m4a: 1, aac: 1, flac: 1, opus: 1, oga: 1, weba: 1, m4b: 1 }
   var THUMB_EXT = {
-    jpg: 1, jpeg: 1, png: 1, gif: 1, bmp: 1, webp: 1,
+    jpg: 1, jpeg: 1, png: 1, gif: 1, bmp: 1, webp: 1, avif: 1, apng: 1, ico: 1, jfif: 1,
     txt: 1, md: 1, log: 1, csv: 1, json: 1, xml: 1, yaml: 1, yml: 1, py: 1, js: 1,
     html: 1, css: 1, sh: 1, bat: 1, ini: 1, cfg: 1, conf: 1, c: 1, cpp: 1, h: 1,
     hpp: 1, lua: 1, rb: 1, rs: 1, go: 1, java: 1, ts: 1, tsx: 1, jsx: 1, toml: 1,

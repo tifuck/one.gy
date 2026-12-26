@@ -10,15 +10,12 @@
   const EDITOR_MAX_SIZE = 5 * 1024 * 1024  // 5 MB
   const HIGHLIGHT_DEBOUNCE_MS = 80
 
-  const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg']
+  const media = window.OneGyPreviewMedia
+  const IMAGE_EXTS = Object.keys(media.images)
   const TEXT_EXTS = ['txt', 'md', 'log', 'csv', 'json', 'xml', 'yaml', 'yml', 'py', 'js', 'html', 'css', 'sh', 'ini', 'cfg', 'conf', 'c', 'cpp', 'h', 'hpp', 'lua', 'rb', 'rs', 'go', 'java', 'ts', 'tsx', 'jsx', 'toml', 'bat', 'ps1', 'sql', 'r', 'swift', 'kt', 'php', 'pl', 'diff', 'makefile']
-  const AUDIO_EXTS = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac']
-  const VIDEO_EXTS = ['mp4', 'webm', 'ogg', 'mov', 'm4v', 'mkv']
+  const AUDIO_EXTS = Object.keys(media.audio)
+  const VIDEO_EXTS = Object.keys(media.videos)
   const PDF_EXTS = ['pdf']
-
-  const IMAGE_MIME = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', bmp: 'image/bmp', webp: 'image/webp', svg: 'image/svg+xml' }
-  const AUDIO_MIME = { mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac' }
-  const VIDEO_MIME = { mp4: 'video/mp4', webm: 'video/webm', ogg: 'video/ogg', mov: 'video/quicktime', m4v: 'video/x-m4v', mkv: 'video/x-matroska' }
 
   const _SVG_AUDIO = '<svg class="audio-note-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>'
 
@@ -350,6 +347,8 @@
         row.dataset.fileName = realName
         row.dataset.extension = extension
         row.dataset.previewable = [...IMAGE_EXTS, ...TEXT_EXTS, ...AUDIO_EXTS, ...VIDEO_EXTS, ...PDF_EXTS].includes(extension) ? 'true' : 'false'
+        const icon = row.querySelector('.file-icon-small')
+        if (icon) icon.classList.toggle('file-icon-preview', row.dataset.previewable === 'true')
         const deleteBtn = row.querySelector('.delete-temp-file-btn')
         if (deleteBtn) deleteBtn.dataset.filename = realName
         const downloadBtn = row.querySelector('.action-download')
@@ -1665,6 +1664,30 @@
     }, 2000)
   }
 
+  function _showVisualPreview(url, fileName, ext, size, body, resEl, { generation, signal }, blob) {
+    if (VIDEO_EXTS.includes(ext)) {
+      const video = document.createElement('video')
+      video.autoplay = true
+      video.playsInline = true
+      video.className = 'preview-video'
+      body.replaceChildren(video)
+      _attachCustomVideoPlayer(video, body)
+      media.load(video, url, { ext, blob, size, signal, body })
+    } else {
+      const img = new Image()
+      img.className = 'preview-image'
+      img.alt = fileName
+      img.onload = () => {
+        if (!_isPreviewCurrent(generation)) return
+        body.replaceChildren(img)
+        resEl.textContent = `${img.naturalWidth} \u00D7 ${img.naturalHeight}`
+        resEl.classList.add('visible')
+        _attachImageZoom(img, generation)
+      }
+      media.load(img, url, { ext, blob, size, signal, body })
+    }
+  }
+
   // ─── E2E Preview (passphrase-based decryption) ────────────────────
   async function showE2EPreview(fileId, fileName, extension, fileSize, nameNonce) {
     // Route audio to music player (only loaded on some pages; else the modal plays it)
@@ -1719,8 +1742,8 @@
       const decrypted = await OneGyCrypto.decryptResponse(encResp, unlocked.fileKey)
       if (!_isPreviewCurrent(generation)) return
 
-      if (IMAGE_EXTS.includes(extension)) {
-        const mime = IMAGE_MIME[extension] || 'image/jpeg'
+      if (IMAGE_EXTS.includes(extension) || VIDEO_EXTS.includes(extension)) {
+        const mime = media.images[extension] || media.videos[extension]
         const blob = new Blob([decrypted], { type: mime })
         const blobUrl = URL.createObjectURL(blob)
         _previewBlobUrls.push(blobUrl)
@@ -1735,21 +1758,7 @@
         downloadBtn.href = downloadUrl
         downloadBtn.download = fileName
 
-        const img = document.createElement('img')
-        img.src = blobUrl
-        img.className = 'preview-image'
-        img.alt = fileName
-        img.onload = () => {
-          if (!_isPreviewCurrent(generation)) return
-          previewBody.innerHTML = ''
-          previewBody.appendChild(img)
-          resEl.textContent = `${img.naturalWidth} \u00D7 ${img.naturalHeight}`
-          resEl.classList.add('visible')
-          _attachImageZoom(img, generation)
-        }
-        img.onerror = () => {
-          if (_isPreviewCurrent(generation)) previewBody.innerHTML = '<div class="preview-error">FAILED TO DISPLAY DECRYPTED IMAGE</div>'
-        }
+        _showVisualPreview(blobUrl, fileName, extension, fileSize, previewBody, resEl, previewWork, blob)
 
       } else if (TEXT_EXTS.includes(extension)) {
         const textBytes = await decrypted.arrayBuffer()
@@ -1783,27 +1792,8 @@
           previewBody.appendChild(editor)
         }
 
-      } else if (VIDEO_EXTS.includes(extension)) {
-        const blob = new Blob([decrypted], { type: VIDEO_MIME[extension] || 'video/mp4' })
-        const blobUrl = URL.createObjectURL(blob)
-        _previewBlobUrls.push(blobUrl)
-
-        downloadBtn.href = blobUrl
-        downloadBtn.download = fileName
-
-        const video = document.createElement('video')
-        video.autoplay = true
-        video.className = 'preview-video'
-        const source = document.createElement('source')
-        source.src = blobUrl
-        source.type = VIDEO_MIME[extension] || 'video/mp4'
-        video.appendChild(source)
-        previewBody.innerHTML = ''
-        previewBody.appendChild(video)
-        _attachCustomVideoPlayer(video, previewBody)
-
       } else if (AUDIO_EXTS.includes(extension)) {
-        const blob = new Blob([decrypted], { type: AUDIO_MIME[extension] || 'audio/mpeg' })
+        const blob = new Blob([decrypted], { type: media.audio[extension] })
         const blobUrl = URL.createObjectURL(blob)
         _previewBlobUrls.push(blobUrl)
 
@@ -1811,18 +1801,15 @@
         downloadBtn.download = fileName
 
         const container = document.createElement('div')
-        container.className = 'preview-audio-container'
+        container.className = 'preview-audio-wrap'
         const icon = document.createElement('div')
-        icon.className = 'preview-audio-icon'
+        icon.className = 'preview-audio-ico'
         icon.innerHTML = _SVG_AUDIO
         const audioEl = document.createElement('audio')
         audioEl.controls = true
         audioEl.autoplay = true
         audioEl.className = 'preview-audio'
-        const source = document.createElement('source')
-        source.src = blobUrl
-        source.type = AUDIO_MIME[extension] || 'audio/mpeg'
-        audioEl.appendChild(source)
+        audioEl.src = blobUrl
         container.appendChild(icon)
         container.appendChild(audioEl)
         previewBody.innerHTML = ''
@@ -1883,36 +1870,13 @@
 
     const previewUrl = `/file/${fileId}/preview`
 
-    if (IMAGE_EXTS.includes(extension)) {
-      const img = document.createElement('img')
-      img.src = previewUrl
-      img.className = 'preview-image'
-      img.alt = fileName
-      img.onload = () => {
-        if (!_isPreviewCurrent(generation)) return
-        previewBody.innerHTML = ''
-        previewBody.appendChild(img)
-        resEl.textContent = `${img.naturalWidth} \u00D7 ${img.naturalHeight}`
-        resEl.classList.add('visible')
-        _attachImageZoom(img, generation)
-      }
-      img.onerror = () => { if (_isPreviewCurrent(generation)) previewBody.innerHTML = '<div class="preview-error">FAILED TO LOAD IMAGE</div>' }
-    } else if (VIDEO_EXTS.includes(extension)) {
-      const video = document.createElement('video')
-      video.autoplay = true
-      video.className = 'preview-video'
-      const source = document.createElement('source')
-      source.src = previewUrl
-      source.type = VIDEO_MIME[extension] || 'video/mp4'
-      video.appendChild(source)
-      previewBody.innerHTML = ''
-      previewBody.appendChild(video)
-      _attachCustomVideoPlayer(video, previewBody)
+    if (IMAGE_EXTS.includes(extension) || VIDEO_EXTS.includes(extension)) {
+      _showVisualPreview(previewUrl, fileName, extension, fileSize, previewBody, resEl, previewWork)
     } else if (AUDIO_EXTS.includes(extension)) {
       const container = document.createElement('div')
-      container.className = 'preview-audio-container'
+      container.className = 'preview-audio-wrap'
       const icon = document.createElement('div')
-      icon.className = 'preview-audio-icon'
+      icon.className = 'preview-audio-ico'
       icon.innerHTML = _SVG_AUDIO
       const audioEl = document.createElement('audio')
       audioEl.controls = true

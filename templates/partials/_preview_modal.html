@@ -1,5 +1,10 @@
 <!-- File Preview Modal -->
-<div class="modal preview-modal" id="previewModal" role="dialog" aria-modal="true" aria-labelledby="previewFileName">
+<div class="modal preview-modal" id="previewModal" role="dialog" aria-modal="true" aria-labelledby="previewFileName"
+     data-media-worker="{{ versioned_static('preview-worker.js') }}"
+     data-ffmpeg-js="{{ versioned_static('vendor/preview/ffmpeg-core.js') }}"
+     data-ffmpeg-wasm="{{ versioned_static('vendor/preview/ffmpeg-core.wasm') }}"
+     data-heif-js="{{ versioned_static('vendor/preview/libheif.js') }}"
+     data-heif-wasm="{{ versioned_static('vendor/preview/libheif.wasm') }}">
   <div class="preview-top">
     <button class="preview-close" id="closePreviewModal" aria-label="Close" title="Close (Esc)">
       <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M15 5L5 15M5 5l10 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>

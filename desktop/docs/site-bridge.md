@@ -2,7 +2,7 @@
 
 How the one.gy website integrates with ONE.GY Desktop when it runs inside the
 app. The app draws the window's title bar (drag area, back / forward /
-reload, title, native window controls); everything below it is the website in
+reload, Servers, title, native window controls); everything below it is the website in
 its **desktop shell**: a vertical rail as the app's navigation, no public
 pages, no footer. Native screens (sign-in, lock, sync) open as a panel over
 the site's content area, right of the rail.
@@ -168,6 +168,13 @@ Version 3 adds `openSettings` and `onSyncs`; feature-test them
   update; 503 is the server's own "busy" page and stays), is replaced by a
   local "Can't reach <server>" / "<server> is not responding" page with
   Retry that also retries by itself (5 s, doubling up to a minute).
+- Servers: the title bar opens General even when the website has no rail
+  (login, offline). `saved_servers` in the app settings holds up to 64 named
+  HTTPS origins; `server_url` selects the website. Switching checks the
+  destination and recreates the site view without changing the sync account.
+  Closing the panel or leaving General cancels a pending switch. A different
+  origin, even for the same username, gets the `other_account` guard. Its
+  website signs in and out independently of the device.
 - Updates: before an automatic update restart the app runs
   `window.OneGyUpdate.busy()` in the site page and waits while it is true.
   `GET /api/build` `desktop_min` is the oldest app version the server's sync
@@ -179,12 +186,12 @@ Version 3 adds `openSettings` and `onSyncs`; feature-test them
   authorizes this computer (`account.authorize`) and the site follows with a
   one-use device ticket (`GET /desktop/session`, sync-api.md); then a short
   onboarding (PIN, what to sync, all skippable). The site's own sign-in page
-  (desktop shell) only shows when there is no engine, or after "Continue
-  without sync" when the server cannot do desktop sign-in.
-- Device mode: when the site lands on `/login` (session expired or ended
+  (desktop shell) shows on other servers, when there is no engine, or after
+  "Continue without sync" when the server cannot do desktop sign-in.
+- Device mode: when the sync server lands on `/login` (session expired or ended
   elsewhere) the app signs it in again with a fresh ticket, at most every
   30 s, and goes on to the page that was asked for.
-- App lock: a site that is signed in when the app locks stays, so the rail
+- App lock: a signed-in view of the sync server stays when the app locks, so the rail
   and the music bar keep working and music keeps playing. The server keeps
   its session only for the lock-free routes (`/music` and the music API;
   `desktop_lock_free`): every other page redirects to `/desktop/locked?next=`
@@ -196,10 +203,10 @@ Version 3 adds `openSettings` and `onSyncs`; feature-test them
   shows the same native prompt. The prompt offers updates without granting
   access to the settings panel. On unlock `/music` goes on as is; the lock
   page signs in with a ticket and opens its `next`, even after an update restart.
-  When locked at startup, there is no site page at all (the view is
-  dropped, its sessionStorage keys with it, and the site's cookies are
-  cleared); the panel shows the lock screen. On unlock the app signs the view
-  in with a ticket, so a set-up computer never shows the website's login.
+  When locked at startup or on another server, there is no site page at all
+  (the view is dropped, its sessionStorage keys with it, and the site's cookies
+  are cleared); the panel shows the lock screen. On unlock only the sync
+  server gets a device ticket.
   Right after sign-in the engine reports the app locked until its first
   unlock grant arrives; that is not treated as a lock. A lock never brings a
   window up that is hidden in the tray or minimized: the lock screen waits

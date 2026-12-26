@@ -43,6 +43,11 @@ export const store = {
 // Usernames are unique regardless of case on the server (main/sync-status.js).
 export const sameUser = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 
+// A username only identifies an account on its own server (main/sync-status.js).
+export function onAccountServer() {
+  try { return new URL(store.account.server).origin === store.app.server_url; } catch { return false; }
+}
+
 const subs = new Map();
 
 // topic: engine | status | account | syncs | transfers | issues | verify | settings | app | activity

@@ -19,7 +19,7 @@ const { TrayPopover, isGnomeWayland } = require('./tray-popover');
 const { createNotifier } = require('./notify');
 const { startUpdater } = require('./updater');
 const { watchEnvironment } = require('./environment');
-const { SyncStatus, appLocked, throttle } = require('./sync-status');
+const { SyncStatus, appLocked, sameServer, throttle } = require('./sync-status');
 const { isSitePath, resumeSitePath, isLockFreePath, LOCKED_PATH } = require('./site-nav');
 const { applyShellIntegration } = require('./shell-integration');
 const { pickedFiles } = require('./ui-methods');
@@ -206,6 +206,8 @@ function start() {
   let blindPlain = false; // plain before the engine said anything about the account (slow start, no engine)
   let signingOut = false;
   let lastResign = 0;
+  const onAccountServer = () => sameServer(sync.account, settings.get().server_url);
+  const deviceSite = () => siteMode === 'device' && onAccountServer();
   const siteModeFor = () => {
     if (appLocked(sync.account)) return 'locked';
     if (sync.account && sync.account.signed_in && !sync.account.app_locked) return 'device';
@@ -232,7 +234,7 @@ function start() {
     // lock at startup must bring up the prompt even if the site loaded first.
     if (want === 'locked' && siteMode === 'plain' && !blindPlain && window.panelWanted) return;
     const wasLocked = siteMode === 'locked';
-    const signedInSite = siteMode === 'device';
+    const signedInSite = deviceSite();
     console.log(`[APP] site mode ${siteMode} -> ${want}`);
     siteMode = want;
     blindPlain = want === 'plain' && !sync.account;
@@ -251,7 +253,7 @@ function start() {
       window.openPanel({ username: sync.account.username, screen: 'lock', show: false });
       return;
     }
-    if (want === 'device') {
+    if (deviceSite()) {
       try {
         // Locked with the site still there: a lock-free page (music) simply
         // goes on; the lock page opens the page it stood in for.
@@ -259,7 +261,7 @@ function start() {
         if (!at || !isLockFreePath(at.pathname)) {
           const next = at ? resumeSitePath(at.pathname + at.search) : undefined;
           const ticket = await engine.call('account.webSession');
-          if (siteMode !== 'device') return;
+          if (!deviceSite()) return;
           window.unlockSite(ticket, next);
         }
         if (wasLocked) window.closePanel(); // else the setup wizard goes on
@@ -269,7 +271,7 @@ function start() {
         pendingItem = null;
         return;
       } catch (err) {
-        if (siteMode !== 'device') return;
+        if (!deviceSite()) return;
         if (err.code === 'app_locked' && sync.account.lock_enabled) return lockNow();
         console.error(`[APP] website sign-in with the device failed: ${err.message}`);
       }
@@ -292,7 +294,7 @@ function start() {
       else if (!window.panelWanted || window.panelScreen !== 'lock') window.openPanel({ username: sync.account.username, screen: 'lock', show: false });
       return;
     }
-    if (!at || at.origin !== settings.get().server_url || siteMode !== 'device' || signingOut) return;
+    if (!at || at.origin !== settings.get().server_url || !deviceSite() || signingOut) return;
     // The server can expire the grant before the engine's next refresh.
     // Reconcile through the engine so the native lock covers the placeholder.
     if (at.pathname === LOCKED_PATH) return lockNow();
@@ -302,8 +304,9 @@ function start() {
     const next = w && w.origin === settings.get().server_url && isSitePath(w.pathname + w.search)
       && !['/login', '/desktop/session'].includes(w.pathname) ? w.pathname + w.search : undefined;
     engine.call('account.webSession')
-      .then((ticket) => { if (siteMode === 'device') window.unlockSite(ticket, next); })
+      .then((ticket) => { if (deviceSite()) window.unlockSite(ticket, next); })
       .catch((err) => {
+        if (!deviceSite()) return;
         if (err.code === 'app_locked') lockNow();
         else console.error(`[APP] website sign-in with the device failed: ${err.message}`);
       });
@@ -314,7 +317,7 @@ function start() {
   // 'site': nothing to sign out of here, the site logs itself out.
   const signOut = async () => {
     const a = sync.account;
-    if (!a || !a.signed_in) return 'site';
+    if (!a || !a.signed_in || !onAccountServer()) return 'site';
     if (signingOut) return 'cancelled';
     signingOut = true; // also one confirmation at a time
     try {
@@ -460,10 +463,10 @@ function start() {
   const openItem = async (item) => {
     if (typeof item !== 'string' || !path.isAbsolute(item)) return;
     window.show();
-    if (siteMode !== 'device') return;
+    if (!deviceSite()) return;
     try {
       const { path: sitePath } = await engine.call('files.webPath', { path: item });
-      if (!isSitePath(sitePath)) return;
+      if (!deviceSite() || !isSitePath(sitePath)) return;
       window.closePanel();
       await window.openSitePath(sitePath);
     } catch (err) {
@@ -610,7 +613,10 @@ function start() {
     setPausedUntil(settings.get().paused_until);
 
     settings.onChange((next, before) => {
-      if (next.server_url !== before.server_url) window.recreateSite();
+      if (next.server_url !== before.server_url) {
+        lastResign = 0;
+        window.recreateSite();
+      }
       if (next.theme !== before.theme) window.setTheme();
       if (next.launch_at_login !== before.launch_at_login) applyAutostart(next.launch_at_login);
       if (next.prevent_sleep !== before.prevent_sleep) updatePowerSave();

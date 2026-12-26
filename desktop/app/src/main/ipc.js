@@ -28,7 +28,7 @@ const PANEL_SCREENS = new Set(['syncs', 'transfers', 'issues', 'settings', ...SE
 // Calls that can remove a sync (the engine sends no event for a removal).
 const REMOVES_SYNCS = new Set(['syncs.remove', 'issues.resolve']);
 const THEMES = new Set(['frost', 'frost-dark']);
-const TITLEBAR_COMMANDS = new Set(['back', 'forward', 'reload']);
+const TITLEBAR_COMMANDS = new Set(['back', 'forward', 'reload', 'servers']);
 // What getComputedStyle reports for a colour.
 const isCssColor = (v) => typeof v === 'string' && /^rgba?\([\d.,\s]{5,40}\)$/.test(v);
 // Server usernames: 1-80 characters (User.username).
@@ -100,6 +100,7 @@ function registerIpc({
   handle('app:settings:set', (patch) => {
     const { errors } = applyPatch(settings.get(), patch);
     if (errors.length) throw Object.assign(new Error(errors.join(', ')), { code: 'validation_failed', data: { errors } });
+    if (patch.server_url && (!window.panelWanted || appLocked(sync.account))) throw new Error('Server settings are closed.');
     return settings.set(patch).settings;
   });
   handle('app:probeServer', (url) => probeServer(url));
@@ -191,7 +192,11 @@ function registerIpc({
   // Title bar: only its own view.
   ipcMain.on('titlebar:command', (event, name) => {
     if (window.isTitlebarSender(event.sender) && isMainFrameOf(event.senderFrame, event.sender) && TITLEBAR_COMMANDS.has(name)) {
-      window.runShortcut(name);
+      if (name === 'servers') {
+        if (!window.siteLocked && !window.panelWanted && !appLocked(sync.account)) {
+          window.openPanel({ username: window.siteUser, screen: 'general' });
+        }
+      } else window.runShortcut(name);
     }
   });
   ipcMain.on('titlebar:colors', (event, c) => {

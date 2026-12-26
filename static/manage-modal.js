@@ -174,15 +174,16 @@ window.ManageModal = (function() {
   // Page glyph tinted by file kind (same --kind-* tokens as the Files page).
   // Emoji icons rendered as empty boxes on systems without an emoji font.
   const _KIND_BY_EXT = {}
-  ;[['image', 'jpg jpeg png gif bmp svg webp ico heic avif tif tiff'], ['pdf', 'pdf'],
+  ;[['image', 'jpg jpeg png gif webp bmp svg avif apng ico jfif heic heif tif tiff psd raw dng cr2 cr3 nef arw raf orf rw2'], ['pdf', 'pdf'],
     ['archive', 'zip rar 7z tar gz bz2 xz zst tar.gz tar.bz2 tar.xz tar.zst iso dmg'], ['sheet', 'xls xlsx csv tsv ods numbers'],
-    ['doc', 'doc docx txt rtf odt md ppt pptx odp key pages'], ['media', 'mp4 avi mkv mov wmv flv webm m4v'],
+    ['doc', 'doc docx txt rtf odt md ppt pptx odp key pages'],
+    ['audio', 'mp3 wav ogg m4a aac flac opus oga weba m4b'], ['media', 'mp4 webm mov mkv avi wmv flv m4v 3gp mpg mpeg'],
     ['code', 'py js ts java cpp c h cs php rb go rs swift kt html css xml json yaml yml toml sh sql']
   ].forEach(function (g) { g[1].split(' ').forEach(function (e) { _KIND_BY_EXT[e] = g[0] }) })
   function getFileIcon(name) {
     const ext = _getCompoundExt(name)
-    if (['mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac', 'opus'].indexOf(ext) >= 0) return _SVG_AUDIO
     const kind = _KIND_BY_EXT[ext] || _KIND_BY_EXT[ext.split('.').pop()] || 'file'
+    if (kind === 'audio') return _SVG_AUDIO
     return '<svg viewBox="0 0 40 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" style="color:var(--kind-' + kind + ',var(--accent))"><path d="M7 1.5h18.5L37.5 13.5V42A4.5 4.5 0 0 1 33 46.5H7A4.5 4.5 0 0 1 2.5 42V6A4.5 4.5 0 0 1 7 1.5z"/><path d="M25.5 1.5v8.5a3.5 3.5 0 0 0 3.5 3.5h8.5"/></svg>'
   }
 
@@ -1096,8 +1097,7 @@ window.ManageModal = (function() {
   // them in CSS (same rule as the Files grid), keyed off data-text.
   function _markTextThumb(name) {
     const e = _getCompoundExt(name || '')
-    const media = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'svg', 'webp', 'ico', 'mp4', 'webm', 'ogg', 'mov', 'mkv', 'avi', 'wmv', 'flv', 'm4v', '3gp', 'pdf']
-    refs.icon.toggleAttribute('data-text', !!e && !media.includes(e))
+    refs.icon.toggleAttribute('data-text', !!e && !['image', 'audio', 'media', 'pdf'].includes(_KIND_BY_EXT[e]))
   }
 
   // ─── Populate file modal ────────────────────────────────────

@@ -28,7 +28,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const { EngineSupervisor } = require('../src/main/engine');
-const { SettingsStore } = require('../src/main/settings-store');
+const { SettingsStore, applyPatch, normalizeServerUrl } = require('../src/main/settings-store');
 const { removeSync } = require('../src/main/remove-sync');
 const { UI_METHODS, SLOW_METHODS, SLOW_TIMEOUT_MS } = require('../src/main/ui-methods');
 const { SyncStatus } = require('../src/main/sync-status');
@@ -67,7 +67,7 @@ const engine = new EngineSupervisor({
   args: ['daemon', '--state-dir', opt.stateDir, ...opt.engineArgs],
   socketPath: opt.socket,
 });
-const sync = new SyncStatus(engine);
+const sync = new SyncStatus(engine, () => settings.get().server_url);
 let siteUser = null; // the last /panel username, like window.siteUser in the app
 engine.on('state', (state) => broadcast({ type: 'app:engine', data: { state } }));
 engine.on('event', broadcast);
@@ -79,11 +79,14 @@ const APP = {
   version: () => ({ app: '0.0.0-bridge', electron: 'browser', platform: process.platform, hostname: os.hostname().slice(0, 80) }),
   'appSettings.get': () => settings.get(),
   'appSettings.set': (patch) => {
-    const { settings: next, errors } = settings.set(patch);
+    const { errors } = applyPatch(settings.get(), patch);
     if (errors.length) throw Object.assign(new Error(errors.join(', ')), { code: 'validation_failed' });
-    return next;
+    return settings.set(patch).settings;
   },
-  probeServer: (url) => ({ ok: true, origin: url, message: 'Server supports desktop sync.' }),
+  probeServer: (url) => {
+    const origin = normalizeServerUrl(url);
+    return origin ? { ok: true, origin, message: 'Server supports desktop sync.' } : { ok: false, message: 'Enter an https:// address.' };
+  },
   pickFolder: () => stubs.pickFolder,
   pickFiles: () => stubs.pickFiles,
   openPath: (p) => { log.push(['openPath', p]); return true; },

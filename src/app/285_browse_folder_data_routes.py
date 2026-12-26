@@ -80,22 +80,15 @@ def browse_folder_json(share_token):
         folder, all_subfolders, direct_sizes, direct_file_counts, direct_e2e)
     
     # Serialize
-    previewable_ext = ['jpg','jpeg','png','gif','bmp','svg','webp','mp4','webm','ogg','mov','m4v','mkv','mp3','wav','ogg','m4a','aac','flac','txt','md','log','csv','json','xml','yaml','yml','py','js','html','css','sh','ini','cfg','conf','c','cpp','h','hpp','lua','rb','rs','go','java','ts','tsx','jsx','toml','bat','ps1','sql','r','swift','kt','php','pl','diff','makefile','pdf']
-    previewable_audio = ['mp3','wav','ogg','m4a','aac','flac']
-    previewable_images = ['jpg','jpeg','png','gif','bmp','svg','webp']
-    previewable_video = ['mp4','webm','ogg','mov','m4v','mkv']
-    previewable_text = ['txt','md','log','csv','json','xml','yaml','yml','py','js','html','css','sh','ini','cfg','conf','c','cpp','h','hpp','lua','rb','rs','go','java','ts','tsx','jsx','toml','bat','ps1','sql','r','swift','kt','php','pl','diff','makefile']
-    previewable_pdf = ['pdf']
-    
     files_json = []
     for f in visible_files:
         ext = _get_compound_ext(f.orig_name)
-        is_previewable = ext in previewable_ext
+        is_previewable = ext in _PREVIEW_EXTS
         is_e2e = f.is_e2e_encrypted
         # E2E files can be previewed client-side for all types (images, text, audio, video, PDF)
-        e2e_previewable = is_e2e and (ext in previewable_images or ext in previewable_text or ext in previewable_audio or ext in previewable_video or ext in previewable_pdf)
+        e2e_previewable = is_e2e and is_previewable
         # Determine if this is a text file (for client-side text thumbnail generation)
-        is_text_file = ext in previewable_text
+        is_text_file = ext in _PREVIEW_TEXT_EXTS
         
         if is_e2e:
             download_url = f'/f/{f.id}/{f.orig_name}'
@@ -290,8 +283,6 @@ def browse_folder_search(share_token):
                 return get_folder_path(fld)
         return folder.name
 
-    previewable_text = ['txt','md','log','csv','json','xml','yaml','yml','py','js','html','css','sh','ini','cfg','conf','c','cpp','h','hpp','lua','rb','rs','go','java','ts','tsx','jsx','toml','bat','ps1','sql','r','swift','kt','php','pl','diff','makefile']
-
     file_results = []
     for f in matched_files:
         fentry = {
@@ -304,7 +295,7 @@ def browse_folder_search(share_token):
             'has_thumbnail': f.has_thumbnail,
             'extension': _get_compound_ext(f.orig_name),
             'thumbnailable': (not f.is_e2e_encrypted) and _is_thumbnailable_name(f.orig_name),
-            'is_text_file': _get_compound_ext(f.orig_name) in previewable_text
+            'is_text_file': _get_compound_ext(f.orig_name) in _PREVIEW_TEXT_EXTS
         }
         if f.is_e2e_encrypted and f.has_thumbnail and f.encrypted_thumbnail_nonce:
             fentry['enc_thumb_nonce'] = f.encrypted_thumbnail_nonce

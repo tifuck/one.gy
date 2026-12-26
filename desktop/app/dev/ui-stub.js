@@ -19,7 +19,7 @@
   const ok = (result) => Promise.resolve({ ok: true, result: result === undefined ? null : JSON.parse(JSON.stringify(result)) });
   const fail = (err) => Promise.resolve({ ok: false, error: { code: err.code || 'internal', message: err.message, data: err.data || null } });
   let settings = {
-    server_url: 'https://one.gy', launch_at_login: true, start_minimized: false, close_to_tray: true,
+    server_url: 'https://one.gy', saved_servers: [], launch_at_login: true, start_minimized: false, close_to_tray: true,
     theme: flags.has('light') ? 'frost' : 'frost-dark', site_zoom: 1, update_channel: 'stable', auto_update: true, prevent_sleep: true, linux_x11: true,
     notify: { conflict: true, issue: true, mass_delete: true, transfer: true, revoked: true, info: true },
   };
@@ -61,7 +61,14 @@
       get: () => ok(settings),
       set: (patch) => ok(setSettings(patch)),
     },
-    probeServer: (url) => ok({ ok: true, origin: url, message: 'Server supports desktop sync.' }),
+    probeServer: (raw) => {
+      let url;
+      try { url = new URL(raw); } catch { /* invalid address */ }
+      if (!url || raw.length > 2048 || url.protocol !== 'https:' || url.username || url.password) {
+        return ok({ ok: false, message: 'Enter an https:// address.' });
+      }
+      return ok({ ok: true, origin: url.origin, message: 'Server supports desktop sync.' });
+    },
     pickFolder: () => ok('/srv/alice/Projects'),
     pickFiles: () => ok(['/srv/alice/Desktop/slides.pdf', ...(flags.has('large') ? ['/srv/alice/disk.iso', '/srv/alice/other.iso'] : [])]),
     openPath: () => ok(true),

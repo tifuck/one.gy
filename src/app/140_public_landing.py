@@ -132,19 +132,9 @@ def share():
             # aware datetime (epoch for NULL), so the ordering is total.
             temp_files.sort(key=lambda f: f.get_upload_time_aware(), reverse=True)
     
-    previewable_exts = [
-        'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg',
-        'txt', 'md', 'log', 'csv', 'json', 'xml', 'yaml', 'yml',
-        'py', 'js', 'html', 'css', 'sh', 'ini', 'cfg', 'conf',
-        'c', 'cpp', 'h', 'hpp', 'lua', 'rb', 'rs', 'go', 'java',
-        'ts', 'tsx', 'jsx', 'toml', 'bat', 'ps1', 'sql', 'r',
-        'swift', 'kt', 'php', 'pl', 'diff', 'makefile',
-        'mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac',
-        'mp4', 'webm', 'mov', 'm4v', 'mkv', 'pdf',
-    ]
     # Signed out, the page itself says that nothing is backed up.
     backup_statuses = _file_backup_statuses(temp_files) if requesting_user else {}
-    return render_template('share.html', max_gb=max_gb, temp_max_gb=_share_max_gb(requesting_user), backup_statuses=backup_statuses, temp_files=temp_files, previewable_exts=previewable_exts)
+    return render_template('share.html', max_gb=max_gb, temp_max_gb=_share_max_gb(requesting_user), backup_statuses=backup_statuses, temp_files=temp_files, previewable_exts=_PREVIEW_EXTS)
 
 def generate_captcha_image(text):
     """Generate a captcha image with math expression text, returns PNG bytes"""

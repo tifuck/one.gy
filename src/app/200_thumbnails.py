@@ -245,7 +245,7 @@ THUMBNAIL_FAILURE_RETRY_SECONDS = 24 * 3600
 # AUDIT FIX A18: 'svg' is NOT in the image set. Pillow cannot decode SVG, so
 # every SVG upload used to burn a full decrypt plus a thread on a guaranteed
 # UnidentifiedImageError that was then swallowed by the outer handler.
-_THUMB_IMAGE_EXTS = frozenset({'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp'})
+_THUMB_IMAGE_EXTS = frozenset({'jpg', 'jpeg', 'jfif', 'png', 'apng', 'gif', 'bmp', 'webp', 'avif', 'ico'})
 _THUMB_TEXT_EXTS = frozenset({
     'txt', 'md', 'log', 'csv', 'tsv', 'json', 'xml', 'yaml', 'yml', 'py', 'js',
     'mjs', 'cjs', 'html', 'htm', 'css', 'scss', 'less', 'sh', 'bash', 'zsh', 'bat',
@@ -557,8 +557,8 @@ def _generate_thumbnail_locked(file_record):
     revision = _thumbnail_revision(file_record)
     content_key = _thumbnail_content_key(file_record)
     image_extensions = _THUMB_IMAGE_EXTS
-    image_formats = sorted({'JPEG' if ext in ('jpg', 'jpeg') else ext.upper()
-                            for ext in image_extensions})
+    aliases = {'jpg': 'JPEG', 'jfif': 'JPEG', 'apng': 'PNG'}
+    image_formats = sorted({aliases.get(ext, ext.upper()) for ext in image_extensions})
     text_extensions = _THUMB_TEXT_EXTS
     video_extensions = _THUMB_VIDEO_EXTS
 

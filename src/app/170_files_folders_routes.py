@@ -236,8 +236,6 @@ def files_list_json(folder_id=None):
     files_json = []
     for f in active_files:
         ext = _get_compound_ext(f.orig_name)
-        previewable_ext = ['jpg','jpeg','png','gif','bmp','svg','webp','mp4','webm','ogg','mov','m4v','mkv','mp3','wav','ogg','m4a','aac','flac','txt','md','log','csv','json','xml','yaml','yml','py','js','html','css','sh','ini','cfg','conf','c','cpp','h','hpp','lua','rb','rs','go','java','ts','tsx','jsx','toml','bat','ps1','sql','r','swift','kt','php','pl','diff','makefile','pdf']
-        is_previewable = ext in previewable_ext
 
         exp_display = None
         if f.expires_at:
@@ -265,7 +263,7 @@ def files_list_json(folder_id=None):
             'is_public': f.is_public or parent_is_public or parent_is_browsable,
             'has_thumbnail': f.has_thumbnail,
             'thumbnailable': (not f.is_e2e_encrypted) and _is_thumbnailable_name(f.orig_name),
-            'is_previewable': is_previewable,
+            'is_previewable': ext in _PREVIEW_EXTS,
             'expires': exp_display,
             'backup_status': backup_statuses[f.id],
         }
@@ -440,7 +438,6 @@ def trash_list_json():
             trash_fld_entry['name_key_nonce'] = fld.name_key_nonce
         folders_json.append(trash_fld_entry)
 
-    previewable_ext = ['jpg','jpeg','png','gif','bmp','svg','webp','mp4','webm','ogg','mov','m4v','mkv','mp3','wav','ogg','m4a','aac','flac','txt','md','log','csv','json','xml','yaml','yml','py','js','html','css','sh','ini','cfg','conf','c','cpp','h','hpp','lua','rb','rs','go','java','ts','tsx','jsx','toml','bat','ps1','sql','r','swift','kt','php','pl','diff','makefile','pdf']
     backup_statuses = _file_backup_statuses(standalone_files)
     files_json = []
     for f in standalone_files:
@@ -460,7 +457,7 @@ def trash_list_json():
             'is_e2e': f.is_e2e_encrypted,
             'has_thumbnail': f.has_thumbnail,
             'thumbnailable': (not f.is_e2e_encrypted) and _is_thumbnailable_name(f.orig_name),
-            'is_previewable': ext in previewable_ext,
+            'is_previewable': ext in _PREVIEW_EXTS,
             'remaining_hours': remaining_hours,
             'trashed_at_iso': f.trashed_at.strftime('%Y-%m-%dT%H:%M:%S') if f.trashed_at else '',
             'backup_status': backup_statuses[f.id],

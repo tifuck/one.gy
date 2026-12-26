@@ -287,13 +287,43 @@ def safe_content_disposition(disposition, filename):
     utf8_name = urllib.parse.quote(filename, safe='')
     return f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"
 
+
+# Client-side preview eligibility is independent of what can be served inline.
+_PREVIEW_TEXT_EXTS = frozenset({
+    'txt', 'md', 'log', 'csv', 'json', 'xml', 'yaml', 'yml',
+    'py', 'js', 'html', 'css', 'sh', 'ini', 'cfg', 'conf',
+    'c', 'cpp', 'h', 'hpp', 'lua', 'rb', 'rs', 'go', 'java',
+    'ts', 'tsx', 'jsx', 'toml', 'bat', 'ps1', 'sql', 'r',
+    'swift', 'kt', 'php', 'pl', 'diff', 'makefile',
+})
+_PREVIEW_AUDIO_EXTS = frozenset({
+    'mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'oga', 'weba', 'm4b',
+})
+_PREVIEW_EXTS = _PREVIEW_TEXT_EXTS | _PREVIEW_AUDIO_EXTS | {
+    'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'avif', 'apng', 'ico', 'jfif',
+    'mp4', 'webm', 'mov', 'm4v', 'mkv', '3gp', 'pdf',
+    # Converted locally by the client.
+    'avi', 'wmv', 'flv', 'mpg', 'mpeg',
+    'heic', 'heif', 'tif', 'tiff', 'psd', 'raw', 'dng', 'cr2', 'cr3', 'nef', 'arw', 'raf', 'orf', 'rw2',
+}
+
+# System MIME tables can omit these formats or classify .3gp as audio.
+_MEDIA_MIME_OVERRIDES = {
+    'avif': 'image/avif', 'apng': 'image/apng', 'ico': 'image/vnd.microsoft.icon',
+    'jfif': 'image/jpeg', '3gp': 'video/3gpp',
+    'opus': 'audio/ogg', 'oga': 'audio/ogg', 'weba': 'audio/webm', 'm4b': 'audio/mp4',
+}
+
+
 def safe_served_mimetype(filename):
     """MIME type for serving user content from this origin. Only types that
     cannot run script here keep their real type; html, svg, js, css, every
     +xml flavour, ... become application/octet-stream, so an uploaded file can
     never satisfy script-src 'self' (a <script src> ignores Content-Disposition)."""
     import mimetypes
-    mimetype, _ = mimetypes.guess_type(filename or '')
+    mimetype = _MEDIA_MIME_OVERRIDES.get(_get_compound_ext(filename or ''))
+    if not mimetype:
+        mimetype, _ = mimetypes.guess_type(filename or '')
     if mimetype and (
         mimetype in ('application/pdf', 'text/plain')
         or mimetype.startswith(('audio/', 'video/'))

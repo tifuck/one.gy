@@ -22,10 +22,11 @@
   var PREVIEW_MAX = 512 * 1024 * 1024
   // /file/<id>/preview answers a Range request for audio over 50 MB with 403.
   var AUDIO_RANGE_MAX = 50 * 1024 * 1024
-  var IMG = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg']
+  var media = window.OneGyPreviewMedia
+  var IMG = Object.keys(media.images)
   var TXT = ['txt', 'md', 'log', 'csv', 'tsv', 'json', 'xml', 'yaml', 'yml', 'py', 'js', 'mjs', 'cjs', 'html', 'htm', 'css', 'scss', 'less', 'sh', 'bash', 'zsh', 'ini', 'cfg', 'conf', 'env', 'c', 'cpp', 'h', 'hpp', 'cs', 'lua', 'rb', 'rs', 'go', 'java', 'ts', 'tsx', 'jsx', 'toml', 'bat', 'ps1', 'sql', 'r', 'swift', 'kt', 'php', 'pl', 'diff', 'patch', 'makefile']
-  var VID = ['mp4', 'webm', 'ogg', 'mov', 'm4v', 'mkv']
-  var AUD = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac']
+  var VID = Object.keys(media.videos)
+  var AUD = Object.keys(media.audio)
   var PDF = ['pdf']
 
   var _blobUrl = null
@@ -478,9 +479,10 @@
       if (!isCurrent(generation)) return
       var bytes = loaded && loaded.bytes
       if (_gallery && bytes && (item.size || 0) <= AHEAD_MAX && galleryIndex(item) >= 0) _ahead.set(String(item.id), Promise.resolve(loaded))
+      var originalBlob
       var blob = function (mime) {
         if (direct) { if (dl) { dl.href = directUrl; dl.download = item.name || 'file' } return directUrl }
-        var b = new Blob([bytes], { type: mime }); _blobUrl = URL.createObjectURL(b)
+        originalBlob = new Blob([bytes], { type: mime }); _blobUrl = URL.createObjectURL(originalBlob)
         // A decrypted SVG opened from the download link would render as a
         // same-origin document, so that link gets an opaque copy instead.
         if (mime === 'image/svg+xml') _dlBlobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }))
@@ -488,12 +490,10 @@
         return _blobUrl
       }
       if (IMG.indexOf(ext) >= 0) {
-        var mimeI = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', bmp: 'image/bmp', webp: 'image/webp', svg: 'image/svg+xml' }[ext] || 'image/jpeg'
-        var url = blob(mimeI)
+        var url = blob(media.images[ext])
         var img = new Image(); img.className = 'preview-image'; img.alt = item.name || ''
         img.onload = function () { if (!isCurrent(generation)) return; body.innerHTML = ''; body.appendChild(img); if (resEl) { resEl.textContent = img.naturalWidth + ' × ' + img.naturalHeight; resEl.classList.add('visible') } attachZoom(img, body, generation); prefetchNeighbours(item) }
-        img.onerror = function () { if (isCurrent(generation)) body.innerHTML = '<div class="preview-error">Could not display this image</div>' }
-        img.src = url
+        media.load(img, url, { ext: ext, blob: originalBlob, size: item.size, signal: signal, body: body })
       } else if (TXT.indexOf(ext) >= 0 || (!known && bytes && looksLikeText(bytes))) {
         blob('text/plain')
         var decoded = decodeTextBytes(bytes)
@@ -514,12 +514,13 @@
           body.appendChild(buildEditor(text, ext, item, decoded, generation))
         }
       } else if (VID.indexOf(ext) >= 0) {
-        var mimeV = { mp4: 'video/mp4', webm: 'video/webm', ogg: 'video/ogg', mov: 'video/quicktime', m4v: 'video/x-m4v', mkv: 'video/x-matroska' }[ext] || 'video/mp4'
         pauseMusic()
-        var v = document.createElement('video'); v.className = 'preview-video'; v.controls = true; v.autoplay = true; v.src = blob(mimeV)
+        var v = document.createElement('video'); v.className = 'preview-video'; v.controls = true; v.autoplay = true; v.playsInline = true
         body.innerHTML = ''; body.appendChild(v)
+        var videoUrl = blob(media.videos[ext])
+        media.load(v, videoUrl, { ext: ext, blob: originalBlob, size: item.size, signal: signal, body: body })
       } else if (AUD.indexOf(ext) >= 0) {
-        var mimeA = { mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac' }[ext] || 'audio/mpeg'
+        var mimeA = media.audio[ext]
         var wrap = document.createElement('div'); wrap.className = 'preview-audio-wrap'
         wrap.innerHTML = '<div class="preview-audio-ico"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3z"/></svg></div>'
         pauseMusic()

@@ -1,7 +1,7 @@
 # ONE.GY Desktop app (Electron)
 
 A desktop window for one.gy: the app's own title bar (drag area, back /
-forward / reload, title, native window controls), its own sign-in and lock
+forward / reload, Servers, title, native window controls), its own sign-in and lock
 screens, and below that the website in its desktop shell (a vertical rail
 instead of the website nav, no public pages), whose "Sync" entry opens the
 native sync panel next to the rail. Contract: `../docs/site-bridge.md`. Syncing itself happens in the Go engine
@@ -22,8 +22,11 @@ npm test             # unit tests: settings, notifications, shortcuts, tray menu
 
 Dev-only flags (ignored in packaged builds): `--mock-engine`, `--server=https://…`
 (sets the server URL; only https is accepted). F12 opens DevTools in dev.
-Packaged builds start on `https://one.gy`; App settings (the rail's gear) >
-General > Server changes it.
+Packaged builds start on `https://one.gy`. Under **App settings > General > Servers**,
+add, edit or remove named HTTPS websites. **Switch** checks the address before
+loading it. The title bar's **Servers** button also opens General, even on the
+website's sign-in or offline page. Switching websites does not move syncs or
+sign out the device. Switch back to the sync server to manage its files.
 
 Keys (the title bar has back / forward / reload too): Alt+←/→ and the mouse
 back/forward buttons, Ctrl+R / F5, Ctrl+Shift+R, Ctrl+= / Ctrl+- / Ctrl+0 (zoom, kept),

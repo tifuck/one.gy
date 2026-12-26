@@ -188,5 +188,5 @@ class SyncStatus extends EventEmitter {
 }
 
 module.exports = {
-  SyncStatus, bridgeStatus, bridgeSyncs, sameUser, mayUnlock, appLocked, throttle,
+  SyncStatus, bridgeStatus, bridgeSyncs, sameUser, sameServer, mayUnlock, appLocked, throttle,
 };
