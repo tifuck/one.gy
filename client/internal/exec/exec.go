@@ -94,7 +94,7 @@ type Executor struct {
 	s   Sync
 
 	// Rules are the .onegyignore rules of the current pass (folder deletes
-	// skip excluded entries when checking that nothing new is inside).
+	// must not remove excluded entries).
 	Rules *ignore.Set
 
 	// Crash, when set (tests), is asked at every journal boundary

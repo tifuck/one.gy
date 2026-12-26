@@ -1,6 +1,8 @@
 package reconcile
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"path"
 
@@ -14,6 +16,20 @@ import (
 // one.gy version (keep_remote) or stops syncing the file.
 const DowngradeMessage = "one.gy now lists this end-to-end encrypted file as not encrypted; it is not synced until you choose."
 
+// ReviewKey binds a keep_* decision to the compared objects, including their
+// hashes, identity, version and encryption state, not just a reused path.
+func ReviewKey(e *localEntry, n *RemoteNode, b *stateRow) string {
+	if n == nil {
+		return ""
+	}
+	var local any
+	if e != nil {
+		local = []any{e.Kind, e.ID, e.SHA256}
+	}
+	data, _ := json.Marshal([]any{local, n, b})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 func (r *run) decideBase(it *item) {
 	b, n := it.b, it.rn
 	ld, rd := it.l == nil, n == nil
@@ -25,7 +41,8 @@ func (r *run) decideBase(it *item) {
 		return
 	}
 	if !rd && !it.replaced && file && n.Kind == localfs.KindFile && b.E2EE && !n.E2EE {
-		r.issue("integrity", b.RelPath, DowngradeMessage, "keep_remote", "ignore")
+		r.issues = append(r.issues, Issue{Kind: "integrity", Path: b.RelPath, Message: DowngradeMessage,
+			Review: ReviewKey(it.l, n.RemoteNode, b), Actions: []string{"keep_remote", "ignore"}})
 		r.stallPath(b.RelPath)
 		return
 	}
@@ -224,8 +241,8 @@ func (r *run) contentConflict(it *item, p string) {
 	switch r.policy() {
 	case "ask":
 		r.issues = append(r.issues, Issue{Kind: "conflict", Path: p, Message: "Changed on both this computer and one.gy.",
-			Actions: []string{"keep_both", "keep_remote", "keep_local", "ignore"},
-			Detail:  map[string]any{"local": map[string]any{"size": e.Size, "sha256": e.SHA256}, "remote": map[string]any{"size": n.Size, "sha256": n.SHA256}}})
+			Review: ReviewKey(e, n.RemoteNode, it.b), Actions: []string{"keep_both", "keep_remote", "keep_local", "ignore"},
+			Detail: map[string]any{"local": map[string]any{"size": e.Size, "sha256": e.SHA256}, "remote": map[string]any{"size": n.Size, "sha256": n.SHA256}}})
 		r.stallPath(p)
 	case "prefer_remote":
 		r.download(n, p, expect(e), it.b, "conflict: one.gy preferred")
@@ -307,7 +324,7 @@ func (r *run) upOnly(it *item, lc, rc, lm, rm bool) {
 		r.upload(it, final, n.ContentVersion, "upload-only sync: replaces the one.gy change (kept as a version)")
 	case rc:
 		r.issues = append(r.issues, Issue{Kind: "conflict", Path: final, Message: "Changed on one.gy, but this sync only uploads.",
-			Actions: []string{"keep_local", "keep_remote", "ignore"}})
+			Review: ReviewKey(it.l, n.RemoteNode, it.b), Actions: []string{"keep_local", "keep_remote", "ignore"}})
 		r.stallPath(final)
 	case lc:
 		r.upload(it, final, n.ContentVersion, "changed on this computer")

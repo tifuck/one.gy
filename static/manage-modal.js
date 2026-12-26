@@ -659,6 +659,7 @@ window.ManageModal = (function() {
             'X-CSRFToken': cfg.getCSRFToken()
           },
           body: JSON.stringify({
+            expected_encrypted_file_key: keyInfo.encrypted_file_key,
             encrypted_file_key: linkData.encryptedFileKey,
             file_key_nonce: linkData.nonce
           })
@@ -788,7 +789,7 @@ window.ManageModal = (function() {
             )
 
             const linkData = await OneGyCrypto.wrapFileKeyForLink(fileKey, linkKey)
-            wraps[fileInfo.id] = { encrypted_file_key: linkData.encryptedFileKey, file_key_nonce: linkData.nonce }
+            wraps[fileInfo.id] = { expected_encrypted_file_key: keyInfo.encrypted_file_key, folder_link_share_token: effectiveShareToken, encrypted_file_key: linkData.encryptedFileKey, file_key_nonce: linkData.nonce }
           } catch (err) {
             console.error(`[MANAGE MODAL] E2E folder link key failed for ${fileInfo.name}:`, err)
           }
@@ -831,7 +832,7 @@ window.ManageModal = (function() {
           const folderNameKey = await OneGyCrypto.unwrapFolderNameKey(nameKeySource.encrypted_name_key, nameKeySource.name_key_nonce, masterKey)
           if (folderNameKey) {
             const linkNameKeyData = await OneGyCrypto.wrapFolderNameKeyForLink(folderNameKey, linkKey)
-            const missed = await _postNameLinkKeys([{ folder_id: Number(targetFolderId), encrypted_name_key: linkNameKeyData.encryptedNameKey, nonce: linkNameKeyData.nonce }], csrfToken)
+            const missed = await _postNameLinkKeys([{ folder_id: Number(targetFolderId), expected_encrypted_name_key: nameKeySource.encrypted_name_key, folder_link_share_token: effectiveShareToken, encrypted_name_key: linkNameKeyData.encryptedNameKey, nonce: linkNameKeyData.nonce }], csrfToken)
             if (missed.length) throw new Error(`FOLDER NAME LINK KEY UPLOAD FAILED (${missed[0].why})`)
           }
         }
@@ -871,7 +872,7 @@ window.ManageModal = (function() {
             const sfNameKey = await OneGyCrypto.unwrapFolderNameKey(sf.encrypted_name_key, sf.name_key_nonce, masterKey)
             if (sfNameKey) {
               const sfLinkData = await OneGyCrypto.wrapFolderNameKeyForLink(sfNameKey, linkKey)
-              subItems[i] = { folder_id: Number(sf.id), encrypted_name_key: sfLinkData.encryptedNameKey, nonce: sfLinkData.nonce }
+              subItems[i] = { folder_id: Number(sf.id), expected_encrypted_name_key: sf.encrypted_name_key, folder_link_share_token: effectiveShareToken, encrypted_name_key: sfLinkData.encryptedNameKey, nonce: sfLinkData.nonce }
             }
           } catch (err) { subErrors[i] = err }
         }, () => subErrors.length > 0)
@@ -891,7 +892,7 @@ window.ManageModal = (function() {
           'X-Requested-With': 'XMLHttpRequest',
           'X-CSRFToken': csrfToken
         },
-        body: JSON.stringify({})
+        body: JSON.stringify({ folder_link_share_token: effectiveShareToken })
       })
       if (!secretResp.ok) throw new Error(`FAILED TO ENABLE FOLDER LINK SHARING (HTTP ${secretResp.status})`)
 

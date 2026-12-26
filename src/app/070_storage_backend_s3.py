@@ -509,10 +509,8 @@ class _S3Backend(_StorageBackend):
                         if _mp_verify:
                             _dl_tmp = None
                             try:
-                                _dl_fd, _dl_tmp = tempfile.mkstemp(
-                                    prefix='.s3_verify_',
-                                    dir=os.path.dirname(local_path) or None,
-                                )
+                                # The source may be pinned via /proc/self/fd, not a writable directory.
+                                _dl_fd, _dl_tmp = tempfile.mkstemp(prefix='.s3_verify_')
                                 os.close(_dl_fd)
                                 client.download_file(self._bucket, key, _dl_tmp)
                                 _dl_hash = _sha256_file(_dl_tmp)

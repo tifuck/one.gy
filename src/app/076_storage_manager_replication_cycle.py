@@ -171,6 +171,24 @@ class _StorageManagerReplicationCycle:
                     )
             if healed_error_note_ids:
                 print(f'[REPLICATION] Self-healed {len(healed_error_note_ids)} note(s) from local authoritative data')
+
+            # A transient storage incident can leave no synced source in the
+            # DB. Probe the oldest due notes outside the manager state lock.
+            due = db.session.query(NoteReplica.note_id).join(
+                StorageNode, StorageNode.id == NoteReplica.node_id).join(Note, Note.id == NoteReplica.note_id).filter(
+                self._missing_retry_due(NoteReplica, _now), StorageNode.is_enabled == True,
+                StorageNode.id.in_(list(self._backend_state_snapshot()[0])),
+                StorageNode.status.notin_(('offline', 'error', 'draining')),
+                ~db.session.query(PendingRemoteDelete.id).filter(
+                    PendingRemoteDelete.category == 'notes', PendingRemoteDelete.file_id == NoteReplica.note_id).exists(),
+            ).group_by(NoteReplica.note_id).order_by(
+                db.func.min(NoteReplica.verified_at), NoteReplica.note_id).limit(min(_batch_size, 10)).all()
+            for (nid,) in due:
+                try:
+                    self._retry_missing_note(nid, _now)
+                except Exception as e:
+                    db.session.rollback()
+                    print(f'[REPLICATION] Missing note recovery failed for {nid}: {type(e).__name__}')
         except Exception as e:
             print(f'[REPLICATION] Note reconciliation pass failed: {e}')
             try:
@@ -479,7 +497,20 @@ class _StorageManagerReplicationCycle:
             _remote_backup_clause(max_bytes) == 1,
         )
 
+    def _resume_local_evictions(self, model, checksum, max_bytes):
+        """An eviction only applies to that payload and while remote backup is allowed."""
+        ids = [rid for (rid,) in db.session.query(model.id).join(File, File.id == model.file_id).filter(
+            model.status == 'evicted',
+            db.or_(model.checksum.is_distinct_from(checksum), _remote_backup_clause(max_bytes) == 0),
+        ).all()]
+        for chunk in _in_chunks(ids):
+            model.query.filter(model.id.in_(chunk), model.status == 'evicted').update(
+                {model.status: 'pending', model.checksum: None}, synchronize_session=False)
+        if ids:
+            db.session.commit()
+
     def _heal_missing_file_replica_rows(self, _enabled_node_ids, max_bytes=None):
+        self._resume_local_evictions(FileReplica, File.payload_checksum, max_bytes)
         # Self-heal: create missing replica rows for any enabled node, even
         # when the file already has at least one replica row.
         #
@@ -535,6 +566,9 @@ class _StorageManagerReplicationCycle:
                 print(f'[REPLICATION] Reconciled {healed_rows} missing file replica row(s) across {len(healed_files)} file(s)')
 
     def _heal_missing_thumbnail_replica_rows(self, _enabled_node_ids, max_bytes=None):
+        checksum = case((ThumbnailReplica.thumb_type == 'e2e', File.thumbnail_e2e_checksum),
+                        else_=File.thumbnail_checksum)
+        self._resume_local_evictions(ThumbnailReplica, checksum, max_bytes)
         # Self-heal: create missing thumbnail replica rows for any enabled
         # node, not just files with zero thumbnail replica rows.
         # Anti-join on the thumbnail variant matching the file's CURRENT
@@ -723,16 +757,11 @@ class _StorageManagerReplicationCycle:
         return missing_marked
 
     def _triage_error_note_replicas(self, cycle_local_backend, _now, _error_cooldown, _healed_note_ids):
-        """Retryable error note replicas (and missing ones past their cooldown) go
-        back to pending when a source exists, else to missing."""
-        _MAX_ERROR_RETRIES = self.MAX_ERROR_RETRIES
-        error_note_replicas = NoteReplica.query.filter(db.or_(
-            db.and_(
-                NoteReplica.status == 'error',
-                db.func.coalesce(NoteReplica.error_count, 0) < _MAX_ERROR_RETRIES,
-            ),
-            self._missing_retry_due(NoteReplica, _now),
-        )).all()
+        """Handle errors only. Missing notes get a bounded live probe before triage."""
+        error_note_replicas = NoteReplica.query.filter(
+            NoteReplica.status == 'error',
+            db.func.coalesce(NoteReplica.error_count, 0) < self.MAX_ERROR_RETRIES,
+        ).all()
         if error_note_replicas:
             _error_note_ids = {r.note_id for r in error_note_replicas}
             # Bulk-prefetch note versions, synced sibling versions, and local
@@ -773,8 +802,6 @@ class _StorageManagerReplicationCycle:
                     r.status = 'pending'
                     r.verified_at = _now
                     # AUDIT FIX F3: no increment on reschedule (see file triage).
-                elif r.status == 'missing':
-                    r.verified_at = _now
                 elif r.note_id in _local_notes_set:
                     continue  # condemned local copy, no other source: stays 'error'
                 else:

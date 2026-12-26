@@ -548,17 +548,16 @@ def _upload_key_file(row):
     ).populate_existing().first()
 
 
+def _upload_session_receipt(row, file):
+    spec = (row.owner_key, row.upload_id, row.mode, row.is_temp, row.folder_id, row.plain_size,
+            row.chunk_count, row.cipher_size, row.header_b64, row.meta_json)
+    return _upload_receipt(file, 'web-session', spec)
+
+
 def _upload_matches_create(row, file):
-    """Check an idempotent create when no session record survives. Metadata is
-    never proof that an open session published this file."""
-    if file.folder_id != row.folder_id and not file.is_trashed:
-        return False
-    meta = json.loads(row.meta_json)
-    if bool(file.is_temp_upload) != bool(row.is_temp) or bool(file.is_e2e_encrypted) != (row.mode == 'e2ee'):
-        return False
-    if row.mode == 'e2ee':
-        return (file.encrypted_file_key, file.file_key_nonce) == (meta['encrypted_file_key'], meta['file_key_nonce'])
-    return (file.orig_name, int(file.size or 0)) == (meta['name'], int(row.plain_size))
+    return (file.registered_user_id == row.user_id
+            and (not row.cipher_sha256 or row.cipher_sha256 == file.content_hash)
+            and file.upload_receipt == _upload_session_receipt(row, file))
 
 
 def _upload_mark_committed(row, file_id):
@@ -652,11 +651,14 @@ def _upload_session_response(row, status=200, finalizing=None):
         file = db.session.get(File, row.committed_file_id) if row.committed_file_id else None
         if file is None or file.is_trashed:
             return _upload_file_gone()
+        if not _upload_matches_create(row, file):
+            return _upload_mismatch()
         data['result'] = {**_build_upload_response_payload(file), 'expires_at': _sync_iso(file.expires_at),
                           'backup_status': _file_backup_status(file)}
     resp = jsonify(data)
     resp.status_code = status
-    if row.is_temp and row.manager_cookie_id and not request.cookies.get('onegy_manager'):
+    if (row.user_id is None and row.guest_user_id == session.get('user_id')
+            and row.is_temp and row.manager_cookie_id and not request.cookies.get('onegy_manager')):
         resp.set_cookie('onegy_manager', row.manager_cookie_id, max_age=7 * 24 * 3600,
                         secure=True, samesite='Strict', httponly=True, path='/')
     return resp
@@ -697,7 +699,7 @@ def _upload_parse_spec(body, user):
     if sizes['cipher_size'] not in (None, cipher_size):
         return None, _sync_error(400, 'bad_request', f'cipher_size must be {cipher_size}', field='cipher_size')
     digest = (body.get('cipher_sha256') or '').lower() or None
-    if digest and not _SYNC_SHA256_RE.fullmatch(digest):
+    if body.get('cipher_sha256') is not None and not _SYNC_SHA256_RE.fullmatch(digest or ''):
         return None, _sync_error(400, 'bad_request', 'cipher_sha256 must be a SHA-256 hex digest', field='cipher_sha256')
 
     meta = {name: body.get(name) or None for name in _UPLOAD_META_KEYS}
@@ -879,9 +881,10 @@ def upload_session_create():
         session['user_id'] = str(uuid.uuid4())
     row = UploadSession(
         id=str(uuid.uuid4()), user_id=user_id, owner_key=f'user:{user_id}' if user is not None else token_hash,
-        token_hash=token_hash, file_id=str(uuid.uuid4()), guest_user_id=session['user_id'],
+        token_hash=token_hash, file_id=str(uuid.uuid4()),
+        guest_user_id=str(uuid.uuid4()) if user is not None else session['user_id'],
         manager_cookie_id=((request.cookies.get('onegy_manager') or '')[:64] or secrets.token_hex(32)
-                           if spec['is_temp'] else None),
+                           if user is None and spec['is_temp'] else None),
         ip_hash=_upload_ip_hash(), parts_received='[]', state='open',
         created_at=datetime.now(timezone.utc), **spec)
     row.expires_at = _upload_expiry(row)
@@ -890,8 +893,10 @@ def upload_session_create():
         return UploadSession.query.filter_by(owner_key=row.owner_key, upload_id=row.upload_id).first()
 
     def resume(found):
-        for name in ('mode', 'is_temp', 'folder_id', 'plain_size', 'chunk_count', 'header_b64', 'meta_json'):
-            if getattr(found, name) != spec[name]:
+        for name, value in spec.items():
+            if name == 'cipher_sha256' and value is None:
+                continue  # The original client may have supplied it only at complete.
+            if getattr(found, name) != value:
                 return _upload_mismatch(field=name)
         if found.token_hash != token_hash:
             # The signed-in owner lost the token (guests are found by theirs).
@@ -922,7 +927,7 @@ def upload_session_create():
             db.session.commit()
             _sync_remove_dir(_sync_session_dir(stale_id))
         if existing is not None:
-            # Committed earlier; its session row is gone (or it came through /upload).
+            # Only this exact session specification can recover an expired receipt.
             if not _upload_matches_create(row, existing):
                 return _upload_mismatch()
             if existing.is_trashed:
@@ -989,7 +994,21 @@ def upload_session_complete(session_id):
     thumb_part, thumb_nonce, digest, error = _upload_complete_fields(body)
     if error:
         return error
+    # Re-read after parsing under FOR UPDATE. Concurrent completes must not
+    # both see an empty digest and overwrite each other before the worker starts.
+    token_hash = row.token_hash
+    row = _upload_row(row.id)
+    if row is None or row.token_hash != token_hash:
+        return _sync_error(404, 'not_found', 'Upload session not found')
+    if digest and row.cipher_sha256 and row.cipher_sha256 != digest:
+        return _upload_mismatch(field='cipher_sha256')
     if row.state != 'open' or _upload_finalizing(row):
+        if digest and row.state == 'open' and not row.cipher_sha256:
+            return _upload_mismatch(field='cipher_sha256')
+        if digest and row.state == 'committed':
+            file = db.session.get(File, row.committed_file_id)
+            if file and file.content_hash != digest:
+                return _upload_mismatch(field='cipher_sha256')
         return _upload_session_response(row, status=200 if row.state != 'open' else 202)
     parts = _sync_parts(row)
     missing = [i for i in range(row.chunk_count) if i not in parts]
@@ -998,11 +1017,14 @@ def upload_session_complete(session_id):
     error = _upload_set_digest(row, digest)
     if error:
         return error
-    if row.is_temp:
+    if row.user_id is None and row.is_temp:
         # The upload may have been resumed under newer cookies: this browser manages the file.
         manager_cookie = request.cookies.get('onegy_manager') or ''
         if 0 < len(manager_cookie) <= 64:
             row.manager_cookie_id = manager_cookie
+        elif session.get('user_id') != row.guest_user_id:
+            # A token holder must never receive another browser's manager cookie.
+            row.manager_cookie_id = secrets.token_hex(32)
         if session.get('user_id'):
             row.guest_user_id = session['user_id']
     row_id, scope = row.id, _upload_session_scope(row)
@@ -1133,7 +1155,7 @@ def _upload_commit_file(row, payload_path, sums, thumb_part, thumb_nonce):
                         if row.is_temp else None),
             is_public=bool(row.is_temp),
             management_token=str(uuid.uuid4()),
-            user_id=row.guest_user_id,
+            user_id=str(uuid.uuid4()) if row.user_id is not None else row.guest_user_id,
             registered_user_id=row.user_id,
             folder_id=row.folder_id,
             is_e2e_encrypted=is_e2e,
@@ -1146,16 +1168,17 @@ def _upload_commit_file(row, payload_path, sums, thumb_part, thumb_nonce):
             is_legacy_encrypted=not is_e2e,
             short_code=generate_short_code() if meta['short_url'] else None,
             is_temp_upload=bool(row.is_temp),
-            manager_cookie_id=row.manager_cookie_id if row.is_temp else None,
+            manager_cookie_id=row.manager_cookie_id if row.user_id is None else None,
             upload_idempotency_key=_upload_file_key(row),
             content_hash=content_hash,
             payload_checksum=payload_checksum,
             disk_size=disk_size,
         )
+        file_record.upload_receipt = _upload_session_receipt(row, file_record)
+        key_scope = {'registered_user_id': row.user_id} if row.user_id is not None else {
+            'user_id': row.guest_user_id, 'manager_cookie': row.manager_cookie_id}
         outcome, committed = _commit_new_upload(
-            file_record, payload_path, row.user_id,
-            {'registered_user_id': row.user_id, 'user_id': row.guest_user_id,
-             'manager_cookie': row.manager_cookie_id if row.is_temp else None},
+            file_record, payload_path, row.user_id, key_scope,
             thumbnail_part=thumb_part, thumbnail_nonce=thumb_nonce, log_prefix='UPLOAD-SESSION')
     finally:
         _release_user_quota_lock(quota_lock)

@@ -160,6 +160,9 @@ class _StorageManagerNotesThumbnails:
                 if node.id == local_node_id:
                     local_marked = True
                 continue
+            if (node.id == local_node_id and replica and replica.status == 'evicted'
+                    and replica.target_version == content_version and replica.checksum == checksum):
+                continue
             if replica and self._note_replica_is_current(replica, note_obj):
                 replica.target_version = content_version
                 remote_current += 1
@@ -205,6 +208,8 @@ class _StorageManagerNotesThumbnails:
             return False
         if note_obj.size is not None and note_obj.content_checksum:
             return False
+        generation = dict(id=note_obj.id, content_version=note_obj.content_version,
+                          size=note_obj.size, content_checksum=note_obj.content_checksum)
         try:
             local_size = os.path.getsize(local_path)
             local_checksum = self._sha256_file(local_path)
@@ -219,22 +224,7 @@ class _StorageManagerNotesThumbnails:
             print(f'[STORAGE] Refusing to backfill metadata for note {note_obj.id}: '
                   f'local size {local_size} != known size {note_obj.size}')
             return False
-        changed = False
-        if note_obj.size is None:
-            note_obj.size = int(local_size)
-            changed = True
-        if not note_obj.content_checksum:
-            note_obj.content_checksum = local_checksum
-            changed = True
-        if changed:
-            try:
-                db.session.commit()
-                print(f'[STORAGE] Backfilled disk metadata for note {note_obj.id} from local copy')
-            except Exception as e:
-                db.session.rollback()
-                print(f'[STORAGE] Failed to commit disk metadata backfill for {note_obj.id}: {e}')
-                return False
-        return changed
+        return self._backfill_local_metadata(Note, generation, size=int(local_size), content_checksum=local_checksum)
 
     def _local_note_corroborated(self, note_id, local_checksum, local_size):
         if not local_checksum:
@@ -265,6 +255,10 @@ class _StorageManagerNotesThumbnails:
         except Exception:
             return False
         expected_size = int(note_obj.size) if note_obj.size is not None else None
+        expected_checksum = note_obj.content_checksum
+        if not expected_checksum:
+            generation = dict(id=note_obj.id, content_version=note_obj.content_version,
+                              size=note_obj.size, content_checksum=note_obj.content_checksum)
         if expected_size is not None and int(local_size) != int(expected_size):
             print(f'[STORAGE] Local note size mismatch for {note_obj.id}: expected {expected_size}, got {local_size} ({context})')
             return False
@@ -274,14 +268,9 @@ class _StorageManagerNotesThumbnails:
         except Exception as e:
             print(f'[STORAGE] Failed to checksum local note {note_obj.id}: {e}')
             return False
-        if not note_obj.content_checksum:
+        if not expected_checksum:
             if self._local_note_corroborated(note_obj.id, local_checksum, local_size):
-                note_obj.content_checksum = local_checksum
-                try:
-                    db.session.commit()
-                    print(f'[STORAGE] Backfilled note checksum for {note_obj.id} from a corroborating replica ({context})')
-                except Exception:
-                    db.session.rollback()
+                return self._backfill_local_metadata(Note, generation, content_checksum=local_checksum)
             else:
                 print(f'[WARNING] Note {note_obj.id} has no content_checksum and no replica corroborates the '
                       f'local copy; serving it but NOT adopting the local hash as authoritative ({context})')
@@ -577,6 +566,95 @@ class _StorageManagerNotesThumbnails:
     def note_exists(self, note_id):
         # AUDIT FIX (absent vs. could-not-determine): see _object_exists_anywhere.
         return self._object_exists_anywhere('notes', note_id)
+
+    def _probe_missing_note(self, backend, note_id, size, checksum):
+        """True: current bytes. False: absent/stale. None: no reliable verdict."""
+        try:
+            info = self._remote_stat(backend, 'notes', note_id, want_checksum=True)
+            if info['exists'] is False:
+                return False
+            if not info['exists'] or info['size'] is None:
+                return None
+            if info['size'] != size:
+                return False
+            digest = info['checksum']
+            if not digest and not isinstance(backend, _S3Backend):
+                digest = self._remote_checksum_hex(backend, 'notes', note_id)
+            return digest == checksum if digest and len(digest) == 64 else None
+        except Exception as e:
+            print(f'[REPLICATION] Note probe unavailable for {note_id}: {type(e).__name__}')
+            return None
+
+    def _retry_missing_note(self, note_id, now):
+        """Re-establish a source even when every row says missing. The normal
+        replication worker copies only to confirmed missing or stale targets."""
+        backends, local, local_id, epoch = self._backend_state_snapshot()
+        generation = self._replication_generation('notes', note_id)
+        targets = db.session.query(NoteReplica.id, NoteReplica.node_id, NoteReplica.verified_at,
+                                   StorageNode.config_json).join(StorageNode, StorageNode.id == NoteReplica.node_id).filter(
+            NoteReplica.note_id == note_id, self._missing_retry_due(NoteReplica, now),
+            StorageNode.id.in_(list(backends)), StorageNode.is_enabled == True,
+            StorageNode.status.notin_(('offline', 'error', 'draining'))).all()
+        db.session.rollback()  # no transaction or locks across remote I/O
+        if generation is None or not targets:
+            return
+        checksum, version, size = generation
+        evidence = {}
+        if checksum and size is not None:
+            for target in targets:
+                node_id = target.node_id
+                if node_id != local_id and not self._is_inflight_write('notes', note_id, node_id):
+                    evidence[target.id] = self._probe_missing_note(backends[node_id], note_id, size, checksum)
+
+        lock = _acquire_note_rewrite_lock(note_id)
+        try:
+            if self._backend_state_snapshot()[3] != epoch or self._read_backends_version() != epoch:
+                return
+            local_ok = False
+            if local and checksum and size is not None:
+                path = local.get_path('notes', note_id)
+                local_ok = self._cache_payload_valid(path, size, checksum, f'notes/{note_id}')
+            note = db.session.get(Note, note_id, populate_existing=True, with_for_update=True)
+            if not note or (note.content_checksum, note.content_version, note.size) != tuple(generation):
+                return
+            if PendingRemoteDelete.query.filter_by(category='notes', file_id=note_id).with_for_update().first():
+                return
+            nodes = {n.id: n for n in StorageNode.query.filter(
+                StorageNode.id.in_(list(backends)), StorageNode.is_enabled == True,
+                StorageNode.status.notin_(('offline', 'error', 'draining'))).with_for_update().all()}
+            replicas = NoteReplica.query.filter_by(note_id=note_id).with_for_update().all()
+            due = {(t.id, t.node_id, t.verified_at) for t in targets
+                   if t.node_id in nodes and nodes[t.node_id].config_json == t.config_json}
+            source = local_ok or any(r.node_id in nodes and r.node_id != local_id and
+                                     self._note_replica_is_current(r, note) for r in replicas)
+            repair = []
+            for row in replicas:
+                if row.status != 'missing' or (row.id, row.node_id, row.verified_at) not in due:
+                    continue
+                row.verified_at = now  # also starts the cooldown on an inconclusive probe
+                if not checksum or size is None:
+                    continue
+                current = local_ok if row.node_id == local_id else evidence.get(row.id)
+                if current:
+                    row.status = 'synced'
+                    row.synced_version = row.target_version = version
+                    row.checksum, row.checksum_verified = checksum, True
+                    row.error_count, row.last_error = 0, None
+                    source = True
+                elif current is False:
+                    repair.append(row)
+            if source:
+                for row in repair:
+                    row.status = 'pending'
+                    row.target_version = version
+                    row.checksum_verified = row.verified_at = None
+                    row.error_count, row.last_error = 0, None
+            db.session.commit()
+        finally:
+            try:
+                db.session.rollback()
+            finally:
+                _release_note_rewrite_lock(lock)
 
     def reconcile_note_to_local(self, note_id, verified_at=None):
         """Treat the local note file as authoritative and re-queue stale replicas."""

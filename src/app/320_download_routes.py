@@ -274,7 +274,7 @@ def download_file_logic(file_id):
                 detail='THE LINK MAY BE INVALID OR THE FILE MAY HAVE BEEN REMOVED'), 404
         # E2E: Render page for client-side decryption.
         # Download count is handled by /f/{id}/encrypted when the actual data streams,
-        # using check_and_increment_download for atomic TOCTOU-safe enforcement.
+        # using a download reservation for atomic TOCTOU-safe enforcement.
         success, error = check_download_allowed(file)
         if not success:
             if error == 'limit_reached':
@@ -329,6 +329,7 @@ def download_file_logic(file_id):
                     'orig_name': file.orig_name,
                     'mimetype': mimetype,
                     'orig_size': orig_size,
+                    'generation': _download_generation(file),
                     'file_id': file.id,
                     'created_at': datetime.now(timezone.utc).isoformat(),
                     'session_id': _get_download_session_id(),
@@ -372,7 +373,7 @@ def download_file_logic(file_id):
                 detail='THE STORED FILE FAILED AN INTEGRITY CHECK'), 500
 
         print(f'[DOWNLOAD] Streaming decrypted file: {_log_safe(file.orig_name)} (original size: {file.size} bytes)')
-        success, error = check_and_increment_download(file)
+        success, error, reservation = check_and_reserve_download(file)
         if not success:
             if error == 'limit_reached':
                 return 'Download limit reached', 410
@@ -385,22 +386,22 @@ def download_file_logic(file_id):
         return _build_streaming_response(
             lambda: decrypt_file_chunked(
                 encrypted_path,
-                expected_size=file.size,
-                expected_payload_checksum=file.payload_checksum,
-                expected_disk_size=file.disk_size,
-                file_id=file.id,
+                expected_size=reservation['size'],
+                expected_payload_checksum=reservation['payload_checksum'],
+                expected_disk_size=reservation['disk_size'],
+                file_id=file_id,
             ),
             mimetype,
             disposition='attachment',
             filename=file.orig_name,
-            content_length=file.size,
-            headers={
+            content_length=reservation['size'],
+            headers={**_download_headers(reservation),
                 'Cache-Control': 'no-cache, no-store, must-revalidate',
                 'Pragma': 'no-cache',
                 'Expires': '0',
                 'X-Accel-Buffering': 'no'
             },
-            on_finalize=lambda completed: finalize_reserved_download(file.id, completed)
+            reservation=reservation
         )
 
     except Exception as e:
@@ -558,100 +559,64 @@ def download_prepared_file(prep_id):
         print(f'[DOWNLOAD] Prepared download rejected for {prep_id}: missing or mismatched owner session')
         return 'FORBIDDEN', 403
 
-    tmp_path = info.get('temp_path')
-    orig_name = info.get('orig_name', 'download')
-    mimetype = info.get('mimetype', 'application/octet-stream')
-    file_size = info.get('orig_size', 0)
+    tmp_handle = reservation = None
+    handed_off = False
     file_id = info.get('file_id')
 
-    if not tmp_path:
-        _reap_prep_state(prep_id, info, 'ready state has no plaintext path')
-        return 'FILE NOT FOUND', 404
-
-    # AUDIT FIX (upload/download integrity): OPEN THE PLAINTEXT NOW and stream
-    # from that descriptor. The previous code checked os.path.exists() and then
-    # let _iter_file_chunks() re-open the path lazily on the first pull -- by
-    # which time the headers (including Content-Length) were already on the wire.
-    # The orphan reaper (and now the much shorter prep TTL) can unlink a stale
-    # .dec between those two moments, which produced a truncated 200 the client
-    # could not distinguish from success. Holding the fd open means an unlink is
-    # harmless: POSIX keeps the inode alive until the last descriptor closes, so
-    # the stream always delivers exactly the bytes we size-checked here.
-    try:
-        tmp_handle = open(tmp_path, 'rb')
-    except OSError:
-        _reap_prep_state(prep_id, info, 'plaintext missing before delivery')
-        return 'FILE NOT FOUND', 404
+    def _cleanup_tmp(_completed=False):
+        try:
+            if tmp_handle is not None:
+                tmp_handle.close()
+        finally:
+            if not _reap_prep_state(prep_id, info, 'prepared delivery finished'):
+                # If unlink failed, retain disk accounting but drop the live
+                # delivery owner so the reaper can retry even in this worker.
+                _transition_prep_state(prep_id, ('ready',), status='error', ready=False,
+                                       delivery_pid=None, delivery_identity=None)
 
     try:
-        actual_size = os.fstat(tmp_handle.fileno()).st_size
-    except OSError:
-        tmp_handle.close()
-        _reap_prep_state(prep_id, info, 'could not inspect plaintext before delivery')
-        return 'FILE NOT FOUND', 404
+        tmp_path = info.get('temp_path')
+        if not tmp_path or not file_id:
+            return 'FILE NOT FOUND', 404
+        # Pin the plaintext before headers: unlink cannot truncate an open fd.
+        try:
+            tmp_handle = open(tmp_path, 'rb')
+            actual_size = os.fstat(tmp_handle.fileno()).st_size
+        except OSError:
+            return 'FILE NOT FOUND', 404
+        if actual_size != info.get('orig_size'):
+            return 'DOWNLOAD PREPARATION FAILED', 500
 
-    if file_size and int(actual_size) != int(file_size):
-        tmp_handle.close()
-        print(f'[ERROR] Prepared download {prep_id} plaintext is {actual_size} bytes but '
-              f'{file_size} were expected; refusing to serve a truncated body')
-        _reap_prep_state(prep_id, info, 'plaintext size mismatch')
-        return 'DOWNLOAD PREPARATION FAILED', 500
-
-    if file_id:
-        file = db.session.get(File, file_id)
+        file = db.session.get(File, file_id, populate_existing=True)
         if not file or not _can_access_file_via_short_code(file):
-            tmp_handle.close()
-            _reap_prep_state(prep_id, info, 'access revoked before delivery')
             return 'FORBIDDEN', 403
-        success, error = check_and_increment_download(file) if file else (False, 'limit_reached')
+        generation = info.get('generation')
+        if (generation != _download_generation(file) or not generation['payload_checksum']
+                or generation['size'] != actual_size or file.is_e2e_encrypted):
+            return 'FILE CHANGED', 409
+        success, error, reservation = check_and_reserve_download(file, generation)
         if not success:
-            tmp_handle.close()
-            _reap_prep_state(prep_id, info, 'download reservation rejected before delivery')
             if error == 'limit_reached':
                 return 'Download limit reached', 410
-            return 'FILE NOT FOUND', 404
+            return 'FILE CHANGED', 409
 
-    def _cleanup_tmp():
-        try:
-            tmp_handle.close()
-        except Exception:
-            pass
-        plaintext_removed = _remove_prep_plaintext(
-            prep_id, {'temp_path': tmp_path}, 'delivery finalized')
-        transitioned = _transition_prep_state(
-            prep_id,
-            ('ready',),
-            status='consumed',
-            ready=False,
-            temp_path=None if plaintext_removed else tmp_path,
-            release_reservation=plaintext_removed,
-        )
-        if not transitioned and plaintext_removed:
-            _reap_prep_state(prep_id, info, 'delivery finalized after state changed')
-
-    def _finalize_prepared(completed):
-        # AUDIT FIX (upload/download integrity): the decrypted plaintext MUST be
-        # removed even when the DB side raises. Previously a failure in
-        # finalize_reserved_download() skipped the cleanup entirely, leaving the
-        # plaintext of an at-rest-encrypted file on disk.
-        try:
-            if file_id:
-                finalize_reserved_download(file_id, completed)
-        finally:
-            _cleanup_tmp()
-
-    return _build_streaming_response(
-        lambda: _iter_open_file_chunks(tmp_handle),
-        mimetype,
-        disposition='attachment',
-        filename=orig_name,
-        content_length=file_size if file_size else actual_size,
-        headers={
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
-            'X-Accel-Buffering': 'no'
-        },
-        on_finalize=_finalize_prepared
-    )
+        response = _build_streaming_response(
+            lambda: _iter_open_file_chunks(tmp_handle),
+            info.get('mimetype', 'application/octet-stream'),
+            disposition='attachment', filename=info.get('orig_name', 'download'),
+            content_length=actual_size,
+            headers={'Cache-Control': 'no-cache, no-store, must-revalidate',
+                     'X-Accel-Buffering': 'no', **_download_headers(generation)},
+            reservation=reservation, on_finalize=_cleanup_tmp)
+        handed_off = True
+        return response
+    finally:
+        if not handed_off:
+            try:
+                if reservation:
+                    rollback_reserved_download(file_id, reservation)
+            finally:
+                _cleanup_tmp()
 
 
 @app.route('/f/<id_or_token>/<filename>', methods=['GET', 'POST'])

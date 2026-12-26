@@ -700,11 +700,23 @@ def _user_has_e2ee_protected_content(user_id):
     every file inside it are still master-key-dependent. Any `is_e2e` folder now
     counts. Notes sent to this user as sender are also counted, since the
     pending blob is wrapped to this account's key material."""
-    if File.query.filter_by(registered_user_id=user_id, is_e2e_encrypted=True).first():
+    encrypted = db.or_(File.is_e2e_encrypted == True, File.encrypted_file_key.isnot(None))
+    if db.session.query(File.id).filter(File.registered_user_id == user_id, encrypted).first():
         return True
-    if Folder.query.filter(
+    # Versions have no owner column value. Converting the live file to
+    # plaintext does not remove its encrypted history.
+    live = db.aliased(File)
+    if db.session.query(File.id).join(live, live.id == File.version_of_id).filter(
+            live.registered_user_id == user_id, encrypted).first():
+        return True
+    for model in (UploadSession, SyncUploadSession):
+        if _open_upload_sessions(model).filter_by(user_id=user_id, mode='e2ee').with_entities(model.id).first():
+            return True
+    if db.session.query(Folder.id).filter(
         Folder.user_id == user_id,
-        Folder.is_e2e == True
+        db.or_(Folder.is_e2e == True, Folder.encrypted_name.isnot(None),
+               Folder.encrypted_name_key.isnot(None), Folder.link_encrypted_name_key.isnot(None),
+               Folder.tree_key_wrap.isnot(None), Folder.tree_name_key_wrap.isnot(None))
     ).first():
         return True
     if Note.query.filter_by(user_id=user_id).first():
@@ -775,7 +787,11 @@ def api_update_keys():
     stale_snapshot_says_initial = not user.has_e2ee_keys
     user_id = user.id
     lock_file = _acquire_scoped_lock(f'api_keys_user_{int(user_id)}', prefix='api_keys')
+    quota_lock = lifecycle_lock = None
     try:
+        # Upload admission and publication must not pass the guard mid-write.
+        quota_lock = _acquire_user_quota_lock(user_id)
+        lifecycle_lock = _acquire_user_lifecycle_lock(user_id)
         # End this request's REPEATABLE READ snapshot so the re-read below sees
         # any concurrent setup that committed while we waited for the lock.
         db.session.rollback()
@@ -792,11 +808,9 @@ def api_update_keys():
                   'keys were already set up by a concurrent request')
             return jsonify({'error': 'E2EE KEYS WERE ALREADY SET UP BY ANOTHER REQUEST'}), 409
 
-        if not is_initial_setup:
-            # Existing keys: refuse outright if any master-key-dependent data exists.
-            if _user_has_e2ee_protected_content(user.id):
-                print(f'[AUTH] /api/keys overwrite BLOCKED for user {user.username}: E2EE data exists')
-                return jsonify({'error': 'KEY OVERWRITE BLOCKED BECAUSE E2EE DATA ALREADY EXISTS'}), 409
+        if _user_has_e2ee_protected_content(user.id):
+            print(f'[AUTH] /api/keys overwrite BLOCKED for user {user.username}: E2EE data exists')
+            return jsonify({'error': 'KEY OVERWRITE BLOCKED BECAUSE E2EE DATA ALREADY EXISTS'}), 409
         proof_token = data.get('current_auth_token')
         if not _verify_user_credentials(user, auth_token=proof_token):
             action = 'INITIALIZE' if is_initial_setup else 'REPLACE'
@@ -898,6 +912,8 @@ def api_update_keys():
                   f'(split_key_v{user.split_key_version}; session_epoch rotated)')
         return jsonify({'success': True})
     finally:
+        _release_lifecycle_lock(lifecycle_lock)
+        _release_user_quota_lock(quota_lock)
         _release_scoped_lock(lock_file)
 
 @app.route('/api/keys/recovery/challenge', methods=['POST'])

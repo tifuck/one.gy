@@ -52,7 +52,7 @@ func (x *Executor) linkNode(ctx context.Context, n *api.Node) (*api.Node, error)
 	if err != nil {
 		return n, err
 	}
-	res, err := c.SetFolderLinkKey(ctx, n.IDString(), api.FolderLinkKey{EncryptedFileKey: e2ee.EncodeBase64(wrapped),
+	res, err := c.SetFolderLinkKey(ctx, n.IDString(), api.FolderLinkKey{ExpectedEncryptedFileKey: n.EncryptedFileKey, EncryptedFileKey: e2ee.EncodeBase64(wrapped),
 		FileKeyNonce: e2ee.EncodeBase64(nonce), ShareToken: *n.FolderLinkShareToken})
 	switch {
 	case err == nil:

@@ -994,7 +994,8 @@ def set_folder_password(folder_id):
 def _staged_rewrite_pending(file):
     """AUDIT FIX: a committed conversion whose payload swap failed leaves .new/.committed
     until recovery; until then the row's encryption state does not describe the disk."""
-    return any(os.path.exists(storage._local_backend.get_path('files', file.filename + suffix))
+    backend = storage._local_backend or storage._require_local_backend()
+    return any(os.path.exists(os.fspath(backend.get_path('files', file.filename + suffix)))
                for suffix in ('.new', '.committed'))
 
 
@@ -1040,8 +1041,7 @@ def make_file_public(file_id):
     if not file.is_e2e_encrypted:
         if _staged_rewrite_pending(file):
             return jsonify({'error': _CONVERSION_PENDING_ERROR}), 503
-        # Already non-E2E, nothing to convert
-        return jsonify({'success': True})
+        return _already_converted(file)
     if _backup_read_only(file.folder_id):
         return _backup_read_only_error()
 
@@ -1053,6 +1053,7 @@ def make_file_public(file_id):
     # store: their remaining quota plus whatever this file already occupies
     # (the conversion REPLACES the payload, so the old bytes are reclaimed).
     # MUST run before anything touches request.form / request.files.
+    source = _rewrite_source(file)
     _remaining_bytes = _conversion_upload_cap(user, file)
     if _multipart_body_exceeds(_remaining_bytes):
         return _storage_limit_json(user)
@@ -1067,6 +1068,7 @@ def make_file_public(file_id):
     uploaded = request.files['file']
     temp_dir = None
     quota_lock = None
+    lifecycle_lock = staged_name = None
     rewrite_committed = False
     # AUDIT FIX (5th audit, concurrent staged rewrites): serialize rewrites of
     # this file so the shared .new/.committed/.meta staging slot cannot be
@@ -1095,18 +1097,22 @@ def make_file_public(file_id):
         # by this user for the whole transfer (the /upload DoS documented at the
         # guest path). Lock ORDER is rewrite-lock then quota-lock everywhere.
         quota_lock = _acquire_user_quota_lock(user.id)
+        lifecycle_lock = _acquire_user_lifecycle_lock(user.id)
         _refresh_quota_snapshot()
         user = db.session.get(User, user.id)
-        file = File.query.filter_by(id=file_id, registered_user_id=user.id, is_trashed=False).first()
-        if not file or not file.is_e2e_encrypted:
-            return jsonify({'error': 'FILE CHANGED DURING CONVERSION'}), 409
+        file = File.query.filter_by(id=file_id, registered_user_id=user.id,
+                                    is_trashed=False).with_for_update().first()
+        error = _content_rewrite_error(file, source)
+        if error:
+            return error
         _size_delta = fernet_disk_size - _quota_bytes_for_file(file)
         if _size_delta > 0 and not user.has_storage_available(_size_delta):
             return _storage_limit_json(user)
 
         # Stage the new file alongside the original (writes to {filename}.new)
         # The original E2E file is preserved until DB commit succeeds
-        storage.store_file_staged(file.filename, temp_encrypted_path)
+        staged_name = file.filename
+        storage.store_file_staged(staged_name, temp_encrypted_path)
         
         # Update file record — only change encryption method, preserve visibility
         file.is_e2e_encrypted = False
@@ -1146,6 +1152,7 @@ def make_file_public(file_id):
         file.disk_size = fernet_disk_size
         file.content_hash = plain_hash
         file.payload_checksum = fernet_payload_checksum
+        _advance_content_version(file)
         _prep_err = _prepare_staged_rewrite_commit(file, {
             'file_id': file.id,
             'size': plain_size,
@@ -1193,10 +1200,11 @@ def make_file_public(file_id):
             db.session.rollback()
         except Exception:
             pass
-        try:
-            storage.rollback_staged_file(file.filename)
-        except Exception:
-            pass
+        if staged_name:
+            try:
+                storage.rollback_staged_file(staged_name)
+            except Exception:
+                pass
         return _storage_limit_json(user)
     except Exception as e:
         print(f'[ERROR] make-public failed for {file_id}: {e}')
@@ -1204,7 +1212,8 @@ def make_file_public(file_id):
         traceback.print_exc()
         if not rewrite_committed:
             try:
-                storage.rollback_staged_file(file.filename)
+                if staged_name:
+                    storage.rollback_staged_file(staged_name)
             except Exception:
                 pass
             try:
@@ -1215,6 +1224,7 @@ def make_file_public(file_id):
             print(f'[ERROR] make-public failed after commit for {file_id}; preserving staged recovery artifacts')
         return jsonify({'error': 'RE-ENCRYPTION FAILED'}), 500
     finally:
+        _release_lifecycle_lock(lifecycle_lock)
         _release_user_quota_lock(quota_lock)
         _release_file_rewrite_lock(_rewrite_lock)
         if temp_dir and os.path.exists(temp_dir):
@@ -1238,10 +1248,7 @@ def make_file_private(file_id):
     if file.is_e2e_encrypted:
         if _staged_rewrite_pending(file):
             return jsonify({'error': _CONVERSION_PENDING_ERROR}), 503
-        # Already E2E, just make it private
-        file.is_public = False
-        db.session.commit()
-        return jsonify({'success': True})
+        return _already_converted(file)
     if _backup_read_only(file.folder_id):
         return _backup_read_only_error()
 
@@ -1252,6 +1259,7 @@ def make_file_private(file_id):
     # an unbounded spool (and an unbounded thumbnail read, see below). Bound the
     # body to the user's remaining quota plus what this file already occupies,
     # BEFORE anything touches request.form / request.files.
+    source = _rewrite_source(file)
     _remaining_bytes = _conversion_upload_cap(user, file)
     if _multipart_body_exceeds(_remaining_bytes):
         return _storage_limit_json(user)
@@ -1282,6 +1290,7 @@ def make_file_private(file_id):
     uploaded = request.files['file']
     temp_dir = None
     quota_lock = None
+    lifecycle_lock = staged_name = None
     rewrite_committed = False
     _version_local_targets = []
     # AUDIT FIX (5th audit, concurrent staged rewrites): serialize same-file rewrites.
@@ -1324,18 +1333,22 @@ def make_file_private(file_id):
         # it is NOT held across the network transfer, and held through the
         # check -> commit window. Lock order is rewrite-lock then quota-lock.
         quota_lock = _acquire_user_quota_lock(user.id)
+        lifecycle_lock = _acquire_user_lifecycle_lock(user.id)
         _refresh_quota_snapshot()
         user = db.session.get(User, user.id)
-        file = File.query.filter_by(id=file_id, registered_user_id=user.id, is_trashed=False).first()
-        if not file or file.is_e2e_encrypted:
-            return jsonify({'error': 'FILE CHANGED DURING CONVERSION'}), 409
+        file = File.query.filter_by(id=file_id, registered_user_id=user.id,
+                                    is_trashed=False).with_for_update().first()
+        error = _content_rewrite_error(file, source)
+        if error:
+            return error
         _size_delta = e2e_size - _quota_bytes_for_file(file)
         if _size_delta > 0 and not user.has_storage_available(_size_delta):
             return _storage_limit_json(user)
 
         # Stage the new file alongside the original (writes to {filename}.new)
         # The original Fernet file is preserved until DB commit succeeds
-        storage.store_file_staged(file.filename, temp_e2e_path)
+        staged_name = file.filename
+        storage.store_file_staged(staged_name, temp_e2e_path)
         
         # Update file record
         was_public = file.is_public
@@ -1364,6 +1377,7 @@ def make_file_private(file_id):
         ext_part = file.stored_extension or ''
         file.orig_name = f'encrypted_{file.id[:8]}{ext_part}'
 
+        _advance_content_version(file)
         _prep_err = _prepare_staged_rewrite_commit(file, {
             'file_id': file.id,
             'size': e2e_size,
@@ -1430,10 +1444,10 @@ def make_file_private(file_id):
             db.session.commit()
         except Exception:
             db.session.rollback()
-            storage.rollback_staged_file(file.filename)
+            discarded = storage.rollback_staged_file(staged_name)
             # Clean up new E2E thumbnail written before the failed commit; the
             # file is still Fernet, so its .jpg thumbnail must survive.
-            if _new_e2e_thumb_saved:
+            if discarded and _new_e2e_thumb_saved:
                 try:
                     storage._delete_thumbnail_by_basename(f'{file_id}.e2e')
                 except Exception:
@@ -1494,10 +1508,11 @@ def make_file_private(file_id):
             db.session.rollback()
         except Exception:
             pass
-        try:
-            storage.rollback_staged_file(file.filename)
-        except Exception:
-            pass
+        if staged_name:
+            try:
+                storage.rollback_staged_file(staged_name)
+            except Exception:
+                pass
         return _storage_limit_json(user)
     except Exception as e:
         print(f'[ERROR] make-private failed for {file_id}: {e}')
@@ -1505,7 +1520,8 @@ def make_file_private(file_id):
         traceback.print_exc()
         if not rewrite_committed:
             try:
-                storage.rollback_staged_file(file.filename)
+                if staged_name:
+                    storage.rollback_staged_file(staged_name)
             except Exception:
                 pass
         else:
@@ -1513,6 +1529,7 @@ def make_file_private(file_id):
             print(f'[ERROR] make-private failed after commit for {file_id}; preserving staged recovery artifacts')
         return jsonify({'error': 'RE-ENCRYPTION FAILED'}), 500
     finally:
+        _release_lifecycle_lock(lifecycle_lock)
         _release_user_quota_lock(quota_lock)
         _release_file_rewrite_lock(_rewrite_lock)
         if temp_dir and os.path.exists(temp_dir):

@@ -56,6 +56,7 @@ type Node struct {
 // IfTreeKeyWrap is the compare-and-set guard for the folder key: the wrap the
 // client read ("" = none); nil Wrap leaves the folder key alone.
 type TreeFolderKeys struct {
+	IfSeq         int64   `json:"if_seq"`
 	ID            int64   `json:"id"`
 	Wrap          string  `json:"tree_key_wrap,omitempty"`
 	Nonce         string  `json:"tree_key_nonce,omitempty"`
@@ -67,6 +68,7 @@ type TreeFolderKeys struct {
 
 // TreeFileKeys sets a file's key-tree wrap.
 type TreeFileKeys struct {
+	IfSeq  int64  `json:"if_seq"`
 	ID     string `json:"id"`
 	Wrap   string `json:"tree_file_key_wrap"`
 	Nonce  string `json:"tree_file_key_nonce"`

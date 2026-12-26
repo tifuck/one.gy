@@ -90,6 +90,8 @@ func TestExcludeEverythingAndDeeperRulesWin(t *testing.T) {
 		{"none/d", D, 0, Excluded},
 		{"none", D, 0, Included},
 		{".onegy", D, 0, Excluded},
+		{".onegy-download-1234", F, 1, Excluded},
+		{"keep/.onegy-download-1234.log", F, 1, Excluded},
 		{"sub/.onegy", D, 0, Included}, // only the root marker is special
 	})
 }

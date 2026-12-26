@@ -111,7 +111,7 @@ type Expect struct {
 	ID      localfs.FileID
 	Size    int64
 	MtimeNs int64
-	CtimeNs int64 // Linux files; zero when unavailable or in older journal entries
+	CtimeNs int64 // zero when unavailable or in older journal entries
 }
 
 // Op is one planned step; see the package doc for each kind's fields.
@@ -128,8 +128,10 @@ type Op struct {
 	SHA256          string
 	Mode            uint32
 	Local           *Expect
+	Children        map[string]*Expect `json:",omitempty"` // DeleteLocal: planned descendants of a folder without a base
 	Target          *Expect
 	RemoteSeq       int64
+	AfterUpload     bool // TrashRemote: only after a successful replacement upload at Path
 	RequireEmpty    bool // TrashRemote of a merged duplicate folder only
 	ContentVersion  int64
 	PayloadChecksum string
@@ -143,6 +145,7 @@ type Op struct {
 // message, actions). Detail carries kind-specific data (mass_delete: side,
 // count).
 type Issue struct {
+	Review  string         `json:"-"`
 	Kind    string         `json:"kind"`
 	Path    string         `json:"path"`
 	Message string         `json:"message"`

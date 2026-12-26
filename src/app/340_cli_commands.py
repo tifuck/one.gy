@@ -43,25 +43,31 @@ def startup_maintenance(force):
         raise click.ClickException(f'The service looks live ({reason}); stop it first or pass --force')
     _run_startup_maintenance()
 
-# BUG FIX M1: known FK relations to re-validate after a copy that ran with
-# foreign key checks disabled. Includes logical relations that the models do
-# not declare as DB-level FOREIGN KEYs (replica tables reference file/note ids
-# as plain indexed columns, so MySQL could never enforce them anyway).
-_COPY_FK_RELATIONS = (
-    # (child_table, child_column, parent_table, parent_column)
-    ('folder', 'parent_id', 'folder', 'id'),
-    ('file', 'folder_id', 'folder', 'id'),
-    ('note', 'notebook_id', 'notebook', 'id'),
+# Logical relationships without model FKs. Include all model FKs as well:
+# ADD COLUMN does not install them on pre-existing databases.
+_COPY_FK_RELATIONS = {
+    (table.name, fk.parent.name, fk.column.table.name, fk.column.name)
+    for table in db.metadata.tables.values() for fk in table.foreign_keys
+} | {
+    ('file', 'version_of_id', 'file', 'id'),
     ('file_replica', 'file_id', 'file', 'id'),
-    ('file_replica', 'node_id', 'storage_node', 'id'),
     ('note_replica', 'note_id', 'note', 'id'),
-    ('note_replica', 'node_id', 'storage_node', 'id'),
+    ('note_version', 'note_id', 'note', 'id'),
     ('thumbnail_replica', 'file_id', 'file', 'id'),
-    ('thumbnail_replica', 'node_id', 'storage_node', 'id'),
-    ('music_playlist_song', 'playlist_id', 'music_playlist', 'id'),
-    ('pending_note', 'sender_id', 'user', 'id'),
-    ('pending_note', 'recipient_id', 'user', 'id'),
-)
+}
+
+_COPY_OWNER_CHECKS = {
+    ('folder', 'parent_id'): 'c.user_id != p.user_id',
+    ('file', 'folder_id'): 'c.registered_user_id IS NULL OR c.registered_user_id != p.user_id',
+    ('note', 'notebook_id'): 'c.user_id != p.user_id',
+    ('note_version', 'note_id'): 'c.user_id != p.user_id',
+    # A hidden version has no owner or folder of its own. It must point
+    # directly to a registered drive file, never another version or itself.
+    ('file', 'version_of_id'): (
+        'c.registered_user_id IS NOT NULL OR c.folder_id IS NOT NULL OR c.is_temp_upload = 1 '
+        'OR p.version_of_id IS NOT NULL OR p.registered_user_id IS NULL OR p.is_temp_upload = 1'
+    ),
+}
 
 
 def _validate_copy_foreign_keys(conn, table_names):
@@ -76,50 +82,97 @@ def _validate_copy_foreign_keys(conn, table_names):
     present = set(table_names)
     preparer = conn.engine.dialect.identifier_preparer
     violations = []
-    for child_table, child_column, parent_table, parent_column in _COPY_FK_RELATIONS:
+    relations = set(_COPY_FK_RELATIONS)
+    if conn.dialect.name == 'mysql':
+        # Legacy databases may also carry constraints absent from today's
+        # models. Never silently bypass an extra cross-schema or composite FK.
+        inspector = inspect(conn)
+        for table in present:
+            for fk in inspector.get_foreign_keys(table):
+                if (fk['referred_table'] not in present or len(fk['constrained_columns']) != 1
+                        or fk.get('referred_schema') not in (None, conn.dialect.default_schema_name)):
+                    raise click.ClickException(f'Unsupported target foreign key on {table}')
+                relations.add((table, fk['constrained_columns'][0],
+                               fk['referred_table'], fk['referred_columns'][0]))
+    for child_table, child_column, parent_table, parent_column in sorted(relations):
         if child_table not in present or parent_table not in present:
             continue
         child_q = preparer.quote(child_table)
         parent_q = preparer.quote(parent_table)
         child_col_q = preparer.quote(child_column)
         parent_col_q = preparer.quote(parent_column)
-        orphan_sql = text(
-            f'SELECT COUNT(*) FROM {child_q} AS c '
-            f'LEFT JOIN {parent_q} AS p ON c.{child_col_q} = p.{parent_col_q} '
-            f'WHERE c.{child_col_q} IS NOT NULL AND p.{parent_col_q} IS NULL'
+        invalid = f'p.{parent_col_q} IS NULL'
+        owner_check = _COPY_OWNER_CHECKS.get((child_table, child_column))
+        if owner_check:
+            invalid += f' OR {owner_check}'
+        query = (
+            f'FROM {child_q} AS c LEFT JOIN {parent_q} AS p ON c.{child_col_q} = p.{parent_col_q} '
+            f'WHERE c.{child_col_q} IS NOT NULL AND ({invalid})'
         )
-        orphan_count = int(conn.execute(orphan_sql).scalar() or 0)
-        if not orphan_count:
-            continue
-        sample_sql = text(
-            f'SELECT DISTINCT c.{child_col_q} FROM {child_q} AS c '
-            f'LEFT JOIN {parent_q} AS p ON c.{child_col_q} = p.{parent_col_q} '
-            f'WHERE c.{child_col_q} IS NOT NULL AND p.{parent_col_q} IS NULL '
-            f'LIMIT 5'
-        )
-        sample_ids = [str(value) for value in conn.execute(sample_sql).scalars()]
-        violations.append((
-            f'{child_table}.{child_column} -> {parent_table}.{parent_column}',
-            orphan_count,
-            sample_ids,
-        ))
+        count = conn.execute(text(f'SELECT COUNT(*) {query}')).scalar_one()
+        if count:
+            sample = conn.execute(text(f'SELECT DISTINCT c.{child_col_q} {query} LIMIT 5')).scalars()
+            violations.append((f'{child_table}.{child_column} -> {parent_table}.{parent_column}',
+                               count, [str(value) for value in sample]))
     return violations
+
+
+def _copy_sqlite_rows(source, target, metadata, allow_nonempty, chunk_size):
+    """Insert empty tables only, then compare every PK and shared value."""
+    from sqlalchemy import select
+
+    tables = db.metadata.sorted_tables
+    for table in tables:
+        src = metadata.tables.get(table.name)
+        target_total = _database_row_count(target, table.name)
+        if target_total and (not allow_nonempty or src is None):
+            raise click.ClickException(f'Cannot copy over nonempty target table {table.name}')
+        if src is None:
+            continue
+        pk, = table.primary_key.columns
+        if [col.name for col in src.primary_key.columns] != [pk.name]:
+            raise click.ClickException(f'Incompatible source primary key: {table.name}')
+        columns = [col.name for col in table.columns if col.name in src.c]
+        if not target_total:
+            rows = source.execute(select(*(src.c[name] for name in columns))).mappings()
+            for batch in rows.partitions(chunk_size):
+                target.execute(table.insert(), [dict(row) for row in batch])
+
+    for table in tables:
+        src = metadata.tables.get(table.name)
+        expected = _database_row_count(source, table.name) if src is not None else 0
+        if _database_row_count(target, table.name) != expected:
+            raise click.ClickException(f'Row count verification failed for {table.name}')
+        if not expected:
+            continue
+        pk, = table.primary_key.columns
+        columns = [col.name for col in table.columns if col.name in src.c]
+        rows = source.execute(select(*(src.c[name] for name in columns))).mappings()
+        # Cross-database collation can reorder string PKs. Compare by key,
+        # not by position, and never include row contents in a diagnostic.
+        for batch in rows.partitions(chunk_size):
+            wanted = {row[pk.name]: dict(row) for row in batch}
+            query = select(*(table.c[name] for name in columns)).where(pk.in_(list(wanted)))
+            actual = {row[pk.name]: dict(row) for row in target.execute(query).mappings()}
+            if wanted != actual:
+                raise click.ClickException(f'Primary key or value mismatch for {table.name}')
+
+    violations = _validate_copy_foreign_keys(target, [table.name for table in tables])
+    if violations:
+        details = '; '.join(f'{relation}: {count} row(s)' for relation, count, _ in violations)
+        raise click.ClickException(f'Foreign key or ownership validation failed: {details}')
 
 
 @app.cli.command('db-copy-from-sqlite')
 @click.option('--source-path', default=DEFAULT_SQLITE_DB_PATH, show_default=True, help='Path to the source SQLite database file.')
-@click.option('--allow-nonempty', is_flag=True, help='Allow copying into a target database that already has rows.')
+@click.option('--allow-nonempty', is_flag=True, help='Resume only when existing target tables exactly match the source.')
 @click.option('--chunk-size', default=500, show_default=True, type=int, help='Rows to insert per batch.')
 @with_appcontext
 def db_copy_from_sqlite(source_path, allow_nonempty, chunk_size):
-    """Copy all app tables from a SQLite database into the configured target database.
+    """Copy one read-only SQLite snapshot into a stopped, current-schema target."""
+    import sqlite3
+    from pathlib import Path
 
-    BUG FIX M1: per-table row counts are verified on EVERY run (also under
-    --allow-nonempty); a retry with --allow-nonempty resumes past tables whose
-    target count already matches the source and refuses partially copied tables;
-    after the copy, known FK relations are re-validated (the import disables FK
-    checks). Any mismatch exits nonzero.
-    """
     if chunk_size < 1:
         raise click.ClickException('chunk-size must be at least 1')
 
@@ -127,140 +180,54 @@ def db_copy_from_sqlite(source_path, allow_nonempty, chunk_size):
     if not os.path.exists(source_path):
         raise click.ClickException(f'Source SQLite database not found: {source_path}')
 
-    source_uri = f'sqlite:///{source_path}'
     target_uri = app.config['SQLALCHEMY_DATABASE_URI']
-    if source_uri == target_uri:
+    target_backend = get_database_backend_name(target_uri)
+    if (target_backend == 'sqlite' and db.engine.url.database and os.path.exists(db.engine.url.database)
+            and os.path.samefile(source_path, db.engine.url.database)):
         raise click.ClickException('Source SQLite database and target database are the same')
 
     print(f'[DB] Source SQLite database: {source_path}')
     print(f'[DB] Target database: {redact_database_uri(target_uri)}')
+    # No data repairs, backfills or per-table commits during a copy. A new
+    # target needs only CREATE TABLE; db-upgrade runs separately after import.
+    db.create_all()
+    _require_unique_indexes()
+    uri = Path(source_path).as_uri() + '?mode=ro'
+    source_engine = create_engine('sqlite://', creator=lambda: sqlite3.connect(uri, uri=True))
+    try:
+        with source_engine.connect() as source, db.engine.begin() as target:
+            # sqlite3 legacy transaction control does not BEGIN for SELECTs.
+            # Pin the WAL-aware snapshot before even reflecting the schema.
+            source.exec_driver_sql('BEGIN')
+            metadata = MetaData()
+            metadata.reflect(bind=source)
+            if target_backend == 'sqlite':
+                target.exec_driver_sql('BEGIN')
+                target.exec_driver_sql('PRAGMA defer_foreign_keys=ON')
+            elif target_backend == 'mysql':
+                engines = dict(target.execute(text(
+                    'SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()'
+                )).all())
+                if any(engines.get(name) != 'InnoDB' for name in db.metadata.tables):
+                    raise click.ClickException('Copy requires transactional InnoDB tables')
+            try:
+                if target_backend == 'mysql':
+                    target.execute(text('SET FOREIGN_KEY_CHECKS=0'))
+                _copy_sqlite_rows(source, target, metadata, allow_nonempty, chunk_size)
+                if target_backend == 'sqlite' and target.exec_driver_sql('PRAGMA foreign_key_check').first():
+                    raise click.ClickException('Foreign key validation failed')
+            finally:
+                if target_backend == 'mysql':
+                    try:
+                        target.execute(text('SET FOREIGN_KEY_CHECKS=1'))
+                    except BaseException:
+                        # Never return a connection with checks disabled to the pool.
+                        target.invalidate()
+                        raise
+    finally:
+        source_engine.dispose()
+    print('[DB] Verified copy committed. Run db-upgrade before serving.')
 
-    _run_schema_upgrades()
-
-    source_engine = create_engine(source_uri)
-    source_metadata = MetaData()
-    source_metadata.reflect(bind=source_engine)
-    target_backend = get_database_backend_name(target_uri)
-    target_table_names = [table.name for table in db.metadata.sorted_tables]
-
-    with source_engine.connect() as source_conn, db.engine.connect() as target_conn:
-        if not allow_nonempty:
-            nonempty_tables = [
-                table_name for table_name in target_table_names
-                if _database_row_count(target_conn, table_name) > 0
-            ]
-            if nonempty_tables:
-                joined_tables = ', '.join(nonempty_tables)
-                raise click.ClickException(f'Target database is not empty: {joined_tables}. Re-run with --allow-nonempty if this is intentional.')
-
-        if target_backend == 'mysql':
-            target_conn.execute(text('SET FOREIGN_KEY_CHECKS=0'))
-            target_conn.commit()
-        elif target_backend == 'sqlite':
-            target_conn.execute(text('PRAGMA foreign_keys=OFF'))
-
-        try:
-            copied_tables = 0
-            copied_rows = 0
-            resumed_tables = []
-            for table in db.metadata.sorted_tables:
-                table_name = table.name
-                if table_name not in source_metadata.tables:
-                    print(f'[DB] Skipping {table_name}: table not present in source SQLite database')
-                    continue
-
-                source_table = source_metadata.tables[table_name]
-                source_columns = {column.name for column in source_table.columns}
-                target_columns = [column.name for column in table.columns if column.name in source_columns]
-                source_total = _database_row_count(source_conn, table_name)
-
-                if source_total == 0:
-                    print(f'[DB] Skipping {table_name}: source table is empty')
-                    continue
-
-                # BUG FIX M1: make --allow-nonempty retries safe. Re-inserting into a
-                # partially-copied table caused duplicate-PK IntegrityErrors or silent
-                # duplication. A table whose target count already equals the source
-                # count is resumed past; a partially copied table is a hard error
-                # (row counts cannot tell which rows landed, so auto-resume would guess).
-                target_total_before = _database_row_count(target_conn, table_name)
-                if allow_nonempty and target_total_before > 0:
-                    if target_total_before == source_total:
-                        print(f'[DB] Skipping {table_name}: target already holds {target_total_before} row(s), matching source (resume)')
-                        resumed_tables.append(table_name)
-                        continue
-                    raise click.ClickException(
-                        f'Table {table_name} is partially copied: source has {source_total} row(s), target has {target_total_before}. '
-                        'Cannot resume safely -- truncate the affected table (or restore a clean target) and re-run with --allow-nonempty.'
-                    )
-
-                print(f'[DB] Copying {source_total} row(s) into {table_name}')
-                batch = []
-                inserted = 0
-                for row in source_conn.execute(source_table.select()).mappings():
-                    batch.append({column_name: row[column_name] for column_name in target_columns})
-                    if len(batch) >= chunk_size:
-                        target_conn.execute(table.insert(), batch)
-                        inserted += len(batch)
-                        batch = []
-                if batch:
-                    target_conn.execute(table.insert(), batch)
-                    inserted += len(batch)
-                target_conn.commit()
-                copied_tables += 1
-                copied_rows += inserted
-                print(f'[DB] Copied {inserted} row(s) into {table_name}')
-
-            if resumed_tables:
-                print(f'[DB] Resumed past {len(resumed_tables)} already-complete table(s): {", ".join(resumed_tables)}')
-
-            # BUG FIX M1: verification used to be skipped entirely under --allow-nonempty
-            # (expected_total=None), so a partial copy could exit success. Verify EVERY
-            # non-empty source table on EVERY run, including resumed tables.
-            count_mismatches = []
-            for table in db.metadata.sorted_tables:
-                table_name = table.name
-                if table_name not in source_metadata.tables:
-                    continue
-                source_total = _database_row_count(source_conn, table_name)
-                if source_total == 0:
-                    continue
-                target_total = _database_row_count(target_conn, table_name)
-                if target_total != source_total:
-                    count_mismatches.append((table_name, source_total, target_total))
-            if count_mismatches:
-                details = ', '.join(
-                    f'{name} (source={source_total}, target={target_total})'
-                    for name, source_total, target_total in count_mismatches
-                )
-                raise click.ClickException(
-                    f'Row count verification FAILED for {len(count_mismatches)} table(s): {details}'
-                )
-            print('[DB] Row count verification passed for all non-empty source tables')
-
-            print(f'[DB] Copied {copied_rows} row(s) across {copied_tables} table(s)')
-        finally:
-            if target_backend == 'mysql':
-                target_conn.execute(text('SET FOREIGN_KEY_CHECKS=1'))
-                target_conn.commit()
-            elif target_backend == 'sqlite':
-                target_conn.execute(text('PRAGMA foreign_keys=ON'))
-
-        # BUG FIX M1: the copy ran with FK checks disabled, so FK-violating rows
-        # would have been imported silently (MySQL never re-validates existing rows
-        # when checks are turned back on). LEFT-JOIN the known relations and fail
-        # loudly if any parent row is missing; no automatic repair is attempted.
-        fk_violations = _validate_copy_foreign_keys(target_conn, target_table_names)
-        if fk_violations:
-            details = '; '.join(
-                f'{relation}: {orphan_count} orphaned row(s), sample ids={sample}'
-                for relation, orphan_count, sample in fk_violations
-            )
-            raise click.ClickException(f'Foreign key orphan validation FAILED: {details}')
-        print(f'[DB] Foreign key orphan validation passed ({len(_COPY_FK_RELATIONS)} relation(s) checked)')
-
-    source_engine.dispose()
-    _run_post_schema_data_migrations()
 
 def _database_url_override_error():
     """Return why destructive CLI work must not run against the configured
@@ -531,16 +498,84 @@ def cleanup_stale_progress():
 
 _STAGING_FILE_MIN_AGE_MINUTES = 30
 
-def _cache_holds_local_only_file(directory, filename):
-    """True for the .cache_ copy of a file the remote backup policy keeps local
-    whose canonical payload is gone: it is then the only local copy."""
-    if not filename.startswith('.cache_') or directory == NOTES_DIR:
-        return False
+def _remove_stale_cache(directory, filename, cutoff):
+    """Evict only with another readable copy of this generation under its lock."""
     disk_id = filename[len('.cache_'):]
-    if os.path.exists(os.path.join(directory, disk_id)):
+    _validate_storage_file_id(disk_id)
+    path = os.path.join(directory, filename)
+    if directory == NOTES_DIR:
+        category, item_id = 'notes', disk_id
+        lock = _acquire_note_rewrite_lock(item_id)
+    elif directory == THUMBNAILS_DIR:
+        category = 'thumbnails'
+        item_id, _, thumb_type = disk_id.rpartition('.')
+        if thumb_type not in ('jpg', 'e2e'):
+            return False
+        lock = _acquire_thumbnail_publication_lock(item_id, thumb_type)
+    else:
+        category = 'files'
+        item_id = File.query.with_entities(File.id).filter_by(filename=disk_id).scalar()
+        if not item_id:
+            return False
+        lock = _acquire_file_rewrite_lock(item_id)
+    if not lock:
         return False
-    file_obj = db.session.get(File, disk_id.rsplit('.', 1)[0])
-    return file_obj is not None and _remote_backup_exclusion(file_obj) is not None
+    try:
+        db.session.rollback()  # discard any pre-lock snapshot
+        before = os.stat(path)
+        if before.st_mtime >= cutoff:
+            return False
+        if category == 'notes':
+            row = db.session.get(Note, item_id)
+            if not row:
+                return False
+            size, checksum = row.size, row.content_checksum
+            replicas = NoteReplica.query.filter_by(note_id=item_id, synced_version=row.content_version)
+        else:
+            row = db.session.get(File, item_id)
+            if not row:
+                return False
+            if category == 'files':
+                if row.filename != disk_id:
+                    return False
+                size, checksum = row.disk_size, row.payload_checksum
+                replicas = FileReplica.query.filter_by(file_id=item_id)
+            else:
+                size = None
+                checksum = row.thumbnail_e2e_checksum if thumb_type == 'e2e' else row.thumbnail_checksum
+                replicas = ThumbnailReplica.query.filter_by(file_id=item_id, thumb_type=thumb_type)
+        if not checksum:
+            return False
+        canonical = os.path.join(directory, disk_id)
+        if os.path.islink(canonical) or not storage._cache_payload_valid(canonical, size, checksum, disk_id):
+            if category != 'notes' and _remote_backup_exclusion(row):
+                return False
+            backends, _, local_id, _ = storage._backend_state_snapshot()
+            replicas = replicas.filter_by(status='synced', checksum=checksum, checksum_verified=True)
+            for replica in replicas.all():
+                node_id = replica.node_id
+                backend = backends.get(node_id)
+                if not backend or node_id == local_id or isinstance(backend, _LocalBackend):
+                    continue
+                if category == 'notes' and not storage._note_replica_is_current(replica, row):
+                    continue
+                if storage._verify_remote_replica_payload(
+                        replica, backend, category, disk_id, size, checksum, 'CACHE EVICTION'):
+                    db.session.rollback()
+                    confirmed = replicas.filter_by(node_id=node_id)
+                    if category == 'notes' and not storage._note_replica_is_current(confirmed.first(), row):
+                        continue
+                    if storage._purge_remotes_still_held(1, confirmed, checksum):
+                        break
+            else:
+                return False
+        if (storage._local_integrity_signature(os.stat(path)) != storage._local_integrity_signature(before)
+                or _path_held_open_by_any_process(path)):
+            return False
+        os.remove(path)
+        return True
+    finally:
+        _release_file_rewrite_lock(lock)
 
 def cleanup_remote_staging_files():
     """Remove stale temp cache/staging files from all storage directories.
@@ -573,9 +608,10 @@ def cleanup_remote_staging_files():
                 path = os.path.join(directory, filename)
                 try:
                     if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
-                        if _path_held_open_by_any_process(path):
+                        if filename.startswith('.cache_'):
+                            removed += int(_remove_stale_cache(directory, filename, cutoff))
                             continue
-                        if _cache_holds_local_only_file(directory, filename):
+                        if _path_held_open_by_any_process(path):
                             continue
                         os.remove(path)
                         removed += 1

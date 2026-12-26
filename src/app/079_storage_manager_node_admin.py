@@ -10,7 +10,7 @@ class _StorageManagerNodeAdmin:
     REMOVE_NODE_DRAIN_TIMEOUT_SECONDS = 120
     TRACKED_BREAKDOWN_TTL_SECONDS = 20
 
-    def _pending_deletes_targeting(self, node_id):
+    def _pending_deletes_targeting(self, node_id, for_update=False):
         """AUDIT FIX (finding 10): deferred remote deletes still NEEDING this
         node's backend — i.e. tombstones whose target set contains node_id and
         whose confirmed-deleted set does not. Legacy rows with an empty/malformed
@@ -18,7 +18,10 @@ class _StorageManagerNodeAdmin:
         counts if it is a remote node at all."""
         rows = []
         fallback_targets = None
-        for row in PendingRemoteDelete.query.all():
+        query = PendingRemoteDelete.query
+        if for_update:
+            query = query.populate_existing().with_for_update()
+        for row in query.all():
             targets = self._decode_pending_remote_delete_node_ids(row.target_node_ids)
             if not targets:
                 if fallback_targets is None:
@@ -395,7 +398,7 @@ class _StorageManagerNodeAdmin:
                 self._purge_local_thumbnail(fid, thumb_type, ext, *purge_args)
             if progress_callback:
                 progress_callback('thumbnails', i + 1, total_thumbs, _results())
-        # Commit replica row deletions from the purge above
+        # Commit any remaining verification updates after the purge.
         try:
             db.session.commit()
         except Exception as e:
@@ -428,12 +431,32 @@ class _StorageManagerNodeAdmin:
             'required_remote_copies': required_remote_copies,
         }
 
+    def _purge_destination(self, node, backends):
+        """Count a bucket or SSH host only once, even for different subpaths."""
+        if not node or node.node_type == 'local' or not node.is_enabled or node.status == 'draining':
+            return None
+        config = node.get_config()
+        if not config:
+            # A filesystem-backed destination may have a root instead of a
+            # network address. Unknown locations cannot prove independence.
+            root = getattr(backends.get(node.id), 'root', None)
+            if not isinstance(root, (str, os.PathLike)):
+                return None
+            try:
+                stat = os.stat(root)
+            except OSError:
+                return None
+            return ('directory', stat.st_dev, stat.st_ino)
+        return _storage_node_identity(node.node_type, config)[0]
+
     def _purge_verified_remote_replicas(self, backends, required_remote_copies, replica_query, category, item_id,
                                         expected_size, expected_checksum):
-        verified = []
+        verified = set()
+        destinations = set()
         for replica in replica_query.all():
             backend = backends.get(replica.node_id)
-            if not backend:
+            destination = self._purge_destination(db.session.get(StorageNode, replica.node_id), backends)
+            if not backend or destination is None or destination in destinations:
                 continue
             if self._verify_remote_replica_payload(
                 replica,
@@ -445,12 +468,13 @@ class _StorageManagerNodeAdmin:
                 'LOCAL PURGE',
                 update_replica=True,
             ):
-                verified.append(replica)
+                verified.add(replica.node_id)
+                destinations.add(destination)
             if len(verified) >= required_remote_copies:
                 break
         return verified
 
-    def _purge_remotes_still_held(self, required_remote_copies, replica_query, expected_checksum):
+    def _purge_remotes_still_held(self, required_remote_copies, replica_query, expected_checksum, verified_nodes=None):
         """AUDIT FIX (finding 5): remote redundancy was proven BEFORE the
         per-item rewrite/publication lock was taken. remove_node can drain
         a remote node inside that window (fence published, replica rows
@@ -459,7 +483,7 @@ class _StorageManagerNodeAdmin:
         lock held: re-query the replica rows fresh and require enough of
         them to still be synced, checksum-matched, verification-not-refuted
         and backed by a node that is still enabled and not draining."""
-        rows = replica_query.all()
+        rows = replica_query.populate_existing().all()
         if not rows:
             return False
         file_id = getattr(rows[0], 'file_id', None)  # None for notes
@@ -467,21 +491,46 @@ class _StorageManagerNodeAdmin:
             return False  # local-only by policy: old remote copies are not maintained
         node_rows = StorageNode.query.filter(
             StorageNode.id.in_([r.node_id for r in rows])
-        ).all()
+        ).populate_existing().all()
         node_map = {n.id: n for n in node_rows}
-        held = 0
+        backends = self._backend_state_snapshot()[0]
+        held = set()
         for rep in rows:
-            n = node_map.get(rep.node_id)
-            if n is None or not n.is_enabled or n.status == 'draining':
+            if verified_nodes is not None and rep.node_id not in verified_nodes:
                 continue
             if expected_checksum and rep.checksum != expected_checksum:
                 continue
-            if rep.checksum_verified is False:
+            if rep.status != 'synced' or rep.checksum_verified is False:
                 continue
-            held += 1
-            if held >= required_remote_copies:
+            destination = self._purge_destination(node_map.get(rep.node_id), backends)
+            if destination is None:
+                continue
+            held.add(destination)
+            if len(held) >= required_remote_copies:
                 return True
         return False
+
+    def _record_local_eviction(self, model, node_id, checksum, **key):
+        """Keep a non-source row so the missing-row healer respects this purge."""
+        if node_id is None:
+            return
+        replica = model.query.filter_by(node_id=node_id, **key).with_for_update().first()
+        if replica is None:
+            replica = model(node_id=node_id, **key)
+            db.session.add(replica)
+        if replica.status == 'syncing':
+            raise RuntimeError('local repair in progress')
+        replica.status = 'evicted'
+        replica.checksum = checksum
+        replica.checksum_verified = None
+        replica.verified_at = None
+        replica.last_error = None
+        replica.error_count = 0
+        if model is NoteReplica:
+            replica.target_version = db.session.get(Note, key['note_id']).content_version
+            replica.synced_version = None
+        else:
+            replica.size_bytes = None
 
     def _purge_local_payload_snapshot(self, local_backend, category, item_id):
         """Hash one stable inode and return (size, checksum, stat signature)."""
@@ -575,7 +624,7 @@ class _StorageManagerNodeAdmin:
                 if generation_changed:
                     print(f'[STORAGE] Skipping local purge for file {filename}: payload generation changed after remote verification')
                     counts['skipped_files'] += 1
-                elif not self._purge_remotes_still_held(required_remote_copies, remote_synced_query, authoritative_checksum):
+                elif not self._purge_remotes_still_held(required_remote_copies, remote_synced_query, authoritative_checksum, verified_remote):
                     # AUDIT FIX (finding 5): the remote verification above ran
                     # BEFORE this lock; a node removal/drain that landed in the
                     # window deleted those replica rows. Re-checked fresh under
@@ -585,17 +634,12 @@ class _StorageManagerNodeAdmin:
                           f'remote verification (node removal/drain race)')
                     counts['skipped_files'] += 1
                 else:
-                    # Row first, then the unlink: a failed commit must not leave
-                    # a 'synced' local row for a deleted payload. A failed unlink
-                    # leaves an untracked local copy that the next purge (which
-                    # walks File rows and checks the disk) retries.
-                    if local_node_id:
-                        local_replica = FileReplica.query.filter_by(file_id=fid, node_id=local_node_id).first()
-                        if local_replica:
-                            db.session.delete(local_replica)
+                    # Commit the marker before unlinking: a failed commit leaves
+                    # the local bytes intact and a failed unlink can be retried.
+                    self._record_local_eviction(FileReplica, local_node_id, authoritative_checksum, file_id=fid)
                     db.session.commit()
                     if not local_backend.delete('files', filename):
-                        print(f'[WARNING] [STORAGE] Local purge of files/{filename} failed after its replica row was removed; the next purge retries it')
+                        print(f'[WARNING] [STORAGE] Local purge of files/{filename} failed after recording eviction; the next purge retries it')
                         counts['skipped_files'] += 1
                     else:
                         counts['purged_files'] += 1
@@ -674,7 +718,7 @@ class _StorageManagerNodeAdmin:
                 if generation_changed:
                     print(f'[STORAGE] Skipping local purge for note {note_id}: content generation changed after remote verification')
                     counts['skipped_notes'] += 1
-                elif not self._purge_remotes_still_held(required_remote_copies, remote_synced_query, expected_checksum):
+                elif not self._purge_remotes_still_held(required_remote_copies, remote_synced_query, expected_checksum, verified_remote):
                     # AUDIT FIX (finding 5): same window as the file loop —
                     # re-verify remote redundancy fresh, under the lock.
                     print(f'[STORAGE] Skipping local purge for note {note_id}: '
@@ -685,13 +729,10 @@ class _StorageManagerNodeAdmin:
                     if fresh_note.size is None or int(fresh_note.size) != final_size:
                         fresh_note.size = final_size
                     # Row first, then the unlink (see the file purge).
-                    if local_node_id:
-                        local_replica = NoteReplica.query.filter_by(note_id=note_id, node_id=local_node_id).first()
-                        if local_replica:
-                            db.session.delete(local_replica)
+                    self._record_local_eviction(NoteReplica, local_node_id, expected_checksum, note_id=note_id)
                     db.session.commit()
                     if not local_backend.delete('notes', note_id):
-                        print(f'[WARNING] [STORAGE] Local purge of notes/{note_id} failed after its replica row was removed; the next purge retries it')
+                        print(f'[WARNING] [STORAGE] Local purge of notes/{note_id} failed after recording eviction; the next purge retries it')
                         counts['skipped_notes'] += 1
                     else:
                         counts['purged_notes'] += 1
@@ -781,7 +822,7 @@ class _StorageManagerNodeAdmin:
                 if generation_changed:
                     print(f'[STORAGE] Skipping local purge for thumbnail {thumb_id}: generation changed after remote verification')
                     counts['skipped_thumbnails'] += 1
-                elif not self._purge_remotes_still_held(required_remote_copies, remote_synced_query, authoritative_thumb_checksum):
+                elif not self._purge_remotes_still_held(required_remote_copies, remote_synced_query, authoritative_thumb_checksum, verified_remote):
                     # AUDIT FIX (finding 5): same window as the file
                     # loop — re-verify remote redundancy under the lock.
                     print(f'[STORAGE] Skipping local purge for thumbnail {thumb_id}: '
@@ -790,15 +831,11 @@ class _StorageManagerNodeAdmin:
                     counts['skipped_thumbnails'] += 1
                 else:
                     # Row first, then the unlink (see the file purge).
-                    if local_node_id:
-                        local_replica = ThumbnailReplica.query.filter_by(
-                            file_id=fid, thumb_type=thumb_type, node_id=local_node_id
-                        ).first()
-                        if local_replica:
-                            db.session.delete(local_replica)
+                    self._record_local_eviction(ThumbnailReplica, local_node_id, thumb_checksum,
+                                                file_id=fid, thumb_type=thumb_type)
                     db.session.commit()
                     if not local_backend.delete('thumbnails', thumb_id):
-                        print(f'[WARNING] [STORAGE] Local purge of thumbnails/{thumb_id} failed after its replica row was removed; the next purge retries it')
+                        print(f'[WARNING] [STORAGE] Local purge of thumbnails/{thumb_id} failed after recording eviction; the next purge retries it')
                         counts['skipped_thumbnails'] += 1
                     else:
                         counts['purged_thumbnails'] += 1
@@ -869,7 +906,7 @@ class _StorageManagerNodeAdmin:
         locker commits — closing the insert-vs-demote interleaving that could
         otherwise finish with two is_primary=True rows. Returns the fresh row
         objects. (A no-op on SQLite, which is fine: single-writer tests.)"""
-        return StorageNode.query.order_by(StorageNode.id.asc()).with_for_update().all()
+        return StorageNode.query.order_by(StorageNode.id.asc()).populate_existing().with_for_update().all()
 
     def set_primary(self, node_id):
         # AUDIT FIX (finding 8): this used to be read-check + demote-all +

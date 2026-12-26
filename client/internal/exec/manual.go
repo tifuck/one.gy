@@ -50,14 +50,13 @@ type Manual struct {
 
 	mu     sync.Mutex
 	active map[string]*manualUpload // slot key -> the upload under way
-	held   map[string]heldUpload    // transfer id -> done, not yet acknowledged
 	names  map[string]bool          // folder + one.gy name taken by an upload under way
 	settle sync.Mutex               // one name check after a commit at a time
 }
 
 func NewManual(env *Env, stateDir string) *Manual {
 	return &Manual{x: New(env, Sync{Root: stateDir, Encryption: "e2ee", Thumbnails: true, KeepExecBit: true}),
-		active: map[string]*manualUpload{}, held: map[string]heldUpload{}, names: map[string]bool{}}
+		active: map[string]*manualUpload{}, names: map[string]bool{}}
 }
 
 // Upload starts uploading srcs as new E2EE files into folder (nil = drive
@@ -112,6 +111,11 @@ func (m *Manual) start(ctx context.Context, u *manualUpload, size int64) string 
 			m.mu.Lock()
 			m.inactive(u)
 			delete(m.names, u.reserved)
+			if u.hold && err != nil {
+				t.pool.mu.Lock()
+				t.pending = &heldUpload{}
+				t.pool.mu.Unlock()
+			}
 			m.mu.Unlock()
 			t.Finish(err)
 			close(u.ended)
@@ -146,7 +150,9 @@ func (m *Manual) done(u *manualUpload, slot *resumable.Slot) {
 	m.inactive(u) // from here on the same file is a new upload
 	hold := u.hold
 	if hold {
-		m.held[u.t.ID()] = heldUpload{key: u.slotKey(slot.Rec.Owner), uploadID: slot.Rec.UploadID}
+		u.t.pool.mu.Lock()
+		u.t.pending = &heldUpload{key: u.slotKey(slot.Rec.Owner), uploadID: slot.Rec.UploadID}
+		u.t.pool.mu.Unlock()
 	}
 	m.mu.Unlock()
 	if !hold && !u.t.stopping() {
@@ -156,12 +162,15 @@ func (m *Manual) done(u *manualUpload, slot *resumable.Slot) {
 
 // Ack: the caller has seen the results of these finished transfers.
 func (m *Manual) Ack(ids []string) {
+	p := m.x.env.Pool
 	for _, id := range ids {
-		m.mu.Lock()
-		h, ok := m.held[id]
-		delete(m.held, id)
-		m.mu.Unlock()
-		if !ok {
+		var h *heldUpload
+		p.mu.Lock()
+		if t := p.all[id]; t != nil && !t.finished.IsZero() {
+			h, t.pending = t.pending, nil
+		}
+		p.mu.Unlock()
+		if h == nil || h.uploadID == "" {
 			continue
 		}
 		if s, err := resumable.Open(m.x.s.Root, slotKind, h.key...); err == nil { // else someone asks for it again

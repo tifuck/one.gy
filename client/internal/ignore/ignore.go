@@ -252,7 +252,8 @@ func ancestors(rel string) []string {
 // scanner walks top-down and skips excluded folders).
 func (s *Set) Match(rel string, kind localfs.Kind, size int64) Result {
 	name := path.Base(rel)
-	if localfs.Key(rel, s.CaseSensitive) == ".onegy" || s.hidden[rel] {
+	if localfs.Key(rel, s.CaseSensitive) == ".onegy" || s.hidden[rel] ||
+		strings.HasPrefix(localfs.Key(name, s.CaseSensitive), ".onegy-download-") {
 		return Excluded
 	}
 	parent := path.Dir(rel)

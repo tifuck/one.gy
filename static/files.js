@@ -1481,10 +1481,13 @@
   // One file at a time: several location.href changes in one tick kept only
   // the last download, and E2EE files were all fetched + decrypted in parallel.
   async function downloadMany (items) {
-    var files = items.filter(function (s) { return !s.isFolder })
-    for (var i = 0; i < files.length; i++) {
+    if (items.some(function (s) { return s.isFolder })) {
+      toast('Folder downloads are not supported. Select files only', 'error')
+      return
+    }
+    for (var i = 0; i < items.length; i++) {
       if (i) await new Promise(function (resolve) { setTimeout(resolve, 400) })
-      await download(files[i].item)
+      await download(items[i].item)
     }
   }
 
@@ -2050,10 +2053,16 @@
         if (e.loaded === e.total) job.bodySent = true
       }
       xhr.onload = function () {
-        if (xhr.status === 200) {
+        if (xhr.status >= 200 && xhr.status < 300) {
           var result = null
           try { result = JSON.parse(xhr.responseText) } catch (e) {}
-          resolve(result); return
+          if (OneGyUpload.validResult(result)) resolve(result)
+          else {
+            var invalid = new Error('INVALID UPLOAD RESPONSE')
+            invalid.retryable = true
+            reject(invalid)
+          }
+          return
         }
         var msg = 'UPLOAD FAILED (HTTP ' + xhr.status + ')'
         try { var d = JSON.parse(xhr.responseText); if (d && d.error) msg = String(d.error) } catch (e) {}
@@ -2396,7 +2405,7 @@
           if (!keyInfo.encrypted_file_key) { errs[i] = 'FILE ' + fileId + ' KEY NOT FOUND'; return }
           var fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(keyInfo.encrypted_file_key, keyInfo.file_key_nonce, masterKey)
           var linkData = await OneGyCrypto.wrapFileKeyForLink(fileKey, linkKey)
-          wraps[String(fileId)] = { encrypted_file_key: linkData.encryptedFileKey, file_key_nonce: linkData.nonce }
+          wraps[String(fileId)] = { expected_encrypted_file_key: keyInfo.encrypted_file_key, folder_link_share_token: resourceType === 'folder' ? resourceId : null, encrypted_file_key: linkData.encryptedFileKey, file_key_nonce: linkData.nonce }
         } catch (e) { errs[i] = 'FILE ' + fileId + ' LINK KEY FAILED' }
       })
       // The wrapped keys go up LINK_KEY_BATCH per request.
@@ -2430,7 +2439,7 @@
         try {
           var nameKey = await OneGyCrypto.unwrapFolderNameKey(fo.encrypted_name_key, fo.name_key_nonce, masterKey)
           var wrapped = await OneGyCrypto.wrapFolderNameKeyForLink(nameKey, linkKey)
-          items[i] = { folder_id: Number(fo.id), encrypted_name_key: wrapped.encryptedNameKey, nonce: wrapped.nonce }
+          items[i] = { folder_id: Number(fo.id), expected_encrypted_name_key: fo.encrypted_name_key, folder_link_share_token: shareToken, encrypted_name_key: wrapped.encryptedNameKey, nonce: wrapped.nonce }
         } catch (e) { errs[i] = 'FOLDER ' + fo.id + ' NAME LINK KEY FAILED' }
       })
       // The wrapped keys go up NAME_LINK_KEY_BATCH per request.

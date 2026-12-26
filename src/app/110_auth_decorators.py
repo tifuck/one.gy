@@ -560,7 +560,7 @@ def api_permission_required(*perms):
 DEVICE_TOKEN_PREFIX = 'dev_'
 # Devices get every API permission except key management.
 DEVICE_PERMISSIONS = frozenset({'read', 'download', 'write', 'delete', 'restore'})
-MIN_DESKTOP_CLIENT_VERSION = '0.1.0'
+MIN_DESKTOP_CLIENT_VERSION = '0.10.1'
 
 
 def _generate_device_token():

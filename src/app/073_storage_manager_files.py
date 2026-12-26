@@ -7,6 +7,23 @@ def _in_chunks(values, size=_STAGE_DELETE_IN_CHUNK):
     return [values[i:i + size] for i in range(0, len(values), size)]
 
 
+def _committed_payload_row(file_id):
+    """Current read after rollback, independent of any expired ORM instance or
+    pre-commit snapshot. A locking read waits out an in-flight COMMIT."""
+    with db.engine.connect() as conn:
+        return conn.execute(db.select(File.filename, File.payload_checksum).where(
+            File.id == file_id).with_for_update()).first()
+
+
+def _payload_confirmed_unowned(file_id):
+    """Only a confirmed rollback permits removing a newly published UUID."""
+    try:
+        return _committed_payload_row(file_id) is None
+    except Exception as e:
+        print(f'[ERROR] [STORAGE] Cannot confirm rollback for {file_id}; preserving payload: {e}')
+        return False
+
+
 class _StorageManagerFiles:
 
     def _require_local_backend(self):
@@ -67,14 +84,33 @@ class _StorageManagerFiles:
         replace the original, or rollback_staged_file() to discard the staged copy.
         This prevents data loss if the DB commit fails after a destructive overwrite."""
         staged_filename = filename + '.new'
-        self._require_local_backend()
-        self._local_backend.put_move('files', staged_filename, source_path)
+        # All callers hold the file rewrite lock. A previous writer may have
+        # committed but failed to swap, even without a .committed marker.
+        stages = db.session.info.setdefault('file_stages', {})
+        stages.pop(filename, None)
+        backend = self._require_local_backend()
+        staged_path = backend.get_path('files', staged_filename)
+        for suffix in ('.new', '.committed', '.meta'):
+            try:
+                os.lstat(backend.get_path('files', filename + suffix))
+            except FileNotFoundError:
+                continue
+            raise FileExistsError(f'File {filename} has a pending rewrite; recovery required')
+        try:
+            backend.put_move('files', staged_filename, source_path)
+        finally:
+            # Even put_move can fail after rename (directory fsync).
+            try:
+                stages[filename] = os.lstat(staged_path)
+            except FileNotFoundError:
+                pass
 
     def mark_staged_file_committed(self, filename):
         """Write a .committed marker to indicate the DB commit succeeded for a staged file.
         Call this AFTER db.session.commit() succeeds but BEFORE finalize_staged_file().
         Startup recovery uses this marker to distinguish 'commit succeeded, finalize needed'
         from 'commit failed, discard the .new file'."""
+        db.session.info.get('file_stages', {}).pop(filename, None)
         self._require_local_backend()
         marker_path = self._local_backend.get_path('files', filename + '.committed')
         try:
@@ -150,28 +186,37 @@ class _StorageManagerFiles:
             pass
 
     def rollback_staged_file(self, filename):
-        """Discard the staged .new copy (e.g. on DB commit failure).
-        The original file remains untouched."""
-        self._require_local_backend()
-        staged_path = self._local_backend.get_path('files', filename + '.new')
+        """Abort this writer's transaction. True only for a confirmed discard.
+        A COMMIT error may mean the acknowledgement, not the write, was lost."""
+        owned = db.session.info.get('file_stages', {}).pop(filename, None)
+        if owned is None:
+            return False
         try:
-            if os.path.exists(staged_path):
-                os.remove(staged_path)
-        except OSError as e:
-            print(f'[STORAGE] Failed to remove staged file {staged_path}: {e}')
-        # Clean up the .committed marker if it exists (shouldn't on rollback, but be safe)
-        marker_path = self._local_backend.get_path('files', filename + '.committed')
-        try:
-            if os.path.exists(marker_path):
-                os.remove(marker_path)
-        except OSError:
-            pass
-        meta_path = self._local_backend.get_path('files', filename + '.meta')
-        try:
-            if os.path.exists(meta_path):
+            backend = self._require_local_backend()
+            staged_path = backend.get_path('files', filename + '.new')
+            if not os.path.samestat(owned, os.lstat(staged_path)):
+                return False
+            db.session.rollback()
+            row = _committed_payload_row(filename.removesuffix('.enc'))
+            meta_path = backend.get_path('files', filename + '.meta')
+            if row is not None and row.filename == filename:
+                try:
+                    with open(meta_path) as meta:
+                        expected = json.load(meta).get('payload_checksum')
+                except FileNotFoundError:
+                    expected = _sha256_file(staged_path)
+                if not expected or row.payload_checksum == expected:
+                    print(f'[STORAGE] Preserving potentially committed stage for {filename} for recovery')
+                    return False
+            os.remove(staged_path)
+            try:
                 os.remove(meta_path)
-        except OSError:
-            pass
+            except FileNotFoundError:
+                pass
+            return True
+        except Exception as e:
+            print(f'[ERROR] [STORAGE] Could not safely roll back staged file {filename}: {e}')
+            return False
 
     def store_file_data(self, filename, data):
         """Store file from in-memory data (atomic write).

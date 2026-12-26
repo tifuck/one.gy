@@ -917,17 +917,23 @@ class _StorageManagerReplication:
     # (e.g. if a remote node is extremely slow but not fully stalled).
     _CYCLE_TIMEOUT = 900  # 15 minutes
 
+    def _replication_generation(self, category, item_id):
+        """A missing row is distinct from a legacy generation with a NULL checksum."""
+        if category == 'files':
+            return db.session.query(File.payload_checksum, File.content_version,
+                                    File.disk_size.label('size_bytes')).filter_by(id=item_id).first()
+        if category == 'notes':
+            return db.session.query(Note.content_checksum, Note.content_version,
+                                    Note.size.label('size_bytes')).filter_by(id=item_id).first()
+        base, _, ext = item_id.rpartition('.')
+        col = File.thumbnail_e2e_checksum if ext == 'e2e' else File.thumbnail_checksum
+        return db.session.query(col, File.content_version, File.has_thumbnail,
+                                File.is_e2e_encrypted).filter_by(id=base).first()
+
     def _fresh_authority_checksum(self, category, item_id):
         """Current DB-authoritative checksum, read in a fresh transaction."""
         db.session.rollback()
-        if category == 'files':
-            row = db.session.query(File.payload_checksum).filter_by(id=item_id).first()
-        elif category == 'notes':
-            row = db.session.query(Note.content_checksum).filter_by(id=item_id).first()
-        else:
-            base, _, ext = item_id.rpartition('.')
-            col = File.thumbnail_e2e_checksum if ext == 'e2e' else File.thumbnail_checksum
-            row = db.session.query(col).filter_by(id=base).first()
+        row = self._replication_generation(category, item_id)
         return row[0] if row else None
 
     def _acquire_object_rewrite_lock(self, category, item_id):
@@ -1029,7 +1035,7 @@ class _StorageManagerReplication:
             _expected = self._replication_expectations(category, item_id, expected_version, expected_checksum, result)
             if _expected is None:
                 return result
-            expected_version, expected_checksum = _expected
+            expected_version, expected_checksum, generation = _expected
 
             remote_target = target_node_id != _local_node_id and not isinstance(target_backend, _LocalBackend)
             # Checked before any hashing or download, and again right before each put.
@@ -1242,7 +1248,7 @@ class _StorageManagerReplication:
                     else:
                         # Download from remote source (with hash verification on the download)
                         _source_get(source_backend, tmp_path)
-                        if verify_checksum or _always_checksum or expected_checksum:
+                        if verify_checksum or _always_checksum or expected_checksum or target_node_id == _local_node_id:
                             source_checksum = self._sha256_file(tmp_path)
                         if expected_checksum and source_checksum != expected_checksum:
                             source_replica.status = 'error'
@@ -1255,10 +1261,18 @@ class _StorageManagerReplication:
                             # Never let a repair overwrite a concurrent local rewrite.
                             _rw_lock = self._acquire_object_rewrite_lock(category, item_id)
                             try:
-                                if expected_checksum and self._fresh_authority_checksum(category, item_id) != expected_checksum:
+                                db.session.rollback()
+                                if self._replication_generation(category, item_id) != generation:
                                     result['status'] = 'stale'
-                                    result['error'] = f'{category.upper()} CHECKSUM ADVANCED DURING REPLICATION: {item_id}'
+                                    result['error'] = f'{category.upper()} GENERATION ADVANCED DURING REPLICATION: {item_id}'
                                     return result
+                                expected_size = getattr(generation, 'size_bytes', None)
+                                if expected_size is None:
+                                    expected_size = getattr(source_replica, 'size_bytes', None)
+                                if expected_size is not None and os.path.getsize(tmp_path) != expected_size:
+                                    raise IOError(f'REPAIR SIZE MISMATCH: {category}/{item_id}')
+                                if not expected_checksum and source_replica.checksum and source_checksum != source_replica.checksum:
+                                    raise IOError(f'REPAIR CHECKSUM MISMATCH: {category}/{item_id}')
                                 _verified = _target_put(tmp_path)
                             finally:
                                 self._release_object_rewrite_lock(category, _rw_lock)
@@ -1314,58 +1328,29 @@ class _StorageManagerReplication:
             return result
 
     def _replication_expectations(self, category, item_id, expected_version, expected_checksum, result):
-        """Resolve the expected version/checksum from the DB authority (recorded in result).
-        Returns (expected_version, expected_checksum), or None when result is final (deleted/stale)."""
-        note_obj = None
-        file_obj = None
-        if category == 'files':
-            file_obj = db.session.get(File, item_id)
-            if not file_obj:
-                result['status'] = 'deleted'
-                result['error'] = f'RESOURCE DELETED DURING REPLICATION: {category}/{item_id}'
-                return None
-            if expected_checksum is None:
-                expected_checksum = file_obj.payload_checksum
-                result['expected_checksum'] = expected_checksum
+        """Resolve and retain the exact pre-transfer generation, including absent checksums."""
+        generation = self._replication_generation(category, item_id)
+        if generation is None:
+            result['status'] = 'deleted'
+            result['error'] = f'RESOURCE DELETED DURING REPLICATION: {category}/{item_id}'
+            return None
+        current_checksum, current_version = generation[:2]
+        if expected_checksum is None:
+            expected_checksum = current_checksum
+            result['expected_checksum'] = expected_checksum
+        elif expected_checksum != current_checksum:
+            result['status'] = 'stale'
+            result['error'] = f'{category.upper()} CHECKSUM ADVANCED DURING REPLICATION: {item_id}'
+            return None
         if category == 'notes':
-            note_obj = db.session.get(Note, item_id)
-            if not note_obj:
-                result['status'] = 'deleted'
-                result['error'] = f'RESOURCE DELETED DURING REPLICATION: {category}/{item_id}'
-                return None
-            current_version = int(note_obj.content_version or 1)
-            current_checksum = note_obj.content_checksum
             if expected_version is None:
                 expected_version = current_version
                 result['expected_version'] = expected_version
-            if expected_checksum is None:
-                expected_checksum = current_checksum
-                result['expected_checksum'] = expected_checksum
             if current_version != int(expected_version or 0):
                 result['status'] = 'stale'
                 result['error'] = f'NOTE VERSION ADVANCED DURING REPLICATION: expected v{expected_version}, now v{current_version}'
                 return None
-            if current_checksum and expected_checksum and current_checksum != expected_checksum:
-                result['status'] = 'stale'
-                result['error'] = f'NOTE CHECKSUM ADVANCED DURING REPLICATION: {item_id}'
-                return None
-        if category == 'thumbnails' and expected_checksum is None:
-            # AUDIT FIX (finding 4): thumbnails replicated from the local
-            # source never consulted the DB authority
-            # (File.thumbnail_checksum / thumbnail_e2e_checksum), so a
-            # corrupt local thumbnail was copied to every node as if it
-            # were good. Resolve the authoritative checksum for this
-            # variant so the local-source path below can compare it.
-            _thumb_base = item_id.rsplit('.', 1)[0] if '.' in item_id else item_id
-            _thumb_ext = item_id.rsplit('.', 1)[1] if '.' in item_id else ''
-            _trow = db.session.get(File, _thumb_base)
-            if _trow is not None:
-                expected_checksum = (
-                    _trow.thumbnail_e2e_checksum if _thumb_ext == 'e2e'
-                    else _trow.thumbnail_checksum
-                )
-                result['expected_checksum'] = expected_checksum
-        return expected_version, expected_checksum
+        return expected_version, expected_checksum, generation
 
     def _replication_sources_query(self, category, item_id, expected_version, expected_checksum):
         """Synced replicas that may serve as a replication source for this item."""

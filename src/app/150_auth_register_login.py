@@ -15,6 +15,7 @@ def create_welcome_folder(user):
     if not get_setting('welcome_folder_enabled'):
         return
     
+    username = user.username
     written_ids = []  # payloads (and thumbnails) on disk that no committed row owns yet
     try:
         import tempfile as _wf_tempfile
@@ -137,12 +138,12 @@ def create_welcome_folder(user):
             _schedule_thumbnail_bg(file_record.id, log_prefix='AUTH')
         
     except Exception as e:
-        print(f'[AUTH] Failed to create welcome folder for user {user.username}: {e}')
+        print(f'[AUTH] Failed to create welcome folder for user {username}: {e}')
         try:
             db.session.rollback()
         except Exception:
             pass
-        _discard_welcome_payloads(written_ids)
+        _discard_welcome_payloads([fid for fid in written_ids if _payload_confirmed_unowned(fid)])
 
 
 def _discard_welcome_payloads(file_ids):

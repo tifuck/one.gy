@@ -267,7 +267,7 @@ func (s *scanner) hash(rel string, e *Entry, in localfs.Info) error {
 	s.files++
 	s.progress()
 	same := func(c *state.LocalCacheRow) bool {
-		return c != nil && c.Size == e.Size && c.MtimeNs == e.MtimeNs && c.CtimeNs == e.CtimeNs &&
+		return c != nil && e.CtimeNs != 0 && c.Size == e.Size && c.MtimeNs == e.MtimeNs && c.CtimeNs == e.CtimeNs &&
 			c.LocalFID == string(e.ID) && c.PlainSHA256 != "" && !racy(c)
 	}
 	if c := s.cache[rel]; same(c) {

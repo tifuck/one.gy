@@ -222,6 +222,31 @@ def _lock_live_folder_for_placement(folder_id, user_id):
     ).populate_existing().with_for_update().first()
 
 
+def _lock_upload_destination(folder_id, user_id, is_e2e):
+    """Check the whole policy boundary using current reads, not the admission snapshot."""
+    if folder_id is None:
+        return True
+    _sync_lock_user_row(user_id)
+    seen = set()
+    current_id = folder_id
+    while current_id is not None:
+        if current_id in seen or len(seen) >= _MAX_FOLDER_WALK_STEPS:
+            return False
+        seen.add(current_id)
+        folder = _lock_live_folder_for_placement(current_id, user_id)
+        if not folder:
+            return False
+        if folder.is_backup:
+            device_id = _backup_writer_device_id()
+            if device_id is None or folder.backup_device_id != device_id:
+                return False
+        if (not is_e2e and folder.is_e2e and (folder.encrypted_name or folder.encrypted_name_key)
+                and (folder.id == folder_id or folder.is_browsable)):
+            return False
+        current_id = folder.parent_id
+    return True
+
+
 def _lock_live_notebook_for_placement(notebook_id, user_id):
     if notebook_id is None:
         return True

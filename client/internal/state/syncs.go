@@ -81,6 +81,27 @@ func (s *DB) PutSync(ctx context.Context, r *SyncRow) error {
 	return err
 }
 
+// The runner and IPC control operations work from independent snapshots. Each
+// updates only its own columns; none may recreate a removed sync.
+func (s *DB) SetSyncStatus(ctx context.Context, id, status, syncedAt string) (bool, error) {
+	result, err := s.ExecContext(ctx, `UPDATE sync SET state = ?, last_synced_at = coalesce(nullif(?, ''), last_synced_at) WHERE id = ?`, status, syncedAt, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n != 0, err
+}
+
+func (s *DB) SetSyncPaused(ctx context.Context, id string, paused bool) error {
+	_, err := s.ExecContext(ctx, `UPDATE sync SET paused = ?, state = CASE WHEN ? THEN 'paused' ELSE 'scanning' END WHERE id = ?`, paused, paused, id)
+	return err
+}
+
+func (s *DB) SetSyncConfig(ctx context.Context, r *SyncRow) error {
+	_, err := s.ExecContext(ctx, `UPDATE sync SET name = ?, type = ?, config_json = ? WHERE id = ?`, r.Name, r.Type, r.Config, r.ID)
+	return err
+}
+
 // DeleteSync removes a sync and (by cascade) its journal, issues and base state.
 func (s *DB) DeleteSync(ctx context.Context, id string) error {
 	_, err := s.ExecContext(ctx, `DELETE FROM sync WHERE id = ?`, id)

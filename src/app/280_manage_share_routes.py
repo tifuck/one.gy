@@ -128,8 +128,10 @@ def manage_post(token):
         expires = request.form.get('expires')
         if expires and expires not in ('never', '30m', '6h', '1d', '3d', '7d'):
             return jsonify({'error': 'INVALID EXPIRATION'}), 400
-        # An expiry would let cleanup delete a file of a read-only backup.
-        if expires and expires != 'never' and _backup_read_only(file.folder_id):
+        # 'never' still sets a seven-day expiry for temporary and guest files.
+        clears_expiry = (expires == 'never' and not file.is_temp_upload
+                         and 'logged_in_user_id' in session and file.registered_user_id)
+        if expires and not clears_expiry and _backup_read_only(file.folder_id):
             return _backup_read_only_error()
         # AUDIT FIX (B5): so would a download limit (deleted when reached).
         try:
@@ -169,12 +171,7 @@ def manage_post(token):
             elif expires == '7d':
                 file.expires_at = now + timedelta(days=7)
             elif expires == 'never':
-                if file.is_temp_upload:
-                    file.expires_at = now + timedelta(days=7)
-                elif 'logged_in_user_id' in session and file.registered_user_id:
-                    file.expires_at = None
-                else:
-                    file.expires_at = now + timedelta(days=7)
+                file.expires_at = None if clears_expiry else now + timedelta(days=7)
             # Temp uploads never outlive MAX_RETENTION from their upload time,
             # however often the expiry is re-extended.
             if file.is_temp_upload and file.expires_at is not None:

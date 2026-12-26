@@ -92,7 +92,8 @@ onegy upload --discard disk.img             # drop an interrupted upload
 - The state is `<state dir>/uploads/*.json` (0600), removed when the upload is
   done. It has a digest of each part, keyed with the file key. A guest record holds that link's passphrase and upload token; an
   account record only the wrapped file key. Guest files up to 64 MiB go in one
-  request and account files up to 8 MiB too: nothing to continue there.
+  request; they keep the same upload identity and sealed data on retry until the link is printed.
+  Account files up to 8 MiB also go in one request.
 - The exit status is 0 only when every file is on one.gy, 130 when stopped,
   else 1. Links and results go to stdout, progress and warnings to stderr.
 

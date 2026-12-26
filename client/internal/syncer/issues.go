@@ -40,9 +40,11 @@ type IssueView struct {
 	Detail    map[string]any `json:"detail,omitempty"`
 	CreatedAt string         `json:"created_at"`
 	Resolved  bool           `json:"resolved,omitempty"`
+	review    string
 }
 
 type issueDetail struct {
+	Review  string         `json:"review,omitempty"`
 	Message string         `json:"message"`
 	Actions []string       `json:"actions"`
 	Detail  map[string]any `json:"detail,omitempty"`
@@ -52,7 +54,7 @@ type issueDetail struct {
 func View(r *state.IssueRow) IssueView {
 	var d issueDetail
 	json.Unmarshal([]byte(r.Detail), &d)
-	v := IssueView{ID: r.ID, SyncID: r.SyncID, Kind: r.Kind, Path: r.RelPath, Message: d.Message, Actions: d.Actions, Detail: d.Detail, CreatedAt: r.CreatedAt}
+	v := IssueView{review: d.Review, ID: r.ID, SyncID: r.SyncID, Kind: r.Kind, Path: r.RelPath, Message: d.Message, Actions: d.Actions, Detail: d.Detail, CreatedAt: r.CreatedAt}
 	if v.Actions == nil {
 		v.Actions = []string{}
 	}
@@ -104,12 +106,20 @@ func (r *Runner) syncIssues(ctx context.Context, list []reconcile.Issue) {
 			continue
 		}
 		seen[k] = true
-		b, _ := json.Marshal(issueDetail{Message: is.Message, Actions: is.Actions, Detail: is.Detail})
+		b, _ := json.Marshal(issueDetail{Review: is.Review, Message: is.Message, Actions: is.Actions, Detail: is.Detail})
 		if o := have[k]; o != nil {
-			if o.Detail != string(b) {
-				db.UpdateIssueDetail(ctx, o.ID, string(b))
+			old := View(o)
+			if old.review == is.Review {
+				if o.Detail != string(b) {
+					db.UpdateIssueDetail(ctx, o.ID, string(b))
+				}
+				continue
 			}
-			continue
+			// A UI still showing the old question must not approve its replacement.
+			if db.ResolveIssue(ctx, o.ID) != nil {
+				continue
+			}
+			r.announce(old, true)
 		}
 		row := &state.IssueRow{SyncID: r.ID, Kind: is.Kind, RelPath: is.Path, Detail: string(b)}
 		if db.AddIssue(ctx, row) == nil {
@@ -132,7 +142,7 @@ func (r *Runner) fileIssue(ctx context.Context, is reconcile.Issue) {
 	if err != nil {
 		return
 	}
-	b, _ := json.Marshal(issueDetail{Message: is.Message, Actions: is.Actions, Detail: is.Detail})
+	b, _ := json.Marshal(issueDetail{Review: is.Review, Message: is.Message, Actions: is.Actions, Detail: is.Detail})
 	for _, o := range open {
 		if issueKey(o.Kind, o.RelPath, View(o).Detail) == issueKey(is.Kind, is.Path, is.Detail) {
 			if o.Detail != string(b) {
@@ -258,7 +268,7 @@ func (r *Runner) Resolve(ctx context.Context, row *state.IssueRow, act, name str
 		}
 	case act == "keep_both" || act == "keep_remote" || act == "keep_local":
 		r.mu.Lock()
-		r.actions = append(r.actions, action{kind: v.Kind, path: v.Path, verb: act,
+		r.actions = append(r.actions, action{review: v.review, path: v.Path, verb: act,
 			downgrade: act == "keep_remote" && v.Kind == "integrity" && v.Message == reconcile.DowngradeMessage})
 		r.mu.Unlock()
 		r.dropSticky(v.Path)
@@ -381,6 +391,9 @@ func (r *Runner) applyActions(ctx context.Context, x *exec.Executor, in *reconci
 	for _, a := range acts {
 		e := in.Local.Entries[a.path]
 		n := remote[a.path]
+		if a.review == "" || a.review != reconcile.ReviewKey(e, n, base[a.path]) || in.Local.IsStalled(a.path) {
+			continue // missing or changed evidence: let the next plan ask again
+		}
 		var op reconcile.Op
 		switch {
 		case a.verb == "keep_both" && e != nil:

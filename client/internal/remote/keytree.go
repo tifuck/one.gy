@@ -183,6 +183,7 @@ func (t *Tree) WrapNew(ctx context.Context, n *api.Node, key []byte) *api.Node {
 	if n.Type == "folder" {
 		id, _ := strconv.ParseInt(n.IDString(), 10, 64)
 		item, ferr := folderKeys(id, under, pk, n.TreeKeyWrap, nil, key)
+		item.IfSeq = n.Seq
 		if ferr != nil {
 			return n
 		}
@@ -195,7 +196,7 @@ func (t *Tree) WrapNew(ctx context.Context, n *api.Node, key []byte) *api.Node {
 		if werr != nil {
 			return n
 		}
-		res, err = c.SetTreeKeys(ctx, nil, []api.TreeFileKeys{{ID: n.IDString(), Wrap: w, Nonce: nonce, Folder: under}})
+		res, err = c.SetTreeKeys(ctx, nil, []api.TreeFileKeys{{ID: n.IDString(), IfSeq: n.Seq, Wrap: w, Nonce: nonce, Folder: under}})
 		if err == nil && len(res.Files) == 1 {
 			return &res.Files[0]
 		}
@@ -326,7 +327,7 @@ func (t *Tree) Backfill(ctx context.Context, roots []*int64) (n int, err error) 
 		if err != nil {
 			return stored, err
 		}
-		fl = append(fl, api.TreeFileKeys{ID: f.ID, Wrap: w, Nonce: nonce, Folder: under})
+		fl = append(fl, api.TreeFileKeys{ID: f.ID, IfSeq: f.Seq, Wrap: w, Nonce: nonce, Folder: under})
 	}
 	return stored, send(nil, fl)
 }
@@ -357,7 +358,7 @@ func (t *Tree) folderFix(ctx context.Context, id int64, n *state.RemoteNode) (ap
 		return api.TreeFolderKeys{}, false, nil
 	}
 	if current {
-		item := api.TreeFolderKeys{ID: id}
+		item := api.TreeFolderKeys{ID: id, IfSeq: n.Seq}
 		item.NameWrap, item.NameNonce, err = wrapB64(nameKey, fk)
 		return item, true, err
 	}
@@ -365,6 +366,7 @@ func (t *Tree) folderFix(ctx context.Context, id int64, n *state.RemoteNode) (ap
 		fk = nil // unreachable: start a new folder key; its children follow
 	}
 	item, err := folderKeys(id, under, pk, n.TreeWrap, fk, nameKey)
+	item.IfSeq = n.Seq
 	return item, true, err
 }
 

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,6 +45,8 @@ type Watcher struct {
 	root       string
 	opts       Options
 	raw        chan raw
+	overflowed atomic.Bool
+	limited    atomic.Bool
 	done       chan struct{}
 	once       sync.Once
 	stopNative func()
@@ -92,9 +95,15 @@ func (w *Watcher) send(r raw) {
 	select {
 	case w.raw <- r:
 	default:
+		// The queue can still be full when we try to send the rescan itself.
+		// Carry loss to the next batch even if both sends fail.
+		if r.limit {
+			w.limited.Store(true)
+		}
+		w.overflowed.Store(true)
 		select {
 		case w.raw <- raw{rescan: true}:
-		default: // queue already full; the Rescan below the flood will cover it
+		default:
 		}
 	}
 }
@@ -146,7 +155,8 @@ func (w *Watcher) loop(c chan<- Hints) {
 			}
 		case <-timer:
 			timer = nil
-			if pend.Rescan || len(paths) > maxPaths {
+			pend.WatchLimit = w.limited.Swap(false) || pend.WatchLimit
+			if w.overflowed.Swap(false) || pend.WatchLimit || pend.Rescan || len(paths) > maxPaths {
 				pend.Rescan, paths = true, map[string]bool{}
 			}
 			for p := range paths {

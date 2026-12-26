@@ -155,7 +155,7 @@
       let secret
       try {
         secret = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: row.iv }, key, row.sealed)))
-      } catch (e) { await dropRecord(row.id); continue }
+      } catch (e) { continue }   // A temporary read failure must not lose the only link secret.
       // Another account's: not shown here. One started signed out needs no sign-in.
       if (secret.owner && secret.owner !== ownerOf(document)) continue
       try {
@@ -241,6 +241,15 @@
   }
   function networkError () { return fail('network', 'Connection lost', { transient: true }) }
 
+  // Both /upload and a committed session return the same file payload.
+  function validResult (result) {
+    const present = function (v) { return typeof v === 'string' && v.trim().length > 0 }
+    return !!result && !result.error && result.success !== false && present(result.file_id) &&
+      present(result.management_token) && present(result.download_url) &&
+      /^(?:https?:\/\/[^/\s]+)?\/(?:f|s)\/[^\s#]+$/.test(result.download_url) &&
+      (!result.needs_link_key || present(result.ancestor_share_token))
+  }
+
   async function request (method, url, token, body, signal, csrf) {
     const headers = { 'X-Requested-With': 'XMLHttpRequest', 'X-Upload-Token': token }
     if (body) headers['Content-Type'] = 'application/json'
@@ -257,8 +266,14 @@
         text = await r.text()
       } catch (e) { throw networkError() }
       if (!r.ok) throw errorFrom(r.status, text, r.headers.get('Retry-After'))
-      if (r.status === 204) return null
-      try { return JSON.parse(text) } catch (e) { throw networkError() }
+      if (method === 'DELETE') return null
+      let data
+      try { data = JSON.parse(text) } catch (e) { throw networkError() }
+      if (!data || typeof data.session_id !== 'string' || !data.session_id ||
+          (url === '/upload/sessions' ? data.upload_id !== body.upload_id : data.session_id !== url.split('/')[3]) ||
+          !['open', 'finalizing', 'committed', 'failed'].includes(data.state) ||
+          (data.state === 'committed' && !validResult(data.result))) throw networkError()
+      return data
     } finally {
       clearTimeout(timer)
       if (signal) signal.removeEventListener('abort', stop)
@@ -395,6 +410,11 @@
     }
 
     // ---- Session ----
+    // A Files upload has its key wrapped for the account. A quick share has
+    // no other way to recover its secret after an ambiguous commit.
+    function requireGuestRecord () {
+      if (job.rec.secret.passphrase) throw fail('storage', 'This browser could not save the upload secret. Check site storage and try again')
+    }
     async function prepare (noRecord) {
       const src = o.source
       const id = Array.from(OneGyCrypto.randomBytes(32), function (b) { return b.toString(16).padStart(2, '0') }).join('')
@@ -430,6 +450,7 @@
       use({ id: id, temp: !!o.temp, size: job.size, secret: secret, fileKey: fileKey })
       if (noRecord) return
       try { await saveRecord(job.rec); job.saved = true } catch (e) {
+        requireGuestRecord()
         console.warn('[UPLOAD] This upload cannot be resumed after the page closes:', e.message)
       }
     }
@@ -449,7 +470,7 @@
         there = await inDb(['uploads'], 'readonly', function (up) { return up.count(id) })
         keys = await inDb(['parts'], 'readonly', function (p) { return p.getAllKeys(partRange(id)) })
         values = await inDb(['parts'], 'readonly', function (p) { return p.getAll(partRange(id)) })
-      } catch (e) {}
+      } catch (e) { requireGuestRecord() }
       if (!there || !values || keys.length !== values.length) throw fail('changed', 'This upload can no longer be checked against the file')
       job.saved = true
       keys.forEach(function (k, i) { job.bound.set(k[1], values[i]) })
@@ -502,6 +523,7 @@
     // Goes on without a record. One that cannot be removed would be missing a
     // part's binding, so then this upload ends and a new one starts.
     function stopSaving () {
+      requireGuestRecord()
       if (!job.unsaving) {
         job.unsaving = dropRecord(job.rec.id).then(function (gone) {
           if (!gone) throw fail('unsaved', 'This browser could not store the state of the upload')
@@ -527,7 +549,7 @@
       const mac = await crypto.subtle.sign('HMAC', job.bindKey.key, new TextEncoder().encode(index + ':' + part.sha256))
       part.binding = OneGyCrypto.toBase64(mac)
       const known = job.bound.get(index)
-      if (known && known !== part.binding) throw fail('changed', 'The file changed since this upload started')
+      if (job.bound.has(index) && known !== part.binding) throw fail('changed', 'The file changed since this upload started')
       return part
     }
 
@@ -560,7 +582,11 @@
 
     // Everything handled before must still be in the file. Reads only.
     async function verifySource () {
-      if (!job.rec.secret.bind || Array.from(job.got).some(function (i) { return !job.bound.has(i) })) {
+      // Committed sessions no longer list received parts. All of them must be bound.
+      if (job.rec.size !== job.size || !job.rec.secret.bind ||
+          (job.completing && job.bound.size !== partCount(job.size)) ||
+          Array.from(job.bound.keys()).some(function (i) { return !Number.isInteger(i) || i < 0 || i >= partCount(job.size) }) ||
+          Array.from(job.got).some(function (i) { return !job.bound.has(i) })) {
         throw fail('changed', 'This upload can no longer be checked against the file')
       }
       let checked = 0
@@ -656,7 +682,8 @@
     async function run (resumed) {
       emit('starting')
       let s = await open()
-      let verified = !resumed && !job.got.size
+      job.completing = s.state === 'committed' || s.state === 'finalizing'
+      if (o.source && (resumed || job.got.size || job.completing)) await verifySource()
       let lost = 0, refused = 0, extras = null
       for (;;) {
         check()
@@ -675,7 +702,6 @@
           for (let i = 0; i < s.chunk_count; i++) if (!job.got.has(i)) missing.push(i)
           if (missing.length) {
             if (!o.source) throw fail('need_file', 'Select the file again to continue')
-            if (!verified) { await verifySource(); verified = true }
             const before = job.got.size
             await sendMissing(missing)
             if (job.got.size > before) lost = 0
@@ -734,7 +760,9 @@
         // Refused before a session was open: there is nothing to go on with.
         const dead = DEAD.indexOf(e.code) >= 0 || !job.rec.secret.session
         e.resumable = job.saved && !dead && e.code !== 'busy_tab'
-        if (dead && e.code !== 'busy_tab') {
+        // A different selection starts fresh, but the original committed share
+        // still needs its sealed record to recover the link on the next visit.
+        if (dead && e.code !== 'busy_tab' && !(job.completing && e.code === 'changed')) {
           const sid = job.rec.secret.session
           if (sid) { try { await request('DELETE', '/upload/sessions/' + sid, job.rec.secret.token) } catch (e2) {} }
           await dropRecord(id)
@@ -814,6 +842,6 @@
 
   window.OneGyUpload = {
     limits: limits, mine: mine, start: start, find: find, compare: compare, pending: pending, discard: discard,
-    describe: describe, bytes: bytes, localOnlyNote: localOnlyNote
+    describe: describe, bytes: bytes, localOnlyNote: localOnlyNote, validResult: validResult
   }
 })()

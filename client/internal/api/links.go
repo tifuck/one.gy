@@ -9,9 +9,10 @@ import "context"
 
 // FolderLinkKey is a file key wrapped with the link key of ShareToken.
 type FolderLinkKey struct {
-	EncryptedFileKey string `json:"folder_link_encrypted_file_key"`
-	FileKeyNonce     string `json:"folder_link_file_key_nonce"`
-	ShareToken       string `json:"folder_link_share_token"`
+	ExpectedEncryptedFileKey string `json:"expected_encrypted_file_key,omitempty"`
+	EncryptedFileKey         string `json:"folder_link_encrypted_file_key"`
+	FileKeyNonce             string `json:"folder_link_file_key_nonce"`
+	ShareToken               string `json:"folder_link_share_token"`
 }
 
 // SetFolderLinkKey stores the folder-link wrap of a file. A token that no

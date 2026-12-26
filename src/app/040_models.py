@@ -226,6 +226,13 @@ class Folder(db.Model):
             return self.expires_at.replace(tzinfo=timezone.utc)
         return self.expires_at
 
+class DownloadReservation(db.Model):
+    """One unconsumed slot. Only this unique token can consume or release it."""
+    id = db.Column(db.String(36), primary_key=True)
+    file_id = db.Column(db.String(36), db.ForeignKey('file.id', ondelete='CASCADE', onupdate='CASCADE'), nullable=False, index=True)
+    created_at = db.Column(db.DateTime, nullable=False, index=True, default=lambda: datetime.now(timezone.utc))
+
+
 class File(db.Model):
     id = db.Column(db.String(36), primary_key=True)
     orig_name = db.Column(db.String(255), nullable=False)
@@ -271,7 +278,12 @@ class File(db.Model):
     stored_extension = db.Column(db.String(32), nullable=True)     # Unencrypted extension for MIME detection (e.g. ".pdf")
     is_legacy_encrypted = db.Column(db.Boolean, default=False)     # True for old Fernet-encrypted files
     short_code = db.Column(db.String(10), unique=True, nullable=True)
+    # download_count is occupied capacity (including held slots) for admission.
+    # Only download_count - download_reserved has actually been consumed.
     download_count = db.Column(db.Integer, default=0)
+    download_reserved = db.Column(db.Integer, nullable=False, default=0, server_default='0')
+    download_generation = db.Column(db.Integer, nullable=True)
+    download_checksum = db.Column(db.String(64), nullable=True)
     max_downloads = db.Column(db.Integer, nullable=True)
     is_temp_upload = db.Column(db.Boolean, default=True, index=True)  # True for temp uploads, False for cloud drive
     has_thumbnail = db.Column(db.Boolean, default=False)  # Whether a thumbnail was generated
@@ -289,6 +301,7 @@ class File(db.Model):
     # Cookie-based manager identity for temp uploads (persists across sessions/tabs)
     manager_cookie_id = db.Column(db.String(64), nullable=True, index=True)
     upload_idempotency_key = db.Column(db.String(64), nullable=True, index=True)
+    upload_receipt = db.Column(db.String(64), nullable=True)  # original request and generation fingerprint
     # M9 FIX: DB-level backstop behind the upload idempotency locks. The key is
     # CLIENT-SUPPLIED (upload_id / progress id), so it must only be unique PER
     # OWNER, never globally -- one user's key must not block another's.
@@ -347,7 +360,7 @@ class File(db.Model):
     # heuristic in _file_trashed_with_folder(); no backfill is required.
     trashed_via_folder = db.Column(db.Boolean, nullable=True)
     # M7 FIX: burn-after-N deferral marker. Stamped by
-    # _mark_file_for_download_limit_delete() when the reserved download
+    # _mark_file_for_download_limit_delete() when the consumed download
     # count reaches max_downloads. A marked row stops serving NEW downloads
     # immediately (check_download_allowed / check_and_reserve_download treat
     # it as exhausted), but the actual row+payload deletion is deferred to

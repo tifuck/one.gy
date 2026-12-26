@@ -412,7 +412,7 @@ func (s *Service) syncsUpdate(ctx context.Context, params json.RawMessage) (any,
 			return nil, err
 		}
 	}
-	if err := s.db.PutSync(ctx, row); err != nil {
+	if err := s.db.SetSyncConfig(ctx, row); err != nil {
 		return nil, err
 	}
 	s.mgr.Wake(row.ID)
@@ -492,14 +492,12 @@ func (s *Service) setPaused(ctx context.Context, id string, pause bool) error {
 			continue
 		}
 		found = true
-		if r.Paused == pause {
-			continue
-		}
 		r.Paused = pause
+		r.State = "paused"
 		if !pause {
 			r.State = "scanning"
 		}
-		if err := s.db.PutSync(ctx, r); err != nil {
+		if err := s.db.SetSyncPaused(ctx, r.ID, pause); err != nil {
 			return err
 		}
 		if pause {

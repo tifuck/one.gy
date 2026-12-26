@@ -540,14 +540,6 @@ class _StorageManagerNodes:
         created_node = None
         # ── Phase A (locked): validate + insert row + collapse primaries ──
         with self._state_lock:
-            # AUDIT FIX (finding 1): fail-safe reject of an additional local
-            # node inside the lock so two concurrent adds cannot both observe
-            # zero local rows.
-            if node_type == 'local':
-                _existing_local = StorageNode.query.filter_by(node_type='local').count()
-                _local_err = _validate_local_node_addition(_existing_local, config)
-                if _local_err:
-                    raise ValueError(_local_err)
             # AUDIT FIX L10: demote any existing primaries in the SAME
             # transaction as the insert so two simultaneous add_node calls
             # cannot leave the DB with two `is_primary=True` rows.
@@ -561,7 +553,16 @@ class _StorageManagerNodes:
                 # AUDIT FIX (finding 8): ordered row locks first — a concurrent
                 # set_primary/add_node in ANY worker then serialises behind
                 # these rows instead of interleaving its own demote/set pair.
-                self._lock_storage_node_rows()
+                locked_nodes = self._lock_storage_node_rows()
+                if node_type == 'local':
+                    count = sum(n.node_type == 'local' for n in locked_nodes)
+                    error = _validate_local_node_addition(count, config)
+                    if error:
+                        raise ValueError(error)
+                else:
+                    alias = _storage_node_location_conflict(node_type, config, nodes=locked_nodes)
+                    if alias is not None:
+                        raise _StorageLocationConflict(f'STORAGE LOCATION OVERLAPS EXISTING NODE {alias!r}')
                 if is_primary:
                     StorageNode.query.filter_by(is_primary=True).update({'is_primary': False})
                 db.session.add(node)

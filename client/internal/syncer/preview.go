@@ -10,6 +10,7 @@ import (
 
 	"github.com/tifuck/one.gy/client/internal/exec"
 	"github.com/tifuck/one.gy/client/internal/ignore"
+	"github.com/tifuck/one.gy/client/internal/localfs"
 	"github.com/tifuck/one.gy/client/internal/reconcile"
 	"github.com/tifuck/one.gy/client/internal/scan"
 )
@@ -107,7 +108,8 @@ func (r *Runner) Verify(ctx context.Context, progress func(done, total int)) (Ve
 		}
 		b := rows[i]
 		n := byID[b.RemoteID]
-		sum, err := exec.HashFile(filepath.Join(row.LocalRoot, filepath.FromSlash(b.RelPath)))
+		file := filepath.Join(row.LocalRoot, filepath.FromSlash(b.RelPath))
+		sum, err := exec.HashFile(file)
 		switch {
 		case err != nil || n == nil:
 			res.Missing++
@@ -121,8 +123,16 @@ func (r *Runner) Verify(ctx context.Context, progress func(done, total int)) (Ve
 				break
 			}
 			res.Differs++
+			info, err := localfs.Lstat(file)
+			if err != nil {
+				return res, err
+			}
+			if !localfs.IdentityStable(row.FSKind) {
+				info.ID = ""
+			}
+			local := &scan.Entry{Kind: info.Kind, ID: info.ID, SHA256: sum}
 			r.addSticky(reconcile.Issue{Kind: "integrity", Path: b.RelPath, Message: "This file differs from the copy on one.gy (found by Verify).",
-				Actions: []string{"keep_remote", "keep_local", "ignore"}})
+				Review: reconcile.ReviewKey(local, n, b), Actions: []string{"keep_remote", "keep_local", "ignore"}})
 		}
 		if progress != nil && (time.Since(last) > time.Second || k == len(files)-1) {
 			last = time.Now()

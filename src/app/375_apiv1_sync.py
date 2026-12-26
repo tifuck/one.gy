@@ -166,7 +166,7 @@ def _sync_folder_link_wrap(data):
         if not isinstance(value, str):
             return None, _sync_error(400, 'bad_request', 'folder_link_encrypted_file_key, folder_link_file_key_nonce '
                                      'and folder_link_share_token go together as strings', field=name)
-    if len(values['folder_link_share_token']) > 64:
+    if not values['folder_link_share_token'].isascii() or len(values['folder_link_share_token']) > 64:
         return None, _sync_error(400, 'bad_request', 'Invalid folder_link_share_token', field='folder_link_share_token')
     error = _sync_wrap_field_error((
         ('folder_link_encrypted_file_key', values['folder_link_encrypted_file_key'], 48),
@@ -320,6 +320,21 @@ def _backup_in_subtree(folder_id, include_root=True, trashed=False):
     ids = _collect_descendant_folder_ids([folder_id], include_roots=include_root, trashed=trashed)
     return bool(ids) and db.session.query(Folder.id).filter(
         Folder.id.in_(list(ids)), Folder.is_backup == True).first() is not None
+
+
+def _backup_has_delete_policy(folder):
+    """Caller holds the lifecycle lock shared with file/folder policy writes."""
+    ancestors = _folder_ancestor_ids(folder.parent_id)
+    if not _folder_ancestry_complete(ancestors):
+        return True
+    subtree = _collect_descendant_folder_ids([folder.id])
+    if db.session.query(Folder.id).filter(
+            Folder.id.in_(subtree.union(ancestors)), Folder.expires_at.isnot(None)).first():
+        return True
+    return db.session.query(File.id).filter(
+        File.folder_id.in_(subtree), File.is_trashed == False,
+        db.or_(File.expires_at.isnot(None), File.max_downloads > 0,
+               File.pending_delete_at.isnot(None))).first() is not None
 
 
 def _backup_move_would_nest(folder, parent_id):
@@ -732,20 +747,35 @@ def _sync_etag_matches(if_match, checksum):
     return '*' in tags or (bool(checksum) and checksum in tags)
 
 
-def _sync_iter_range(path, start, length, expected_size):
-    """Yield bytes [start, start+length) of the payload; the open descriptor is
-    size-checked first so a concurrently replaced payload is never mixed in."""
-    with open(path, 'rb') as f:
-        if os.fstat(f.fileno()).st_size != expected_size:
-            raise ValueError(f'payload size changed while serving range of {path}')
-        f.seek(start)
-        remaining = length
-        while remaining > 0:
-            data = f.read(min(1024 * 1024, remaining))
-            if not data:
-                raise ValueError(f'short read while serving range of {path}')
-            remaining -= len(data)
-            yield data
+def _sync_open_range(path, size, checksum):
+    """Pin the payload before returning 206. Reuse the storage verifier's
+    verdict only when it describes this descriptor and the requested ETag."""
+    handle = open(path, 'rb')
+    try:
+        stat = os.fstat(handle.fileno())
+        if stat.st_size != size or not checksum:
+            raise ValueError('Missing or mismatched range metadata')
+        signature = storage._local_integrity_signature(stat)
+        with storage._local_integrity_cache_lock:
+            verified = storage._local_integrity_cache.get(path) == (signature, checksum)
+        if not verified and hashlib.file_digest(handle, 'sha256').hexdigest() != checksum:
+            raise ValueError('Range payload checksum mismatch')
+        if storage._local_integrity_signature(os.fstat(handle.fileno())) != signature:
+            raise ValueError('Range payload changed during verification')
+        return handle
+    except Exception:
+        handle.close()
+        raise
+
+
+def _sync_iter_range(handle, start, length):
+    handle.seek(start)
+    while length > 0:
+        data = handle.read(min(1024 * 1024, length))
+        if not data:
+            raise ValueError('Short read while serving sync range')
+        length -= len(data)
+        yield data
 
 
 def _sync_parse_range(header, size):
@@ -783,8 +813,9 @@ def apiv1_sync_file_content(file_id):
 def _sync_send_content(file, current):
     """Serve file's stored payload with the /content semantics (also used for
     versions). current is the node returned with a 412."""
+    checksum = file.payload_checksum
     if_match = request.headers.get('If-Match')
-    if if_match and not _sync_etag_matches(if_match, file.payload_checksum):
+    if if_match and not _sync_etag_matches(if_match, checksum):
         return _sync_error(412, 'precondition_failed', 'The file changed on the server', current=current)
     path = storage.get_file_path(file.filename)
     if not path or not os.path.exists(path):
@@ -793,8 +824,8 @@ def _sync_send_content(file, current):
         print(f'[ERROR] [SYNC] Disk-size mismatch for {file.id} -- refusing to serve sync content')
         return _sync_error(500, 'integrity_error', 'File failed an integrity check')
     headers = {'Cache-Control': 'no-store'}
-    if file.payload_checksum:
-        headers['ETag'] = f'"{file.payload_checksum}"'
+    if checksum:
+        headers['ETag'] = f'"{checksum}"'
 
     if file.is_e2e_encrypted:
         size = int(file.disk_size)
@@ -806,9 +837,15 @@ def _sync_send_content(file, current):
             return resp
         if byte_range:
             start, end = byte_range
+            try:
+                handle = _sync_open_range(path, size, checksum)
+            except (OSError, ValueError) as e:
+                print(f'[ERROR] [SYNC] Cannot verify range for {file.id}: {e}')
+                return _sync_error(500, 'integrity_error', 'File failed an integrity check')
             resp = _build_streaming_response(
-                lambda: _sync_iter_range(path, start, end - start + 1, size),
-                'application/octet-stream', content_length=end - start + 1, headers=headers)
+                lambda: _sync_iter_range(handle, start, end - start + 1),
+                'application/octet-stream', content_length=end - start + 1, headers=headers,
+                on_finalize=lambda completed: handle.close())
             resp.status_code = 206
             resp.headers['Content-Range'] = f'bytes {start}-{end}/{size}'
             return resp
@@ -954,6 +991,7 @@ def apiv1_sync_file_trash(file_id):
             return _backup_read_only_error()
         # Same fields as the website's /file/<id>/delete, plus the device tag.
         source_folder_id = file.folder_id
+        _clear_file_folder_link_key(file)
         file.is_trashed = True
         file.trashed_at = datetime.now(timezone.utc)
         file.original_folder_id = source_folder_id
@@ -1042,23 +1080,33 @@ def apiv1_sync_file_folder_link_key(file_id):
     if not wrap:
         return _sync_error(400, 'bad_request', 'folder_link_encrypted_file_key, folder_link_file_key_nonce and '
                            'folder_link_share_token are required', field='folder_link_encrypted_file_key')
+    expected = body.get('expected_encrypted_file_key')
+    if not isinstance(expected, str) or not expected:
+        return _sync_error(400, 'bad_request', 'expected_encrypted_file_key is required',
+                           field='expected_encrypted_file_key')
     uid = g.api_user.id
-    db.session.rollback()
-    _sync_lock_user_row(uid)
-    file = _sync_load_owned_file(file_id, for_update=True)
-    if not file or file.is_trashed:
-        return _sync_error(404, 'not_found', 'File not found')
-    if not file.is_e2e_encrypted:
-        return _sync_error(400, 'bad_request', 'Folder-link keys are only stored for E2EE files')
-    if _backup_read_only(file.folder_id):
-        return _backup_read_only_error()
-    if not _sync_apply_folder_link_wrap(file, wrap):
-        # No shared ancestor, or the share token changed: the client re-derives.
-        node = _sync_file_node(file)
+    lifecycle_lock = _acquire_user_lifecycle_lock(uid)
+    try:
         db.session.rollback()
-        return _sync_error(409, 'conflict', 'folder_link_share_token is not the token of this file\'s shared folder',
-                           current=node)
-    db.session.commit()
+        _sync_lock_user_row(uid)
+        file = _sync_load_owned_file(file_id, for_update=True)
+        if not file or file.is_trashed:
+            return _sync_error(404, 'not_found', 'File not found')
+        if not file.is_e2e_encrypted:
+            return _sync_error(400, 'bad_request', 'Folder-link keys are only stored for E2EE files')
+        if _backup_read_only(file.folder_id):
+            return _backup_read_only_error()
+        if expected != file.encrypted_file_key:
+            return _sync_error(409, 'conflict', 'The file key changed on the server', current=_sync_file_node(file))
+        if not _sync_apply_folder_link_wrap(file, wrap):
+            # No shared ancestor, or the share token changed: the client re-derives.
+            node = _sync_file_node(file)
+            db.session.rollback()
+            return _sync_error(409, 'conflict', 'folder_link_share_token is not the token of this file\'s shared folder',
+                               current=node)
+        db.session.commit()
+    finally:
+        _release_lifecycle_lock(lifecycle_lock)
     print(f'[SYNC] Folder-link key set for file {file.id} (device {g.device.id})')
     return jsonify(_sync_file_node(file))
 
@@ -1126,7 +1174,9 @@ def apiv1_sync_folder_rename(folder_id):
     # Plaintext names must be unique among siblings: hold the same placement
     # lock as folder creation and the website rename.
     name_lock = None if is_encrypted else _acquire_folder_creation_lock(uid, folder.parent_id)
+    lifecycle_lock = None
     try:
+        lifecycle_lock = _acquire_user_lifecycle_lock(uid)
         db.session.rollback()
         _sync_lock_user_row(uid)
         folder = _sync_load_owned_folder(folder_id, for_update=True)
@@ -1146,6 +1196,7 @@ def apiv1_sync_folder_rename(folder_id):
         _apply_folder_rename(folder, rename)
         db.session.commit()
     finally:
+        _release_lifecycle_lock(lifecycle_lock)
         _release_folder_creation_lock(name_lock)
     print(f'[SYNC] Renamed folder {folder.id} (device {g.device.id})')
     return jsonify(_sync_folder_node(folder))
@@ -1238,9 +1289,11 @@ def apiv1_sync_folder_backup(folder_id):
     if not isinstance(enabled, bool):
         return _sync_error(400, 'bad_request', 'enabled must be true or false', field='enabled')
     uid = g.api_user.id
-    # The tree lock keeps a concurrent move from nesting two backups.
-    tree_lock = _acquire_user_folder_tree_lock(uid)
+    # Serialize policy changes as well as tree changes before the fresh read.
+    lifecycle_lock = _acquire_user_lifecycle_lock(uid)
+    tree_lock = None
     try:
+        tree_lock = _acquire_user_folder_tree_lock(uid)
         db.session.rollback()
         _sync_lock_user_row(uid)
         folder = _sync_load_owned_folder(folder_id, for_update=True)
@@ -1255,6 +1308,9 @@ def apiv1_sync_folder_backup(folder_id):
             if _backup_in_ancestors(folder.parent_id) or _backup_in_subtree(folder.id, include_root=False):
                 return _sync_error(409, 'conflict', 'Backups cannot be nested inside other backups',
                                    current=_sync_folder_node(folder))
+            if _backup_has_delete_policy(folder):
+                return _sync_error(409, 'conflict', 'Remove expiration and download limits before enabling backup',
+                                   current=_sync_folder_node(folder))
             folder.is_backup = True
             folder.backup_device_id = g.device.id
         elif not enabled and folder.is_backup:
@@ -1266,5 +1322,6 @@ def apiv1_sync_folder_backup(folder_id):
         db.session.commit()
     finally:
         _release_user_folder_tree_lock(tree_lock)
+        _release_lifecycle_lock(lifecycle_lock)
     print(f'[SYNC] Folder {folder.id} backup {"enabled" if enabled else "disabled"} (device {g.device.id})')
     return jsonify(_sync_folder_node(folder))

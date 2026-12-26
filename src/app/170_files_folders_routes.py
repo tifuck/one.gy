@@ -950,6 +950,7 @@ def trash_folder_recursive(folder_id, trashed_at=None, user_folders=None):
         db.defer(File.encrypted_thumbnail_data),
     ).all()
     for file in files_in_folders:
+        _clear_file_folder_link_key(file)
         file.is_trashed = True
         file.trashed_at = trashed_at
         file.original_folder_id = file.folder_id
@@ -976,6 +977,7 @@ def trash_folder_recursive(folder_id, trashed_at=None, user_folders=None):
     for file in stale_rows:
         print(f'[TRASH] Detaching stale foreign-owner file {file.id} from folder tree {folder_id} '
               f'(owner {file.registered_user_id} != {root_folder.user_id})')
+        _clear_file_folder_link_key(file)
         file.folder_id = None
 
     # Trash revokes every link in the tree. A folder link secret is
@@ -983,23 +985,17 @@ def trash_folder_recursive(folder_id, trashed_at=None, user_folders=None):
     # token and the keys wrapped under the old secret are dropped (as in
     # regenerate_folder_link); otherwise restore + re-share revives the old URL.
     folder_map = {fld.id: fld for fld in all_folders}
-    revoked_ids = set()
     for fid in all_folder_ids:
         fld = folder_map.get(fid)
-        if fld and (fld.is_public or fld.is_browsable or fld.is_link_shared):
+        if not fld:
+            continue
+        # Even an unshared subtree may have inherited its parent's wrap.
+        fld.link_encrypted_name_key = None
+        fld.link_name_key_nonce = None
+        if fld.is_public or fld.is_browsable or fld.is_link_shared:
             fld.share_token = str(uuid.uuid4())
             fld.link_secret = None
             fld.is_link_shared = False
-            if fid not in revoked_ids:
-                revoked_ids.update(_bfs_folder_ids(fid, children_map))
-    for fid in revoked_ids:
-        fld = folder_map.get(fid)
-        if fld:
-            fld.link_encrypted_name_key = None
-            fld.link_name_key_nonce = None
-    for file in files_in_folders:
-        if file.folder_id in revoked_ids:
-            _clear_file_folder_link_key(file)
 
     # Bulk-update all affected folders
     for fid in all_folder_ids:
@@ -1094,7 +1090,7 @@ def _parse_folder_rename(folder, fields):
 
 def _plaintext_folder_name_taken(folder, new_name):
     """True when a live plaintext sibling already has new_name. Caller holds the
-    folder creation lock for folder.parent_id."""
+    user lifecycle lock, shared by create, move, rename and restore."""
     # Same canonical key as folder creation (_find_live_folder_creation_winner):
     # raw SQL equality let ' Alpha' or 'ＡＬＰＨＡ' sit beside 'Alpha'.
     new_key = _normalize_plaintext_folder_name(new_name)
@@ -1158,24 +1154,29 @@ def rename_folder(folder_id):
     # The check and the commit hold the sibling placement lock folder creation
     # uses, so two concurrent renames (or a rename racing a create) cannot both
     # pass the check.
-    name_lock = None
+    name_lock = lifecycle_lock = None
     try:
         if not has_encrypted_name:
             try:
                 name_lock = _acquire_folder_creation_lock(user.id, folder.parent_id)
             except RuntimeError as e:
                 return _folder_lock_busy_response(user.id, e)
-            db.session.rollback()  # fresh snapshot: see siblings committed while waiting
-            folder = Folder.query.filter_by(id=folder_id, user_id=user.id, is_trashed=False).first()
-            if not folder:
-                return jsonify({'error': 'Folder not found'}), 404
-            if _plaintext_folder_name_taken(folder, new_name):
-                return jsonify({'error': 'Folder with this name already exists'}), 400
+        # Restore may place siblings under several parents, including root.
+        lifecycle_lock = _acquire_user_lifecycle_lock(user.id)
+        db.session.rollback()
+        folder = Folder.query.filter_by(id=folder_id, user_id=user.id, is_trashed=False).first()
+        if not folder:
+            return jsonify({'error': 'Folder not found'}), 404
+        if _backup_read_only(folder.id):
+            return _backup_read_only_error()
+        if not has_encrypted_name and _plaintext_folder_name_taken(folder, new_name):
+            return jsonify({'error': 'Folder with this name already exists'}), 400
 
         old_name = folder.name
         _apply_folder_rename(folder, rename)
         db.session.commit()
     finally:
+        _release_lifecycle_lock(lifecycle_lock)
         _release_folder_creation_lock(name_lock)
     
     # Zero-knowledge: log only placeholder name for E2EE folders, never the plaintext name

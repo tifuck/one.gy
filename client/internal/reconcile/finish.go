@@ -128,35 +128,43 @@ func (r *run) survivors() {
 // suppressSubtreeDeletes drops deletes under a folder that is deleted as a
 // whole on the same side (the folder op covers them, rows included).
 func (r *run) suppressSubtreeDeletes() {
-	local, remote := map[string]bool{}, map[string]bool{}
-	for _, o := range r.ops {
+	local, remote := map[string]*Op{}, map[string]*Op{}
+	for i := range r.ops {
+		o := &r.ops[i]
 		if o.EntryKind == localfs.KindDir && o.Kind == DeleteLocal {
-			local[o.Path] = true
+			local[o.Path] = o
 		} else if o.EntryKind == localfs.KindDir && o.Kind == TrashRemote {
-			remote[o.Path] = true
+			remote[o.Path] = o
 		}
 	}
-	covered := func(set map[string]bool, p string) bool {
+	ancestor := func(set map[string]*Op, p string) *Op {
+		var top *Op
 		for q := parentOf(p); q != ""; q = parentOf(q) {
-			if set[q] {
-				return true
+			if set[q] != nil {
+				top = set[q]
 			}
 		}
-		return false
+		return top
 	}
 	for i := range r.ops {
 		o := &r.ops[i]
 		switch o.Kind {
 		case DeleteLocal:
-			if covered(local, o.Path) {
+			if dir := ancestor(local, o.Path); dir != nil {
+				if dir.Base == nil {
+					if dir.Children == nil {
+						dir.Children = map[string]*Expect{}
+					}
+					dir.Children[o.Path] = o.Local
+				}
 				o.Kind = ""
 			}
 		case TrashRemote:
-			if o.Base != nil && covered(remote, o.Path) {
+			if o.Base != nil && ancestor(remote, o.Path) != nil {
 				o.Kind = ""
 			}
 		case Forget:
-			if covered(local, o.Path) || covered(remote, o.Path) {
+			if ancestor(local, o.Path) != nil || ancestor(remote, o.Path) != nil {
 				o.Kind = ""
 			}
 		}
@@ -187,7 +195,7 @@ func (r *run) massDelete() {
 		return j - i
 	}
 	counted := func(o *Op, i int, kind OpKind) bool {
-		return o.Kind == kind && (o.Base != nil || r.newDeletes[i])
+		return o.Kind == kind && (kind == DeleteLocal || o.Base != nil || r.newDeletes[i])
 	}
 	for _, side := range []struct {
 		kind      OpKind

@@ -91,9 +91,8 @@
 
   // The version's key differs from the live one: re-encrypt the live name and
   // link wraps under it (server requires them, see _restore_key_error).
-  async function rekeyFields (v) {
+  async function rekeyFields (v, id) {
     var C = window.OneGyCrypto, mk = await masterKey(), body = {}
-    var id = state.fileId
     var ki = await (await fetch('/f/' + encodeURIComponent(id) + '/key-info')).json()
     var md = await api('/file/' + encodeURIComponent(id) + '/manage-data')
     var versionKey = await C.unwrapFileKeyWithMasterKey(v.encrypted_file_key, v.file_key_nonce, mk)
@@ -109,6 +108,7 @@
       body.link_encrypted_file_key = lw.encryptedFileKey; body.link_file_key_nonce = lw.nonce
     }
     if (md.has_folder_link_key || md.ancestor_share_token) {
+      body.folder_link_share_token = md.ancestor_share_token
       var gls = await C.deriveLinkSecret(mk, 'folder', md.ancestor_share_token)
       var fw = await C.wrapFileKeyForLink(versionKey, gls.linkKey)
       body.folder_link_encrypted_file_key = fw.encryptedFileKey; body.folder_link_file_key_nonce = fw.nonce
@@ -117,12 +117,14 @@
   }
 
   async function restore (v) {
+    var id = state.fileId, snapshot = state.data
     var ok = !window.showConfirm || await window.showConfirm('Restore version ' + v.content_version + '?',
       'It becomes the current content. The current content is kept as a version.', 'Restore', null, 'confirm-warn')
     if (!ok) return
-    var body = v.same_key ? {} : await rekeyFields(v)
-    body.base_content_version = state.data.content_version
-    await api('/file/' + encodeURIComponent(state.fileId) + '/versions/' + encodeURIComponent(v.version_id) + '/restore',
+    var body = v.same_key ? {} : await rekeyFields(v, id)
+    body.base_content_version = snapshot.content_version
+    body.if_seq = snapshot.seq
+    await api('/file/' + encodeURIComponent(id) + '/versions/' + encodeURIComponent(v.version_id) + '/restore',
       { method: 'POST', body: JSON.stringify(body) })
     // The page holds the old file key; reload so previews decrypt with the restored one.
     if (!v.same_key) { window.location.reload(); return }

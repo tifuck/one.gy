@@ -154,8 +154,7 @@ def _widen_longtext_columns():
 
 # AUDIT FIX A9/A19: declared on the models (so db.create_all() builds them on a
 # fresh database) but applied to an EXISTING database only through
-# _ensure_unique_indexes(), which refuses to fail the boot on pre-existing
-# duplicate rows.
+# _ensure_unique_indexes(), which handles pre-existing duplicates first.
 _MODEL_UNIQUE_INDEX_NAMES = frozenset({
     'uq_notifdismiss_notif_user',
     'uq_notifdismiss_notif_visitor',
@@ -202,17 +201,7 @@ def _table_exists(inspector, table_name):
 
 
 def _ensure_model_indexes():
-    """Create every declared index, non-fatally.
-
-    AUDIT FIX A7: the failure policy used to be inconsistent -- model-declared
-    indexes were created inside a try/except that only printed, but the
-    _DB_EXTRA_INDEXES composites ran as a bare db.session.execute(). Any failure
-    there (a partially-created index from a killed DDL, a permissions problem, a
-    lock-wait timeout on a large online CREATE INDEX) propagated out of
-    `flask db-upgrade` and, via `set -euo pipefail` in start.sh, took the whole
-    service down before gunicorn ever bound the port. A missing index is a
-    performance problem; a service that will not boot is an outage. Every index
-    is now best-effort and a failure is logged LOUDLY as a warning."""
+    """Performance indexes are best effort; required uniqueness gates startup."""
     ensured = 0
     missing = []
     for table in db.metadata.sorted_tables:
@@ -256,6 +245,7 @@ def _ensure_model_indexes():
             print(f'[WARNING] [DB] Could not create index {index_name} on {table_name}: {e}')
     _ensure_column_unique_constraints()
     _ensure_unique_indexes()
+    _require_unique_indexes()
     if ensured:
         print(f'[DB] Ensured {ensured} index definitions exist')
     if missing:
@@ -263,28 +253,48 @@ def _ensure_model_indexes():
               f'will table-scan: {", ".join(sorted(set(missing)))}')
 
 
-def _existing_unique_index_names(inspector, table_name):
-    names = {idx['name'] for idx in inspector.get_indexes(table_name)}
-    names.update(constraint['name'] for constraint in inspector.get_unique_constraints(table_name)
-                 if constraint.get('name'))
-    return names
+def _unique_key_shapes(inspector, table_name):
+    """Ordered, full-column keys only. MySQL reflects indexes as constraints too."""
+    indexes = inspector.get_indexes(table_name)
+    names = {ix['name'] for ix in indexes}
+    keys = {tuple(ix['column_names']) for ix in indexes if ix.get('unique')
+            and not any(value is not None for key, value in ix.get('dialect_options', {}).items()
+                        if key.endswith(('_where', '_length')))}
+    for constraint in inspector.get_unique_constraints(table_name):
+        if constraint.get('name') not in names:
+            keys.add(tuple(constraint['column_names']))
+    return keys, names
+
+
+def _unique_key_name(table, key):
+    return (key.name or f'uq_{table.name}_{"_".join(key.columns.keys())}')[:64]
 
 
 def _missing_unique_indexes():
-    """_UNIQUE_INDEX_SPECS indexes absent from the live database: uniqueness the
-    app relies on is not enforced there. Read by monitoring, so every gunicorn
-    worker (and not only the db-upgrade process that tried to create them)
-    reports the same state."""
+    """Use the same live checks for monitoring and the startup gate."""
     inspector = inspect(db.engine)
-    return sorted(index_name for index_name, table_name, _columns, _not_null, _model in _UNIQUE_INDEX_SPECS
-                  if _table_exists(inspector, table_name)
-                  and index_name not in _existing_unique_index_names(inspector, table_name))
+    tables = set(inspector.get_table_names())
+    missing = []
+    for table in db.metadata.sorted_tables:
+        required = [key for key in table.constraints if isinstance(key, db.UniqueConstraint)]
+        required.extend(ix for ix in table.indexes if ix.unique)
+        if required:
+            keys = _unique_key_shapes(inspector, table.name)[0] if table.name in tables else set()
+            missing.extend(_unique_key_name(table, key) for key in required
+                           if tuple(key.columns.keys()) not in keys)
+    return sorted(missing)
+
+
+def _require_unique_indexes():
+    missing = _missing_unique_indexes()
+    if missing:
+        raise RuntimeError('Missing or incompatible required unique keys: ' + ', '.join(missing))
 
 
 def _ensure_column_unique_constraints():
     """AUDIT FIX (O5): a unique=True column added by ADD COLUMN never got its UNIQUE
     key (table.indexes does not hold column-level UniqueConstraints). Create the
-    missing ones; duplicate rows only cost a warning, never the boot."""
+    missing ones; the final inspection decides whether startup is safe."""
     inspector = inspect(db.engine)
     table_names = set(inspector.get_table_names())
     for table in db.metadata.sorted_tables:
@@ -296,23 +306,22 @@ def _ensure_column_unique_constraints():
             continue
         try:
             existing_columns = {col['name'] for col in inspector.get_columns(table.name)}
-            present = {frozenset(uc['column_names']) for uc in inspector.get_unique_constraints(table.name)}
-            present |= {frozenset(ix['column_names']) for ix in inspector.get_indexes(table.name) if ix.get('unique')}
+            present, names = _unique_key_shapes(inspector, table.name)
         except Exception as e:
             print(f'[WARNING] [DB] Could not inspect unique keys on {table.name}: {e}')
             continue
         for constraint in wanted:
             columns = [col.name for col in constraint.columns]
-            if not columns or frozenset(columns) in present or not set(columns) <= existing_columns:
+            index_name = _unique_key_name(table, constraint)
+            if index_name in names or tuple(columns) in present or not set(columns) <= existing_columns:
                 continue
-            index_name = (constraint.name or f'uq_{table.name}_{"_".join(columns)}')[:64]
             quoted_columns = ', '.join(_quote_identifier(col) for col in columns)
             try:
                 db.session.execute(text(
                     f'CREATE UNIQUE INDEX {_quote_identifier(index_name)} ON {_quote_identifier(table.name)} ({quoted_columns})'
                 ))
                 db.session.commit()
-                present.add(frozenset(columns))
+                present.add(tuple(columns))
                 print(f'[DB] Created unique index {index_name} on {table.name}')
             except Exception as e:
                 try:
@@ -549,7 +558,8 @@ def _ensure_unique_indexes():
         try:
             if not _table_exists(inspector, table_name):
                 continue
-            if index_name in _existing_unique_index_names(inspector, table_name):
+            present, names = _unique_key_shapes(inspector, table_name)
+            if tuple(columns) in present or index_name in names:
                 continue
             quoted_table = _quote_identifier(table_name)
             quoted_columns = ', '.join(_quote_identifier(col) for col in columns)
@@ -598,14 +608,6 @@ def _run_schema_upgrades():
     db.create_all()
     added_columns = _ensure_missing_model_columns()
     _widen_longtext_columns()
-    if ('folder', 'is_link_shared') in added_columns:
-        db.session.execute(text("UPDATE folder SET is_link_shared = 1 WHERE link_secret IS NOT NULL AND link_secret != ''"))
-        db.session.commit()
-        print('[DB] Backfilled folder.is_link_shared from legacy link_secret values')
-    if ('file', 'is_link_shared') in added_columns:
-        db.session.execute(text("UPDATE file SET is_link_shared = 1 WHERE link_secret IS NOT NULL AND link_secret != ''"))
-        db.session.commit()
-        print('[DB] Backfilled file.is_link_shared from legacy link_secret values')
     _ensure_model_indexes()
     return added_columns
 
@@ -650,12 +652,16 @@ def _run_post_schema_data_migrations():
         db.session.commit()
         print(f'[DB] Backfilled avatar colors for {len(users_without_color)} users')
 
+    # ADD COLUMN may have committed on a prior boot. Migrate each surviving
+    # legacy value and erase it in the same statement, including after import.
     try:
         cleared_folders = db.session.execute(text(
-            "UPDATE folder SET link_secret = NULL WHERE link_secret IS NOT NULL"
+            "UPDATE folder SET is_link_shared = CASE WHEN link_secret != '' THEN 1 ELSE is_link_shared END, "
+            "link_secret = NULL WHERE link_secret IS NOT NULL"
         )).rowcount
         cleared_files = db.session.execute(text(
-            "UPDATE file SET link_secret = NULL WHERE link_secret IS NOT NULL"
+            "UPDATE file SET is_link_shared = CASE WHEN link_secret != '' THEN 1 ELSE is_link_shared END, "
+            "link_secret = NULL WHERE link_secret IS NOT NULL"
         )).rowcount
         db.session.commit()
         if cleared_folders or cleared_files:
@@ -889,7 +895,7 @@ def _staged_file_matches_committed_checksum(base_filename, staged_path):
     no checksum we now fall back to, in order:
       1. the .meta metadata written before the commit (size/hash vs both the
          staged bytes and the committed row -- the same authority the note
-         recovery path already uses), then
+         recovery path already uses), or when metadata is absent
       2. the .committed marker, which is only ever written AFTER a
          successful db.commit() and is therefore proof the commit happened
          (with a disk_size sanity check whenever the row records one).
@@ -917,8 +923,9 @@ def _staged_file_matches_committed_checksum(base_filename, staged_path):
 
     # Legacy row: no committed checksum to compare against.
     meta_path = os.path.join(os.path.dirname(staged_path), base_filename + '.meta')
-    if _staged_file_metadata_matches(base_filename, staged_path, meta_path):
-        return True
+    if os.path.exists(meta_path):
+        # A stale marker cannot override contradictory generation evidence.
+        return _staged_file_metadata_matches(base_filename, staged_path, meta_path)
 
     committed_path = os.path.join(os.path.dirname(staged_path), base_filename + '.committed')
     if not os.path.exists(committed_path):
@@ -945,11 +952,13 @@ def _staged_note_metadata_matches(note_id, staged_path, meta_path):
     if not note_obj:
         return False
     try:
-        if data.get('size') is not None and os.path.getsize(staged_path) != int(data.get('size')):
+        expected_size = note_obj.size if note_obj.size is not None else data.get('size')
+        if expected_size is not None and os.path.getsize(staged_path) != int(expected_size):
             return False
     except (TypeError, ValueError):
         return False
-    if data.get('content_checksum') and storage._sha256_file(staged_path) != data.get('content_checksum'):
+    checksum = note_obj.content_checksum or data.get('content_checksum')
+    if not checksum or storage._sha256_file(staged_path) != checksum:
         return False
     checks = (
         ('size', note_obj.size),
@@ -986,9 +995,10 @@ def _startup_cursor_resume(query, ts_col, id_col, key, cursor_epoch):
 
 
 def _persist_startup_cursor(key, last_ts, last_id):
-    _persist_job_timestamp(key, _utc_aware(last_ts).timestamp())
     # Exact DB value (not a float epoch) so the equality branch above matches.
-    _persist_job_timestamp(key + '_pos', json.dumps({'ts': last_ts.isoformat(), 'id': last_id}))
+    _stage_setting(key, _utc_aware(last_ts).timestamp())
+    _stage_setting(key + '_pos', json.dumps({'ts': last_ts.isoformat(), 'id': last_id}))
+    db.session.commit()
 # Re-examine a small window below the watermark so a row written in the same
 # second the previous pass finished cannot slip through unreconciled.
 STARTUP_RECONCILE_GRACE_SECONDS = 300

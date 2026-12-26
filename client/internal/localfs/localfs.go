@@ -53,7 +53,7 @@ type Info struct {
 	Kind    Kind
 	Size    int64
 	MtimeNs int64
-	CtimeNs int64 // Linux only
+	CtimeNs int64 // zero when unavailable
 	Mode    uint32
 	ID      FileID
 	Dev     uint64

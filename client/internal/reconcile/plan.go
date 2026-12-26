@@ -40,7 +40,7 @@ type run struct {
 	localDests    map[string]bool // keys of planned local destinations
 	vacated       map[string]bool // keys of local paths planned to be moved away
 	trashedNew    []string        // new remote folders trashed by local_source
-	newDeletes    map[int]bool    // indexes of ops deleting items no base row covers (mirror, initial source)
+	newDeletes    map[int]bool    // indexes of remote deletes without a base row (local_source)
 
 	localMoves, remoteMoves []move
 

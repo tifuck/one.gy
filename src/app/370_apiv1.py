@@ -239,14 +239,13 @@ def apiv1_upload():
         # even when the commit used up the remaining quota. Only a header key can
         # be resolved before the body is parsed against that quota.
         _header_upload_id = (request.headers.get('X-Upload-Id') or '').strip()
+        remaining_bytes = max(int(user.storage_limit_gb * 1024 * 1024 * 1024) - user.get_storage_used(), 0)
         if _header_upload_id:
             _header_key = _bounded_upload_key(_header_upload_id)
             _existing_upload = _find_existing_upload_by_key(_header_key, registered_user_id=user.id)
             if _existing_upload:
-                print(f'[API] Reused existing upload for idempotency key before body parse: {_header_key}')
-                return jsonify(_api_upload_payload(_existing_upload)), 200
-
-        remaining_bytes = max(int(user.storage_limit_gb * 1024 * 1024 * 1024) - user.get_storage_used(), 0)
+                # Admission only: verify the body and destination before returning any result.
+                remaining_bytes += max(_existing_upload.size or 0, _existing_upload.disk_size or 0)
         account_limit = _account_oneshot_max_bytes(False)
         if _multipart_body_exceeds(account_limit):
             return jsonify({'error': f'File too large. The limit is {account_limit / 1024 ** 3:.1f} GB.'}), 413
@@ -268,6 +267,8 @@ def apiv1_upload():
             return jsonify({'error': 'No files selected'}), 400
 
         client_upload_id = (request.form.get('upload_id') or request.headers.get('X-Upload-Id') or '').strip() or None
+        if _header_upload_id and client_upload_id != _header_upload_id:
+            return _upload_retry_conflict()
 
         folder_id, _, upload_error = _validate_upload_context(
             user,
@@ -297,10 +298,6 @@ def apiv1_upload():
             user = db.session.get(User, _api_user_id)
             if user is None:
                 return jsonify({'error': 'Invalid or revoked API key'}), 401
-            existing_upload = _find_existing_upload_by_key(upload_key, registered_user_id=user.id)
-            if existing_upload:
-                print(f'[API] Reused existing upload for idempotency key: {upload_key}')
-                return jsonify(_api_upload_payload(existing_upload)), 200
 
         # AUDIT FIX S2: stage on the same filesystem as final storage instead of
         # a possibly small/RAM-backed tmpfs -- mirrors the main /upload route:
@@ -315,22 +312,10 @@ def apiv1_upload():
             temp_dir = create_work_dir(f'api_upload_{file_id}_')
         else:
             temp_dir = tempfile.mkdtemp(prefix=f'api_upload_{file_id}_', dir=app.config['UPLOAD_FOLDER'])
-        total_files = 0
-        saved_file_paths = []
-        total_size = 0
-
-        for file in files:
-            if file and file.filename:
-                safe_name = secure_filename(file.filename)
-                if not safe_name:
-                    safe_name = f'file_{total_files + 1}'
-                temp_file_path = os.path.join(temp_dir, f'raw_{total_files}_{safe_name}')
-                file.save(temp_file_path)
-                size = os.path.getsize(temp_file_path)
-                display_name = sanitize_plaintext_name(file.filename) or safe_name
-                saved_file_paths.append((temp_file_path, safe_name, display_name))
-                total_files += 1
-                total_size += size
+        manifest = []
+        saved_file_paths, _, total_files, total_size, _ = _save_upload_parts(files, temp_dir, False, manifest)
+        saved_file_paths = [(path, safe, sanitize_plaintext_name(name) or safe)
+                            for path, safe, name in saved_file_paths]
 
         if _request_body_was_truncated():
             return jsonify({'error': 'UPLOAD WAS CUT SHORT BEFORE ALL FILES ARRIVED. NOTHING WAS SAVED.'}), 400
@@ -339,6 +324,19 @@ def apiv1_upload():
             return jsonify({'error': 'No valid files'}), 400
         if total_size > account_limit:
             return jsonify({'error': f'File too large. The limit is {account_limit / 1024 ** 3:.1f} GB.'}), 413
+
+        spec = (client_upload_id, folder_id, manifest)
+
+        def reuse(existing):
+            if (existing.registered_user_id != user.id or not _file_not_expired(existing)
+                    or existing.upload_receipt != _upload_receipt(existing, 'api', spec)):
+                return _upload_retry_conflict()
+            return jsonify(_api_upload_payload(existing)), 200
+
+        if client_upload_id:
+            existing_upload = _find_existing_upload_by_key(upload_key, registered_user_id=user.id)
+            if existing_upload:
+                return reuse(existing_upload)
 
         # --- I/O OUTSIDE the quota lock: ZIP, Fernet encrypt, publish to storage ---
         # No quota check yet: the body was capped to the remaining quota before
@@ -365,9 +363,7 @@ def apiv1_upload():
         api_disk_size = os.path.getsize(temp_encrypted_path)
         orig_name = f'files_{total_files}.zip' if total_files > 1 else sanitize_plaintext_name(saved_file_paths[0][2] if saved_file_paths else 'upload.zip')
         if not client_upload_id:
-            upload_key = hashlib.sha256(
-                f'apiv1:{user.id}:{folder_id if folder_id is not None else "root"}:{orig_name}:{api_content_hash}'.encode('utf-8')
-            ).hexdigest()
+            upload_key = _upload_fingerprint('apiv1', user.id, folder_id, manifest)
             upload_scope = _build_upload_idempotency_scope(upload_key, registered_user_id=user.id)
             upload_idempotency_lock, upload_idempotency_database_lock, _locks_busy = \
                 _acquire_upload_key_locks(upload_scope)
@@ -381,8 +377,7 @@ def apiv1_upload():
                 return jsonify({'error': 'Invalid or revoked API key'}), 401
             existing_upload = _find_existing_upload_by_key(upload_key, registered_user_id=user.id)
             if existing_upload:
-                print(f'[API] Reused existing upload for implicit idempotency key: {upload_key}')
-                return jsonify(_api_upload_payload(existing_upload)), 200
+                return reuse(existing_upload)
 
         # --- Quota critical section: recheck + publish + commit under lock ---
         # AUDIT FIX (U1): the bounded lock, fresh snapshot and recheck come BEFORE
@@ -416,6 +411,7 @@ def apiv1_upload():
             payload_checksum=api_payload_checksum,
             disk_size=api_disk_size
         )
+        file_record.upload_receipt = _upload_receipt(file_record, 'api', spec)
         commit_outcome, committed_row = _commit_new_upload(
             file_record, temp_encrypted_path, user.id, {'registered_user_id': user.id}, log_prefix='API')
         if commit_outcome == 'folder_missing':
@@ -425,7 +421,7 @@ def apiv1_upload():
         if commit_outcome == 'lock_lost':
             return _api_upload_busy()
         if commit_outcome == 'reused':
-            return jsonify(_api_upload_payload(committed_row)), 200
+            return reuse(committed_row)
 
         if total_files == 1:
             _schedule_thumbnail_bg(file_id, log_prefix='API')
@@ -526,7 +522,9 @@ def apiv1_download(file_id):
             lambda: iter(()), mimetype, disposition='attachment',
             filename=file.orig_name, content_length=file.size,
             headers={'Cache-Control': 'no-cache, no-store, must-revalidate'})
-    orig_size = file.size or 0
+    generation = _download_generation(file)
+    filename, file_id = file.orig_name, file.id
+    orig_size = generation['size'] or 0
     if orig_size > LARGE_FILE_THRESHOLD:
         # Large file: decrypt to temp file, then stream
         tmp_path = None
@@ -536,7 +534,7 @@ def apiv1_download(file_id):
             if tmp_path is None:
                 return 'SERVER BUSY - TOO MANY DOWNLOADS IN PROGRESS. PLEASE TRY AGAIN LATER.', 503
 
-            success, error = check_and_increment_download(file)
+            success, error, reservation = check_and_reserve_download(file, generation)
             if not success:
                 _cleanup_tmp(False)
                 if error == 'limit_reached':
@@ -546,10 +544,10 @@ def apiv1_download(file_id):
                 lambda: _iter_file_chunks(tmp_path, chunk_size=64 * 1024),
                 mimetype,
                 disposition='attachment',
-                filename=file.orig_name,
-                content_length=file.size,
+                filename=filename,
+                content_length=generation['size'],
                 headers={'Cache-Control': 'no-cache, no-store, must-revalidate'},
-                on_finalize=_finalize_download_with_temp_cleanup(file.id, _cleanup_tmp)
+                on_finalize=_cleanup_tmp, reservation=reservation
             )
         except Exception as e:
             if _cleanup_tmp:
@@ -564,7 +562,7 @@ def apiv1_download(file_id):
             print(f'[API] Disk-size mismatch for {file.id} -- refusing to stream truncated download')
             return jsonify({'error': 'File failed an integrity check and cannot be served.'}), 500
         # Small file: stream Fernet decryption directly (with integrity check)
-        success, error = check_and_increment_download(file)
+        success, error, reservation = check_and_reserve_download(file, generation)
         if not success:
             if error == 'limit_reached':
                 return jsonify({'error': 'Download limit reached'}), 410
@@ -572,17 +570,17 @@ def apiv1_download(file_id):
         return _build_streaming_response(
             lambda: decrypt_file_chunked(
                 encrypted_path,
-                expected_size=file.size,
-                expected_payload_checksum=file.payload_checksum,
-                expected_disk_size=file.disk_size,
-                file_id=file.id,
+                expected_size=generation['size'],
+                expected_payload_checksum=generation['payload_checksum'],
+                expected_disk_size=generation['disk_size'],
+                file_id=file_id,
             ),
             mimetype,
             disposition='attachment',
-            filename=file.orig_name,
-            content_length=file.size,
+            filename=filename,
+            content_length=generation['size'],
             headers={'Cache-Control': 'no-cache, no-store, must-revalidate'},
-            on_finalize=lambda completed: finalize_reserved_download(file.id, completed)
+            reservation=reservation
         )
 
 @app.route('/apiv1/files', methods=['GET'])
@@ -729,6 +727,7 @@ def apiv1_delete_file(file_id):
         file.original_folder_id = file.folder_id
         file.trashed_via_folder = False
         source_folder_id = file.folder_id
+        _clear_file_folder_link_key(file)
         file.folder_id = None
         file.is_public = False
         file.short_code = None
@@ -1020,26 +1019,7 @@ def apiv1_restore_file(file_id):
             print(f'[API] Restored folder subtree: {_log_safe(folder.name)} (id {folder.id}) by user: {user.username}')
             return jsonify({'success': True, 'restored': 'folder', 'id': folder.id})
 
-        if file.original_folder_id:
-            original_folder = Folder.query.filter_by(id=file.original_folder_id, user_id=user.id).first()
-            if original_folder and not original_folder.is_trashed and not _backup_read_only(original_folder.id):
-                file.folder_id = file.original_folder_id
-                file.original_folder_id = None  # breadcrumb fulfilled
-            elif original_folder:
-                # AUDIT FIX (finding 11): folder exists but is still trashed --
-                # restore to root, KEEP the breadcrumb for the folder restore.
-                file.folder_id = None
-            else:
-                file.folder_id = None
-                file.original_folder_id = None  # folder gone; breadcrumb dead
-        else:
-            file.folder_id = None
-
-        file.is_trashed = False
-        file.trashed_at = None
-        file.trashed_via_folder = False
-        file.trashed_by_device_id = None
-        touch_folder(file.folder_id)
+        _restore_trashed_file(file, user)
         db.session.commit()
 
         print(f'[API] Restored file: {file.orig_name} by user: {user.username}')

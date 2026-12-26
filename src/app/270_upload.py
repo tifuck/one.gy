@@ -1,3 +1,20 @@
+def _upload_fingerprint(*values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _upload_receipt(file, operation, spec):
+    """Bind the original request AND the published generation, not just a mutable File id."""
+    return _upload_fingerprint(
+        operation, spec, file.registered_user_id, file.user_id, file.upload_idempotency_key,
+        file.id, file.folder_id, bool(file.is_temp_upload), bool(file.is_e2e_encrypted),
+        file.orig_name, file.encrypted_name, file.name_nonce, file.encrypted_file_key, file.file_key_nonce,
+        file.size, file.content_version or 1, file.content_hash, file.payload_checksum)
+
+
+def _upload_retry_conflict():
+    return jsonify({'error': 'UPLOAD RETRY CONFLICT. START A NEW UPLOAD.'}), 409
+
+
 @app.route('/upload/progress/<file_id>')
 @csrf.exempt
 @limiter.limit("300 per minute")
@@ -73,7 +90,17 @@ def upload():
 
         progress_id = request.form.get('file_id') or str(uuid.uuid4())
         # AUDIT FIX (U2): keys longer than the String(64) column are hashed, as on /apiv1/upload.
-        upload_idempotency_key = _bounded_upload_key((request.form.get('upload_id') or progress_id or '').strip() or None)
+        header_id = (request.headers.get('X-Upload-Id') or '').strip()
+        form_id = (request.form.get('upload_id') or '').strip()
+        if header_id and form_id and header_id != form_id:
+            return _upload_retry_conflict()
+        guest_token = request.headers.get('X-Upload-Token') if not registered_user else None
+        client_upload_id = form_id or header_id or request.form.get('file_id') or ('default' if guest_token else progress_id)
+        upload_idempotency_key = _bounded_upload_key(client_upload_id)
+        if guest_token is not None:
+            if not _UPLOAD_TOKEN_RE.fullmatch(guest_token):
+                return jsonify({'error': 'X-Upload-Token must be 43-128 URL-safe characters'}), 400
+            upload_idempotency_key = _upload_fingerprint('guest-oneshot', guest_token, client_upload_id)
 
         # Handle both 'files' (multiple) and 'file' (single, e.g., E2E encrypted blob)
         if 'files' in request.files:
@@ -129,6 +156,7 @@ def upload():
             return _backup_read_only_error()
         
         g._progress_owner_token = _progress_owner_token()
+        g._progress_attempt = f'{time.time_ns():020d}:{file_id}'
         if 'user_id' not in session:
             # AUDIT FIX H5: session['user_id'] is a guest's OWNERSHIP KEY for
             # temp uploads -- /manage/<token>, /manage POST and /delete/<token>
@@ -146,20 +174,17 @@ def upload():
             # onegy_manager cookie. Always mint a fresh server-side id here.
             session['user_id'] = str(uuid.uuid4())
 
-        user_id = session['user_id']
-
-        # Cookie-based manager identity for temp uploads (persists across sessions/tabs)
-        manager_cookie = request.cookies.get('onegy_manager')
-        manager_cookie_from_request = manager_cookie
-        if not manager_cookie:
-            manager_cookie = secrets.token_hex(32)
-
-        upload_scope = _build_upload_idempotency_scope(
-            upload_idempotency_key,
-            registered_user_id=registered_user_id,
-            user_id=user_id,
-            manager_cookie=manager_cookie_from_request if is_temp else None,
-        )
+        # Registered rows must never participate in either guest unique scope.
+        user_id = str(uuid.uuid4()) if registered_user else session['user_id']
+        manager_cookie = None if registered_user else (request.cookies.get('onegy_manager') or secrets.token_hex(32))
+        key_scope = {'registered_user_id': registered_user_id} if registered_user else {
+            'user_id': user_id, 'manager_cookie': manager_cookie}
+        if guest_token:
+            upload_scope = f'guest-oneshot:{upload_idempotency_key}'
+        else:
+            upload_scope = _build_upload_idempotency_scope(
+                upload_idempotency_key, registered_user_id=registered_user_id, user_id=user_id,
+                manager_cookie=request.cookies.get('onegy_manager') if not registered_user else None)
         # NOTE (audit re-confirm): the multipart body is FULLY parsed above —
         # the first request.form / request.files access triggers Werkzeug's
         # parse — BEFORE any flock is taken below, so no lock here is ever held
@@ -185,17 +210,6 @@ def upload():
         )
         if upload_error is not None:
             return upload_error
-        existing_upload = _find_existing_upload_by_key(
-            upload_idempotency_key,
-            registered_user_id=registered_user_id,
-            user_id=user_id,
-            manager_cookie=manager_cookie if is_temp else None,
-        )
-        if existing_upload:
-            if existing_upload.folder_id != folder_id or bool(existing_upload.is_temp_upload) != bool(is_temp) or bool(existing_upload.is_e2e_encrypted) != bool(is_e2e):
-                return jsonify({'error': 'UPLOAD RETRY CONFLICT. START A NEW UPLOAD.'}), 409
-            print(f'[UPLOAD] Reused existing upload for idempotency key: {upload_idempotency_key}')
-            return _upload_idempotent_reuse_response(existing_upload, manager_cookie)
 
         # The final move (shutil.move → os.rename) must be a same-filesystem
         # atomic rename. Cross-filesystem moves fall back to copy+delete which
@@ -213,8 +227,9 @@ def upload():
         else:
             temp_dir = tempfile.mkdtemp(prefix=f'upload_{file_id}_', dir=app.config['UPLOAD_FOLDER'])
         
+        manifest = []
         saved_file_paths, individual_file_sizes, total_files, total_size, e2e_sha256 = _save_upload_parts(
-            files, temp_dir, is_e2e)
+            files, temp_dir, is_e2e, manifest)
 
         # AUDIT FIX (upload/download integrity): Werkzeug stops parsing when the
         # stream ends and only appends a FileStorage once its CLOSING boundary
@@ -237,6 +252,41 @@ def upload():
         if is_e2e and total_files != 1:
             return jsonify({'error': 'E2EE UPLOADS REQUIRE EXACTLY ONE ENCRYPTED FILE PART'}), 400
         
+        # ZIP timestamps and Fernet salts vary between requests. Compare the
+        # ordered input names and digests, not a newly built archive.
+        spec = (client_upload_id, folder_id, is_temp, _e2e_fields,
+                request.form.get('short_url') == 'true', manifest, bool(guest_token))
+
+        def find_upload():
+            if guest_token:
+                return File.query.filter_by(registered_user_id=None, is_temp_upload=True, is_trashed=False,
+                                            upload_idempotency_key=upload_idempotency_key).populate_existing().first()
+            return _find_existing_upload_by_key(upload_idempotency_key, **key_scope)
+
+        def reuse(existing):
+            if not _file_not_expired(existing) or existing.registered_user_id != registered_user_id:
+                return _upload_retry_conflict()
+            if existing.upload_receipt != _upload_receipt(existing, 'web', spec):
+                # Pre-receipt registered uploads can still recover their result
+                # under the original owner, target and initial content version.
+                if (existing.upload_receipt or not registered_user_id or existing.content_version != 1
+                        or existing.folder_id != folder_id or bool(existing.is_temp_upload) != is_temp
+                        or bool(existing.is_e2e_encrypted) != is_e2e or total_files != 1
+                        or existing.size != total_size or (not existing.content_hash and (is_e2e or existing.payload_checksum))
+                        or (existing.content_hash and (
+                            existing.content_hash != manifest[0][1] or existing.orig_name != manifest[0][0]))):
+                    return _upload_retry_conflict()
+            if guest_token and existing.user_id != user_id and existing.manager_cookie_id != manager_cookie:
+                # A lost Set-Cookie must not return the old cookie: that could
+                # grant access to other guest files. Rebind just this file.
+                existing.manager_cookie_id = manager_cookie
+                db.session.commit()
+            return _upload_idempotent_reuse_response(existing, manager_cookie)
+
+        existing_upload = find_upload()
+        if existing_upload:
+            return reuse(existing_upload)
+
         save_elapsed = time.time() - upload_start_time
         print(f'[UPLOAD] Files saved to disk in {save_elapsed:.1f}s')
         set_upload_progress(progress_id, 'saving', 100)
@@ -300,17 +350,9 @@ def upload():
         registered_user = _refresh_upload_idempotency_snapshot(registered_user_id)
         if registered_user_id is not None and registered_user is None:
             return jsonify({'error': 'User not found'}), 404
-        existing_upload = _find_existing_upload_by_key(
-            upload_idempotency_key,
-            registered_user_id=registered_user_id,
-            user_id=user_id,
-            manager_cookie=manager_cookie if is_temp else None,
-        )
+        existing_upload = find_upload()
         if existing_upload:
-            if existing_upload.folder_id != folder_id or bool(existing_upload.is_temp_upload) != bool(is_temp) or bool(existing_upload.is_e2e_encrypted) != bool(is_e2e):
-                return jsonify({'error': 'UPLOAD RETRY CONFLICT. START A NEW UPLOAD.'}), 409
-            print(f'[UPLOAD] Reused existing upload for idempotency key before finalization: {upload_idempotency_key}')
-            return _upload_idempotent_reuse_response(existing_upload, manager_cookie)
+            return reuse(existing_upload)
 
         # AUDIT FIX (upload/download integrity): take the per-user quota flock
         # HERE, for the short finalize+commit critical section only, mirroring
@@ -401,11 +443,11 @@ def upload():
             payload_checksum=upload_payload_checksum,
             disk_size=upload_disk_size
         )
+        file_record.upload_receipt = _upload_receipt(file_record, 'web', spec)
         commit_outcome, committed_row = _commit_new_upload(
             file_record, temp_encrypted_path,
             registered_user.id if registered_user else None,
-            {'registered_user_id': registered_user_id, 'user_id': user_id,
-             'manager_cookie': manager_cookie if is_temp else None},
+            key_scope,
             thumbnail_part=request.files.get('encrypted_thumbnail'),
             thumbnail_nonce=request.form.get('thumbnail_nonce'))
         if commit_outcome == 'db_error':
@@ -417,11 +459,7 @@ def upload():
             _resp.headers['Retry-After'] = '30'
             return _resp, 503
         if commit_outcome == 'reused':
-            if (committed_row.folder_id != folder_id
-                    or bool(committed_row.is_temp_upload) != bool(is_temp)
-                    or bool(committed_row.is_e2e_encrypted) != bool(is_e2e)):
-                return jsonify({'error': 'UPLOAD RETRY CONFLICT. START A NEW UPLOAD.'}), 409
-            return _upload_idempotent_reuse_response(committed_row, manager_cookie if is_temp else None)
+            return reuse(committed_row)
         upload_committed = True
         print(f'[UPLOAD] DB saved: {file_id} -> {orig_name}, Size: {total_zip_size} bytes, E2E: {is_e2e}, Legacy: {is_legacy}')
 
@@ -518,11 +556,11 @@ def upload():
     
     finally:
         # Clean up progress tracking (delayed slightly so final poll can see 'complete')
-        if progress_id:
-            def _delayed_clear(fid):
-                time.sleep(10)
-                clear_upload_progress(fid)
-            threading.Thread(target=_delayed_clear, args=(progress_id,), daemon=True).start()
+        if progress_id and g.get('_progress_attempt'):
+            timer = threading.Timer(10, clear_upload_progress,
+                                    args=(progress_id, g._progress_owner_token, g._progress_attempt))
+            timer.daemon = True
+            timer.start()
         # Clean up temp directory
         if temp_dir and os.path.exists(temp_dir):
             try:
@@ -734,7 +772,7 @@ def _upload_e2e_fields():
                   e2e_encrypted_name, e2e_name_nonce, e2e_stored_extension, modern_e2e_complete)
 
 
-def _save_upload_parts(files, temp_dir, is_e2e):
+def _save_upload_parts(files, temp_dir, is_e2e, manifest=None):
     """Save every multipart file to temp_dir. Returns (saved_file_paths, individual_file_sizes, total_files,
     total_size, e2e_sha256); e2e_sha256 is the SHA-256 of the last saved part for E2EE uploads (which have
     exactly one), else None."""
@@ -743,8 +781,7 @@ def _save_upload_parts(files, temp_dir, is_e2e):
     total_size = 0
     # Save files to disk first, then get sizes from disk
     # This avoids buffering entire files in memory for size checks
-    # Uses Werkzeug's file.save() which efficiently handles the already-spooled
-    # temp files without redundant read-write cycles
+    # Hash each input during the copy, before ZIP timestamps or encryption change it.
     saved_file_paths = []
     e2e_sha256 = None
 
@@ -761,21 +798,19 @@ def _save_upload_parts(files, temp_dir, is_e2e):
                 safe_name = f'file_{total_files + 1}'
                 print(f'[UPLOAD] Filename sanitized away to empty; using generated name {safe_name}')
             temp_file_path = os.path.join(temp_dir, f'raw_{total_files}_{safe_name}')
+            # Same copy as file.save(), hashed on the way so the payload is not read again.
+            hasher = hashlib.sha256()
+            with open(temp_file_path, 'wb') as out:
+                while True:
+                    chunk = file.stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    hasher.update(chunk)
             if is_e2e:
-                # Same copy as file.save(), hashed on the way so the payload is not read again.
-                hasher = hashlib.sha256()
-                with open(temp_file_path, 'wb') as out:
-                    while True:
-                        chunk = file.stream.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        hasher.update(chunk)
                 e2e_sha256 = hasher.hexdigest()
-            else:
-                # Use Werkzeug's save() which efficiently moves/copies the already-spooled
-                # temp file to our target path, avoiding a redundant full read-write cycle
-                file.save(temp_file_path)
+            if manifest is not None:
+                manifest.append((file.filename, hasher.hexdigest()))
 
             size = os.path.getsize(temp_file_path)
             individual_file_sizes.append((safe_name, size))

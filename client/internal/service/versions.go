@@ -100,7 +100,7 @@ func (s *Service) versionsRestore(ctx context.Context, params json.RawMessage) (
 	if ver == nil {
 		return nil, ipc.Errorf("not_found", "no such version")
 	}
-	body := map[string]any{"base_content_version": vs.ContentVersion}
+	body := map[string]any{"base_content_version": vs.ContentVersion, "if_seq": n.Seq}
 	if n.IsE2E && !ver.SameKey {
 		name, ok := s.tree.DisplayName(n)
 		if !ok {

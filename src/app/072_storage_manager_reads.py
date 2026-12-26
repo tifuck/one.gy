@@ -408,6 +408,23 @@ class _StorageManagerReads:
 
     # ---- File operations (uploads/) ----
 
+    @staticmethod
+    def _backfill_local_metadata(model, generation, **values):
+        """CAS against the pre-hash generation, retaining ORM sync-feed hooks."""
+        try:
+            row = model.query.filter_by(**generation).populate_existing().with_for_update().first()
+            if row is None:
+                db.session.rollback()
+                return False
+            for field, value in values.items():
+                setattr(row, field, value)
+            db.session.commit()
+            return True
+        except Exception as e:
+            db.session.rollback()
+            print(f'[STORAGE] Failed to backfill metadata for {model.__name__}/{generation["id"]}: {e}')
+            return False
+
     def _update_file_disk_metadata_from_local(self, file_obj, local_path):
         """Backfill MISSING File.disk_size / File.payload_checksum from the local
         file. Returns True if DB changes were made and committed.
@@ -428,6 +445,8 @@ class _StorageManagerReads:
         # Nothing to backfill — both authoritative fields already present.
         if file_obj.disk_size is not None and file_obj.payload_checksum:
             return False
+        generation = dict(id=file_obj.id, content_version=file_obj.content_version,
+                          disk_size=file_obj.disk_size, payload_checksum=file_obj.payload_checksum)
         try:
             local_size = os.path.getsize(local_path)
             local_checksum = self._sha256_file(local_path)
@@ -444,22 +463,7 @@ class _StorageManagerReads:
             print(f'[STORAGE] Refusing to backfill metadata for file {file_obj.id}: '
                   f'local size {local_size} != known disk_size {file_obj.disk_size}')
             return False
-        changed = False
-        if file_obj.disk_size is None:
-            file_obj.disk_size = int(local_size)
-            changed = True
-        if not file_obj.payload_checksum:
-            file_obj.payload_checksum = local_checksum
-            changed = True
-        if changed:
-            try:
-                db.session.commit()
-                print(f'[STORAGE] Backfilled disk metadata for file {file_obj.id} from local copy')
-            except Exception as e:
-                db.session.rollback()
-                print(f'[STORAGE] Failed to commit disk metadata backfill for {file_obj.id}: {e}')
-                return False
-        return changed
+        return self._backfill_local_metadata(File, generation, disk_size=int(local_size), payload_checksum=local_checksum)
 
     def _local_payload_corroborated(self, file_id, local_checksum, local_size):
         """True when a synced replica on ANOTHER node reports exactly these bytes.
@@ -534,11 +538,15 @@ class _StorageManagerReads:
                 suspect = local_path in self._local_integrity_suspect
             if not suspect:
                 return True
-        cache_entry = (self._local_integrity_signature(local_stat), file_obj.payload_checksum)
-        if file_obj.payload_checksum:
+        expected_checksum = file_obj.payload_checksum
+        cache_entry = (self._local_integrity_signature(local_stat), expected_checksum)
+        if expected_checksum:
             with self._local_integrity_cache_lock:
                 if self._local_integrity_cache.get(local_path) == cache_entry:
                     return True
+        else:
+            generation = dict(id=file_obj.id, content_version=file_obj.content_version,
+                              disk_size=file_obj.disk_size, payload_checksum=expected_checksum)
         local_checksum = None
         try:
             local_checksum = self._sha256_file(local_path)
@@ -549,14 +557,11 @@ class _StorageManagerReads:
             self._forget_local_integrity(local_path)
             print(f'[STORAGE] Failed to checksum local file {file_obj.id}: {e}')
             raise
-        if not file_obj.payload_checksum:
+        if not expected_checksum:
             if self._local_payload_corroborated(file_obj.id, local_checksum, local_size):
-                file_obj.payload_checksum = local_checksum
-                try:
-                    db.session.commit()
-                    print(f'[STORAGE] Backfilled payload checksum for {file_obj.id} from a corroborating replica ({context})')
-                except Exception:
-                    db.session.rollback()
+                if self._local_integrity_signature(os.stat(local_path)) != cache_entry[0]:
+                    return False
+                return self._backfill_local_metadata(File, generation, payload_checksum=local_checksum)
             else:
                 print(f'[WARNING] File {file_obj.id} has no payload_checksum and no replica corroborates the '
                       f'local copy; serving it but NOT adopting the local hash as authoritative ({context})')

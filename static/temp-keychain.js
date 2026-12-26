@@ -37,9 +37,9 @@
  *     LINK itself always carries #passphrase= as the recovery path)
  *   - XSS is already game-over for any client-side encryption scheme
  *
- * API (unchanged):
+ * API:
  *   TempKeychain.get(fileId)                -> passphrase string or null
- *   TempKeychain.store(fileId, passphrase)  -> void
+ *   TempKeychain.store(fileId, passphrase)  -> true only after both writes persist
  *   TempKeychain.remove(fileId)             -> void
  *   TempKeychain.clear()                    -> void
  */
@@ -104,25 +104,14 @@ const TempKeychain = (function() {
   // old server-minted cookie, the server cannot know this key. The secret
   // alone is inert (no ciphertext ever lives in localStorage), so a
   // localStorage-only dump reveals nothing.
-  let _memorySecret = null // fallback when localStorage is unavailable
-
   function _getOrCreateSecretBytes() {
-    try {
-      const stored = localStorage.getItem(SECRET_KEY)
-      if (stored && /^[0-9a-f]{64}$/.test(stored)) return _hexToBytes(stored)
-    } catch (e) {}
-    if (_memorySecret) return _memorySecret
-    const secret = new Uint8Array(32)
-    crypto.getRandomValues(secret)
-    try {
-      localStorage.setItem(SECRET_KEY, _bytesToHex(secret))
-    } catch (e) {
-      // Storage unavailable (private mode/quota): keep it in memory only —
-      // entries then live for this page instance instead of the tab session,
-      // which is still strictly better than a server-known key.
-      console.warn('[KEYCHAIN] localStorage unavailable — keychain secret kept in memory only (lost on reload)')
-    }
-    _memorySecret = secret
+    const stored = localStorage.getItem(SECRET_KEY)
+    if (stored && /^[0-9a-f]{64}$/.test(stored)) return _hexToBytes(stored)
+    const secret = crypto.getRandomValues(new Uint8Array(32))
+    const hex = _bytesToHex(secret)
+    localStorage.setItem(SECRET_KEY, hex)
+    // A page-local key can pass a same-page readback but is lost on reload.
+    if (localStorage.getItem(SECRET_KEY) !== hex) throw new Error('Keychain secret not saved')
     return secret
   }
 
@@ -195,12 +184,14 @@ const TempKeychain = (function() {
       return {}
     }
     const key = await _deriveClientKey()
-    return (await _decryptBlob(stored.slice(V2_PREFIX.length), key)) || {}
+    const data = await _decryptBlob(stored.slice(V2_PREFIX.length), key)
+    if (!data) throw new Error('Cannot read the existing keychain')
+    return data
   }
 
   async function _saveKeychain(data) {
     const key = await _deriveClientKey()
-    if (!key) return
+    if (!key) return false
 
     try {
       const json = JSON.stringify(data)
@@ -218,10 +209,15 @@ const TempKeychain = (function() {
       combined.set(iv)
       combined.set(new Uint8Array(ciphertext), iv.length)
 
-      sessionStorage.setItem(STORAGE_KEY, V2_PREFIX + _bytesToBase64(combined))
+      if (key !== _cachedKey || localStorage.getItem(SECRET_KEY) !== _cachedSecretHex) return false
+      const blob = V2_PREFIX + _bytesToBase64(combined)
+      sessionStorage.setItem(STORAGE_KEY, blob)
+      if (sessionStorage.getItem(STORAGE_KEY) !== blob) return false
       try { localStorage.removeItem(STORAGE_KEY) } catch (e) {}
+      return true
     } catch (e) {
       console.error('[KEYCHAIN] Save failed:', e)
+      return false
     }
   }
 
@@ -238,24 +234,18 @@ const TempKeychain = (function() {
   }
 
   async function store(fileId, passphrase) {
-    if (!fileId || !passphrase) return
-    _mutationChain = _mutationChain.then(async function() {
+    if (!fileId || !passphrase) return false
+    async function save() {
       try {
         const keychain = await _loadKeychain()
         keychain[fileId] = passphrase
-        await _saveKeychain(keychain)
+        return await _saveKeychain(keychain)
       } catch (e) {
         console.error('[KEYCHAIN] Store failed:', e)
+        return false
       }
-    }, async function() {
-      try {
-        const keychain = await _loadKeychain()
-        keychain[fileId] = passphrase
-        await _saveKeychain(keychain)
-      } catch (e) {
-        console.error('[KEYCHAIN] Store failed:', e)
-      }
-    })
+    }
+    _mutationChain = _mutationChain.then(save, save)
     return _mutationChain
   }
 

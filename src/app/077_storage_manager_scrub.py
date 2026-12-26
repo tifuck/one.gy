@@ -574,8 +574,8 @@ class _StorageManagerScrub:
         Phase B performs the slow probes WITHOUT the lock, and Phase C applies
         verdicts under the lock using concurrency-safe conditional UPDATEs.
 
-        Any mismatch is marked 'error' so the normal replication loop heals it;
-        notes self-heal from the local authoritative copy before being errored.
+        Physical note failures go to missing-replica recovery. Metadata drift
+        uses note reconciliation; other mismatches go to error triage.
 
         The local-replica audit detects local disk corruption (bit rot, partial
         writes) by comparing the local copy against remote sibling sizes and the
@@ -798,6 +798,7 @@ class _StorageManagerScrub:
                 'backend': backend, 'cat': 'notes',
                 'disk_id': r.note_id, 'resource_id': r.note_id,
                 'note_version': note_version, 'note_size': note_obj.size,
+                'synced_version': r.synced_version, 'target_version': r.target_version,
                 'cur_checksum': r.checksum, 'cur_verified_at': r.verified_at, 'exp_checksum': exp_sum,
                 'precheck_bad': precheck_bad, 'want_csum': want_csum,
                 'deep_verify_eligible': bool(want_csum and hasattr(backend, 'get')),
@@ -887,6 +888,7 @@ class _StorageManagerScrub:
                 'cat': 'notes',
                 'disk_id': r.note_id, 'resource_id': r.note_id,
                 'note_version': note_version, 'note_size': note_obj.size if note_obj else None,
+                'synced_version': r.synced_version, 'target_version': r.target_version,
                 'cur_checksum': r.checksum, 'cur_verified_at': r.verified_at, 'exp_checksum': exp_sum,
                 'precheck_bad': precheck_bad, 'want_csum': want_csum,
             })
@@ -1078,7 +1080,11 @@ class _StorageManagerScrub:
 
     @staticmethod
     def _scrub_item_snapshot(item):
-        return {'checksum': item.get('cur_checksum'), 'verified_at': item.get('cur_verified_at')}
+        snapshot = {'checksum': item.get('cur_checksum'), 'verified_at': item.get('cur_verified_at')}
+        if 'synced_version' in item:
+            snapshot.update(synced_version=item['synced_version'], target_version=item['target_version'],
+                            node_id=item['node_id'])
+        return snapshot
 
     def _scrub_mark_error(self, stats, item, model, label, reason):
         if item['kind'].startswith('local_') and item.get('local_path'):
@@ -1107,11 +1113,19 @@ class _StorageManagerScrub:
         _heal_pending_ids = set()
 
         def _heal_note(item, model, label, reason):
-            """Queue a drifted note for self-heal from the local authoritative
-            copy (Phase D) before erroring it. Returns True (always handled)."""
+            # Reconciliation trusts current replica metadata. Invalidate a failed
+            # physical copy first, so the next cycle rechecks the bytes instead.
+            if not item.get('precheck_bad'):
+                if item.get('local_path'):
+                    self._forget_local_integrity(item['local_path'])
+                values = {'status': 'missing', 'verified_at': None, 'checksum_verified': False,
+                          'last_error': f'{self.SCRUB_VERDICT_MARK}{label}: {reason}'[:500]}
+                if self._scrub_persist(model, item['replica'], values, snapshot=self._scrub_item_snapshot(item)):
+                    print(f'[SCRUB] {label}: {reason}')
+                    stats['corrupted'] += 1
+                return
             _heal_pending_ids.add(item['resource_id'])
             _heal_queue.append((item, model, label, reason))
-            return True
 
         probe_errors = []
         self._state_lock.acquire()
@@ -1281,7 +1295,9 @@ class _StorageManagerScrub:
                      else 'STALE NOTE VERSION/CHECKSUM')
             _heal_note(item, model, label, f'{nid} on node {item["node_id"]} drifted from canonical v{item.get("note_version")}')
             return
-        if not item.get('p_exists'):
+        if item.get('p_exists') is None:
+            return
+        if not item['p_exists']:
             label = 'MISSING LOCAL NOTE' if kind == 'local_note' else 'MISSING NOTE REPLICA'
             _heal_note(item, model, label, f'{nid} on node {item["node_id"]}')
             return

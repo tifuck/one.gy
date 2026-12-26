@@ -101,7 +101,7 @@ def cleanup_expired_files():
                 File.expires_at < now,
                 File.is_trashed == candidate_was_trashed,
             ).first()
-            if not file:
+            if not file or _backup_in_ancestors(file.folder_id):
                 continue
             item_targets = storage.stage_payload_deletes(_file_payload_delete_keys(file))
             print(f'[CLEANUP] Expired file queued for deletion: {file.orig_name} (ID: {file.id})')
@@ -119,6 +119,19 @@ def cleanup_expired_files():
     if count > 0:
         print(f'[CLEANUP] Cleaned up {count} expired files')
 
+    # A worker may die between reservation and first yield. Even the largest
+    # permitted ZIP gets its full deadline; an expired token cannot start later.
+    try:
+        cutoff = now - timedelta(seconds=_zip_stream_deadline_seconds(_ZIP_DOWNLOAD_MAX_BYTES) + 3600)
+        stale_slots = db.session.query(DownloadReservation.id, DownloadReservation.file_id).filter(
+            DownloadReservation.created_at < cutoff).order_by(DownloadReservation.created_at).limit(
+                CLEANUP_DELETE_BATCH_SIZE).all()
+        for slot in stale_slots:
+            rollback_reserved_download(slot.file_id, {'file_id': slot.file_id, 'id': slot.id})
+    except Exception as e:
+        db.session.rollback()
+        print(f'[CLEANUP] Failed to release abandoned download slots: {e}')
+
     # M7 FIX: hard-delete files burned at their download limit whose grace
     # window has elapsed. The burn itself (see
     # _mark_file_for_download_limit_delete) only stamps pending_delete_at so
@@ -131,8 +144,7 @@ def cleanup_expired_files():
     try:
         restamped = db.session.query(File).filter(
             File.pending_delete_at.is_(None),
-            File.max_downloads.isnot(None),
-            db.func.coalesce(File.download_count, 0) >= File.max_downloads,
+            _download_limit_exhausted(),
         ).update({'pending_delete_at': now}, synchronize_session=False)
         db.session.commit()
         if restamped:
@@ -144,8 +156,7 @@ def cleanup_expired_files():
         db.session.query(File.id, File.registered_user_id).filter(
             File.pending_delete_at.isnot(None),
             File.pending_delete_at < now - DOWNLOAD_LIMIT_DELETE_GRACE,
-            File.max_downloads.isnot(None),
-            db.func.coalesce(File.download_count, 0) >= File.max_downloads,
+            _download_limit_exhausted(),
         ).order_by(File.pending_delete_at.asc()).limit(CLEANUP_DELETE_BATCH_SIZE + 1).all(),
         'download-limit burned files'
     )
@@ -161,13 +172,14 @@ def cleanup_expired_files():
                 File.id == candidate_id,
                 File.pending_delete_at.isnot(None),
                 File.pending_delete_at < now - DOWNLOAD_LIMIT_DELETE_GRACE,
-                File.max_downloads.isnot(None),
-                db.func.coalesce(File.download_count, 0) >= File.max_downloads,
-            ).first()
+                _download_limit_exhausted(),
+            ).with_for_update().first()
             if not file:
+                db.session.rollback()
                 continue
-            if _burned_payload_in_use(file.filename):
+            if _backup_in_ancestors(file.folder_id) or _burned_payload_in_use(file.filename):
                 print(f'[CLEANUP] Download-limit burned file {file.id} still being streamed; deferring delete')
+                db.session.rollback()
                 continue
             item_targets = storage.stage_payload_deletes(_file_payload_delete_keys(file))
             print(f'[CLEANUP] Download-limit burned file deleting: {file.orig_name} (ID: {file.id})')
@@ -207,7 +219,7 @@ def cleanup_expired_files():
                 Folder.is_trashed == False,
                 Folder.expires_at < now,
             ).first()
-            if not folder:
+            if not folder or _backup_in_ancestors(folder.id) or _backup_in_subtree(folder.id):
                 continue
             trash_folder_recursive(folder.id, trashed_at=now)
             folder.original_parent_id = folder.parent_id

@@ -231,15 +231,25 @@ def batch_set_link_keys():
         ))
         if wrap_err:
             return wrap_err
+    user_id = user.id
+    db.session.rollback()
+    _sync_lock_user_row(user_id)
     files = File.query.filter(
-        File.id.in_([str(fid) for fid in keys]),
-        File.registered_user_id == user.id,
-        File.is_e2e_encrypted == True,
-    ).all()
-    # The collation matches ids case-/trailing-space-insensitively; key only exact ids.
-    files = [file for file in files if file.id in keys]
+        File.id.in_(list(keys)), File.registered_user_id == user_id,
+        File.is_e2e_encrypted == True, File.is_trashed == False,
+    ).populate_existing().with_for_update().all()
+    locked = {}
+    keyed = []
     for file in files:
-        wrap = keys[file.id]
+        wrap = keys.get(file.id)
+        if not wrap or wrap.get('expected_encrypted_file_key') != file.encrypted_file_key:
+            continue
+        if scope == 'folder' and file.folder_id is not None and not _locked_link_target_matches(
+                file.folder_id, user_id, wrap.get('folder_link_share_token'), locked):
+            continue
+        if scope == 'folder' and file.folder_id is None and wrap.get('folder_link_share_token'):
+            continue
+        keyed.append(file.id)
         if scope == 'folder':
             file.folder_link_encrypted_file_key = wrap['encrypted_file_key']
             file.folder_link_file_key_nonce = wrap['file_key_nonce']
@@ -248,7 +258,6 @@ def batch_set_link_keys():
             file.link_file_key_nonce = wrap['file_key_nonce']
         file.is_link_shared = True
     db.session.commit()
-    keyed = [file.id for file in files]
     print(f'[FILE] Link keys set for {len(keyed)} files ({scope} scope)')
     return jsonify({'success': True, 'keyed': keyed, 'failed': sorted(set(keys) - set(keyed))})
 
@@ -353,6 +362,7 @@ def bulk_delete():
             for file in files_to_trash:
                 if file.folder_id:
                     affected_folder_ids.add(file.folder_id)
+                _clear_file_folder_link_key(file)
                 file.is_trashed = True
                 file.trashed_at = trashed_at
                 file.original_folder_id = file.folder_id

@@ -85,23 +85,25 @@ def browse_folder_download_file(share_token, file_id, filename=None):
         # E2E files are stored as-is, serve directly.
         # AUDIT Tier 0 #1: verify on-disk size + payload SHA-256.
         mimetype = safe_served_mimetype(file.orig_name)
+        file_id = file.id
+        reservation = _take_download_reservation(file_id)
         return _build_streaming_response(
             lambda: _iter_file_chunks(
                 file_path,
-                expected_checksum=file.payload_checksum,
-                expected_size=file.disk_size,
-                file_id=file.id,
+                expected_checksum=reservation['payload_checksum'],
+                expected_size=reservation['disk_size'],
+                file_id=file_id,
                 corruption_kind='e2ee-payload-browse',
             ),
             mimetype,
             disposition='attachment',
             filename=file.orig_name,
             content_length=file.disk_size,
-            headers={
+            headers={**_download_headers(reservation),
                 'Cache-Control': 'no-cache, no-store, must-revalidate',
                 'X-Accel-Buffering': 'no'
             },
-            on_finalize=lambda completed: finalize_reserved_download(file.id, completed)
+            reservation=reservation
         )
     
     # Stream decrypted file directly (no temp file needed)
@@ -131,6 +133,7 @@ def browse_folder_download_file(share_token, file_id, filename=None):
                     'orig_name': file.orig_name,
                     'mimetype': mimetype,
                     'orig_size': orig_size,
+                    'generation': _download_generation(file),
                     'file_id': file.id,
                     'created_at': datetime.now(timezone.utc).isoformat(),
                     'session_id': _get_download_session_id(),
@@ -165,7 +168,7 @@ def browse_folder_download_file(share_token, file_id, filename=None):
         print(f'[ERROR] [BROWSE DOWNLOAD] Disk-size mismatch for {file.id} -- refusing to stream truncated download')
         abort(500)
     # Stream decryption directly (with integrity check)
-    success, error = check_and_increment_download(file)
+    success, error, reservation = check_and_reserve_download(file)
     if not success:
         if error == 'limit_reached':
             return 'Download limit reached', 410
@@ -176,17 +179,17 @@ def browse_folder_download_file(share_token, file_id, filename=None):
     return _build_streaming_response(
         lambda: decrypt_file_chunked(
             file_path,
-            expected_size=file.size,
-            expected_payload_checksum=file.payload_checksum,
-            expected_disk_size=file.disk_size,
-            file_id=file.id,
+            expected_size=reservation['size'],
+            expected_payload_checksum=reservation['payload_checksum'],
+            expected_disk_size=reservation['disk_size'],
+            file_id=file_id,
         ),
         mimetype,
         disposition='attachment',
         filename=file.orig_name,
-        content_length=file.size,
-        headers={'X-Accel-Buffering': 'no'},
-        on_finalize=lambda completed: finalize_reserved_download(file.id, completed)
+        content_length=reservation['size'],
+        headers={**_download_headers(reservation), 'X-Accel-Buffering': 'no'},
+        reservation=reservation
     )
 
 @app.route('/f/<share_token>/folder/<int:subfolder_id>/<foldername>.zip')

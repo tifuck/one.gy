@@ -291,6 +291,30 @@ def permanently_delete_folder_recursive(folder_id, _paths_to_delete=None, retent
 
     return _paths_to_delete
 
+def _reserve_restored_folder_names(folders):
+    """Keep both siblings when a name was reused during trash retention.
+    The lifecycle lock serializes all placements, including the drive root."""
+    plain = [folder for folder in folders if folder.encrypted_name is None]
+    if not plain:
+        return
+    parents = {folder.parent_id for folder in plain}
+    scope = Folder.parent_id.in_(parents - {None})
+    if None in parents:
+        scope = db.or_(scope, Folder.parent_id.is_(None))
+    taken = {(parent, _normalize_plaintext_folder_name(name)) for parent, name in
+             db.session.query(Folder.parent_id, Folder.name).filter(
+                 Folder.user_id == plain[0].user_id, Folder.is_trashed == False,
+                 Folder.encrypted_name.is_(None), scope)}
+    for folder in plain:
+        original = folder.name
+        number = 1
+        while (folder.parent_id, _normalize_plaintext_folder_name(folder.name)) in taken:
+            suffix = ' (restored)' if number == 1 else f' (restored {number})'
+            folder.name = original[:255 - len(suffix)] + suffix
+            number += 1
+        taken.add((folder.parent_id, _normalize_plaintext_folder_name(folder.name)))
+
+
 def restore_folder_recursive(folder_id, user_folders=None):
     """Recursively restore a folder, its subfolders, and their files from trash.
     Uses bulk-load + BFS instead of per-subfolder recursive queries.
@@ -328,6 +352,7 @@ def restore_folder_recursive(folder_id, user_folders=None):
     # has actually re-parented it, otherwise a failed/late re-parent loses the
     # only record of where the subtree belonged. Descendants keep their live
     # parent_id, so clearing theirs is safe.
+    _reserve_restored_folder_names(folder_map[fid] for fid in all_folder_ids if fid in folder_map)
     # A past expiry is dropped, or cleanup would trash the folder again.
     now = datetime.now(timezone.utc)
     for fid in all_folder_ids:
@@ -335,6 +360,8 @@ def restore_folder_recursive(folder_id, user_folders=None):
         if fld:
             fld.is_trashed = False
             fld.trashed_at = None
+            fld.link_encrypted_name_key = None
+            fld.link_name_key_nonce = None
             if fid != folder_id:
                 fld.original_parent_id = None
             if fld.expires_at is not None and _utc_aware(fld.expires_at) <= now:
@@ -354,6 +381,7 @@ def restore_folder_recursive(folder_id, user_folders=None):
     for file in stale_rows:
         print(f'[TRASH] Detaching stale foreign-owner file {file.id} from restored folder tree {folder_id} '
               f'(owner {file.registered_user_id} != {root_folder.user_id})')
+        _clear_file_folder_link_key(file)
         file.folder_id = None
     # AUDIT FIX (finding 11): files that were restored to the drive root
     # EARLIER, while this folder was still trashed, kept their
@@ -377,6 +405,7 @@ def restore_folder_recursive(folder_id, user_folders=None):
         if file.original_folder_id in read_only:
             continue
         print(f'[TRASH] Re-joining file {file.id} to restored folder {file.original_folder_id} (retained breadcrumb)')
+        _clear_file_folder_link_key(file)
         file.folder_id = file.original_folder_id
         file.original_folder_id = None
     # Same for subfolders restored to the root earlier (child restored before parent).
@@ -396,10 +425,15 @@ def restore_folder_recursive(folder_id, user_folders=None):
             print(f'[TRASH] Not re-joining folder {fld.id} to restored folder {fld.original_parent_id}: it would form a cycle; '
                   f'keeping it at the drive root with its breadcrumb')
             continue
-        print(f'[TRASH] Re-joining folder {fld.id} to restored folder {fld.original_parent_id} (retained breadcrumb)')
-        fld.parent_id = fld.original_parent_id
-        fld.original_parent_id = None
+        # This is a live subtree: use normal move checks and share-key
+        # invalidation. On conflict leave the subtree and breadcrumb at root.
+        if fld.client_dedupe_token and Folder.query.filter_by(
+                user_id=fld.user_id, parent_id=fld.original_parent_id,
+                client_dedupe_token=fld.client_dedupe_token).first():
+            continue
+        _move_folder_to_parent(fld, fld.original_parent_id, fld.user_id)
     for file in files_in_folders:
+        _clear_file_folder_link_key(file)
         if file.id not in trashed_with_root:
             # AUDIT FIX D11: this file was trashed on its own, so it must stay in
             # the trash -- but leaving is_trashed=True while folder_id points at a
@@ -442,13 +476,14 @@ def trash():
                            current_folder=None,
                            root_folder_name=user.root_folder_name or 'FILES')
 
-def _restore_trashed_file(file, user):
-    """Bring one trashed file back. Caller holds the quota + lifecycle locks,
-    has checked quota and commits."""
+def _restore_trashed_file(file, user, parent_lookup=None):
+    """Bring one trashed file back. Caller holds the lifecycle lock and commits."""
+    _clear_file_folder_link_key(file)
     # Restore to original folder if it still exists and is not trashed
     # A read-only backup never takes a restored file back: it lands at the root.
     if file.original_folder_id:
-        original_folder = Folder.query.filter_by(id=file.original_folder_id, user_id=user.id).first()
+        original_folder = (parent_lookup.get(file.original_folder_id) if parent_lookup is not None else
+                           Folder.query.filter_by(id=file.original_folder_id, user_id=user.id).first())
         if original_folder and not original_folder.is_trashed and not _backup_read_only(original_folder.id):
             file.folder_id = file.original_folder_id
             file.original_folder_id = None  # breadcrumb fulfilled
@@ -543,27 +578,7 @@ def restore_all_files():
             }
 
         for file in trashed_files:
-            if file.original_folder_id:
-                original_folder = _parent_lookup.get(file.original_folder_id)
-                if original_folder and not original_folder.is_trashed and not _backup_read_only(original_folder.id):
-                    file.folder_id = file.original_folder_id
-                    file.original_folder_id = None  # breadcrumb fulfilled
-                elif original_folder:
-                    # AUDIT FIX (finding 11): folder exists but is still
-                    # trashed -- restore to root, KEEP the breadcrumb so the
-                    # folder restore can re-associate this file.
-                    file.folder_id = None
-                else:
-                    file.folder_id = None
-                    file.original_folder_id = None  # folder gone; breadcrumb dead
-            else:
-                file.folder_id = None
-
-            file.is_trashed = False
-            file.trashed_at = None
-            file.trashed_via_folder = False
-            file.trashed_by_device_id = None
-            touch_folder(file.folder_id)
+            _restore_trashed_file(file, user, _parent_lookup)
             restored_files += 1
 
         db.session.commit()
@@ -832,26 +847,7 @@ def bulk_restore():
             file = files_map.get(file_id)
             if not file or not file.is_trashed:
                 continue
-            if file.original_folder_id:
-                original_folder = _parent_lookup.get(file.original_folder_id)
-                if original_folder and not original_folder.is_trashed and not _backup_read_only(original_folder.id):
-                    file.folder_id = file.original_folder_id
-                    file.original_folder_id = None  # breadcrumb fulfilled
-                elif original_folder:
-                    # AUDIT FIX (finding 11): folder exists but is still
-                    # trashed -- restore to root, KEEP the breadcrumb so the
-                    # folder restore can re-associate this file.
-                    file.folder_id = None
-                else:
-                    file.folder_id = None
-                    file.original_folder_id = None  # folder gone; breadcrumb dead
-            else:
-                file.folder_id = None
-            file.is_trashed = False
-            file.trashed_at = None
-            file.trashed_via_folder = False
-            file.trashed_by_device_id = None
-            touch_folder(file.folder_id)
+            _restore_trashed_file(file, user, _parent_lookup)
             restored += 1
 
         db.session.commit()

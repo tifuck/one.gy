@@ -71,7 +71,8 @@ func (r *run) newPair(it *item) {
 	case !r.k.down && r.cfg.Versioning:
 		r.upload(it, p, n.ContentVersion, "upload-only sync: replaces the one.gy file (kept as a version)")
 	case !r.k.down:
-		r.issue("conflict", p, "A different file with this name is already on one.gy, but this sync only uploads.", "keep_local", "keep_remote", "ignore")
+		r.issues = append(r.issues, Issue{Kind: "conflict", Path: p, Message: "A different file with this name is already on one.gy, but this sync only uploads.",
+			Review: ReviewKey(e, n.RemoteNode, nil), Actions: []string{"keep_local", "keep_remote", "ignore"}})
 		r.stallPath(p)
 	case r.initial() == "remote_source":
 		r.download(n, p, expect(e), nil, "one.gy is the source")
@@ -88,7 +89,7 @@ func (r *run) replaceRemote(it *item, p string) {
 		return
 	}
 	r.create(it.l, p, it.rn.Name, nil, "this computer is the source")
-	r.add(Op{Kind: TrashRemote, Path: p, EntryKind: it.rn.Kind, RemoteID: it.rn.ID, RemoteSeq: it.rn.Seq, Size: it.rn.Size,
+	r.add(Op{Kind: TrashRemote, Path: p, EntryKind: it.rn.Kind, RemoteID: it.rn.ID, RemoteSeq: it.rn.Seq, Size: it.rn.Size, AfterUpload: true,
 		Reason: "replaced by this computer's version (moved to the one.gy trash)"})
 }
 
@@ -96,10 +97,8 @@ func (r *run) localOnly(p string, e *localEntry) {
 	it := &item{kind: e.Kind, lpath: p, l: e}
 	switch {
 	case !r.k.up:
-		r.newDeletes[len(r.ops)] = true
 		r.deleteLocal(it, "download-only sync: local additions are reverted")
 	case r.k.down && r.initial() == "remote_source":
-		r.newDeletes[len(r.ops)] = true
 		r.deleteLocal(it, "one.gy is the source")
 	case r.localDests[r.key(p)]:
 		r.conflictCopy(e, nil, r.lp(p), nil, "a one.gy item arrives at this name")

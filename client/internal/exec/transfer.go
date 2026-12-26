@@ -98,8 +98,9 @@ type Transfer struct {
 	cancelReq bool
 	keep      bool // cancelReq: what was sent stays to be continued (Pool.Stop)
 	result    *UploadResult
-	prep      bool // active in Prepare: holds a preparing place, not a transfer slot
-	slot      bool // holds a transfer slot (Start until Release or Finish)
+	pending   *heldUpload // retained for CLI polling until manual.ack or expiry
+	prep      bool        // active in Prepare: holds a preparing place, not a transfer slot
+	slot      bool        // holds a transfer slot (Start until Release or Finish)
 	started   time.Time
 	finished  time.Time
 	lastEmit  time.Time
@@ -740,12 +741,19 @@ func (p *Pool) Settle(syncID string, n int64) {
 	p.mu.Unlock()
 }
 
+// A disconnected CLI can resume from the durable record after the pool hold expires.
+const resultHold = 24 * time.Hour
+
+func (t *Transfer) forgettable() bool {
+	return !t.finished.IsZero() && (t.pending == nil || time.Since(t.finished) >= resultHold)
+}
+
 // forgetOldLocked keeps the newest keepFinished finished transfers (a long
 // run of small files would otherwise grow the list without end).
 func (p *Pool) forgetOldLocked() {
 	var fin []*Transfer
 	for _, t := range p.all {
-		if t.state == TDone || t.state == TFailed || t.state == TCancelled {
+		if t.forgettable() {
 			fin = append(fin, t)
 		}
 	}
@@ -758,11 +766,11 @@ func (p *Pool) forgetOldLocked() {
 	}
 }
 
-// ClearCompleted forgets finished transfers.
+// ClearCompleted forgets finished transfers except results awaiting the CLI.
 func (p *Pool) ClearCompleted() {
 	p.mu.Lock()
 	for id, t := range p.all {
-		if t.state == TDone || t.state == TFailed || t.state == TCancelled {
+		if t.forgettable() {
 			delete(p.all, id)
 		}
 	}

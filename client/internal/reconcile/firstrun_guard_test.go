@@ -70,6 +70,9 @@ func TestFirstRunMassDelete(t *testing.T) {
 	}
 	w.cfg.Type = "mirror"
 	check("mirror folder", w, DeleteLocal, "remote", 61)
+	w.cfg.MassDeleteRemote = ""
+	w.rf("u", "root", "big", "y", 1, 1)
+	check("mirror file replacing folder", w, DeleteLocal, "remote", 61)
 
 	// Few items: no question.
 	w = newWorld().lf("a", "L1", "x").lf("b", "L2", "x")

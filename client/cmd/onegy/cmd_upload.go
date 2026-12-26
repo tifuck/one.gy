@@ -44,19 +44,6 @@ type uploadStreamResult struct {
 	local bool
 }
 
-type uploadPartWriter struct {
-	w        io.Writer
-	writeErr error
-}
-
-func (w *uploadPartWriter) Write(p []byte) (int, error) {
-	n, err := w.w.Write(p)
-	if err != nil {
-		w.writeErr = err
-	}
-	return n, err
-}
-
 func validateUploadResponse(result uploadResponse) (string, error) {
 	if result.DownloadURL == "" || result.MgmtToken == "" {
 		return "", fmt.Errorf("response is missing download_url or management_token")
@@ -233,7 +220,7 @@ type guestFile struct {
 	path string // absolute
 	name string
 	info os.FileInfo
-	slot *resumable.Slot // session uploads only
+	slot *resumable.Slot // kept until the link has been printed
 }
 
 // guestLink is a finished guest upload.
@@ -481,7 +468,7 @@ func (u *guestUploader) session(ctx context.Context, f *guestFile, bar *progress
 	}
 }
 
-func (u *guestUploader) trySession(ctx context.Context, f *guestFile, bar *progress) (*guestLink, error) {
+func guestRecord(f *guestFile) ([]byte, error) {
 	s := f.slot
 	if s.Rec == nil {
 		crypt, err := newUploadCrypto(f.name)
@@ -499,10 +486,20 @@ func (u *guestUploader) trySession(ctx context.Context, f *guestFile, bar *progr
 		rec.Fields = crypt.fields()
 		rec.Secrets = map[string]string{"token": base64.RawURLEncoding.EncodeToString(token), "passphrase": crypt.passphrase}
 		s.Rec = rec
+		return crypt.fileKey, nil
 	}
 	key, err := guestKey(s.Rec)
 	if err != nil {
 		return nil, resumable.ErrRestart
+	}
+	return key, nil
+}
+
+func (u *guestUploader) trySession(ctx context.Context, f *guestFile, bar *progress) (*guestLink, error) {
+	s := f.slot
+	key, err := guestRecord(f)
+	if err != nil {
+		return nil, err
 	}
 	in, err := os.Open(f.path)
 	if err != nil {
@@ -630,23 +627,36 @@ func (c *countReader) Read(p []byte) (int, error) {
 // partial upload can be left behind.
 func (u *guestUploader) oneShot(ctx context.Context, f *guestFile, bar *progress) (*guestLink, error) {
 	bar.set("Uploading", 0)
-	crypt, err := newUploadCrypto(f.name)
+	// A lost response can be the only reference to a committed guest file.
+	// Preserve its passphrase, receipt identity and part bindings across restarts.
+	f.slot = resumable.Memory()
+	if u.stateDir != "" {
+		s, err := resumable.Open(u.stateDir, "guest-shot", baseURL(), f.path,
+			strconv.FormatInt(f.info.Size(), 10), strconv.FormatInt(f.info.ModTime().UnixNano(), 10))
+		if err != nil {
+			return nil, err
+		}
+		f.slot = s
+	}
+	key, err := guestRecord(f)
 	if err != nil {
 		return nil, err
 	}
+	rec := f.slot.Rec
 	client := *u.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if client.Jar, err = cookiejar.New(nil); err != nil {
 		return nil, fmt.Errorf("could not create upload cookie jar: %w", err)
 	}
 	const maxUploadAttempts = 5
 	for attempt := 1; ; attempt++ {
 		sent := func(n int64) { bar.set("Uploading", min(n, f.info.Size())) }
-		result, wait, retryErr, err := sendUploadAttempt(ctx, &client, f.path, f.info, attempt, crypt, sent)
+		result, wait, retryErr, err := sendUploadAttempt(ctx, &client, f, attempt, key, sent)
 		if err != nil {
 			return nil, err
 		}
 		if retryErr == nil {
-			return newGuestLink(result, crypt.passphrase, time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339))
+			return newGuestLink(result, rec.Secrets["passphrase"], time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339))
 		}
 		if attempt == maxUploadAttempts || ctx.Err() != nil {
 			return nil, retryErr
@@ -729,7 +739,7 @@ func (c *uploadCrypto) fields() map[string]string {
 // sendUploadAttempt streams one upload attempt. err is final; retryErr is an
 // ambiguous or passing failure the caller may retry after wait, worded for
 // when no retry is left. sent hears the bytes of the body that went out.
-func sendUploadAttempt(ctx context.Context, client *http.Client, filePath string, info os.FileInfo, attempt int, crypt *uploadCrypto, sent func(int64)) (result uploadResponse, wait time.Duration, retryErr error, err error) {
+func sendUploadAttempt(ctx context.Context, client *http.Client, f *guestFile, attempt int, key []byte, sent func(int64)) (result uploadResponse, wait time.Duration, retryErr error, err error) {
 	uploadCtx, cancelUpload := context.WithCancel(ctx)
 	pipeReader, pipeWriter := io.Pipe()
 	writer := multipart.NewWriter(pipeWriter)
@@ -746,7 +756,7 @@ func sendUploadAttempt(ctx context.Context, client *http.Client, filePath string
 			}
 			streamDone <- stream
 		}()
-		stream = writeUploadBody(writer, filePath, info, attempt, crypt)
+		stream = writeUploadBody(writer, f, attempt, key)
 	}()
 
 	req, err := http.NewRequestWithContext(uploadCtx, "POST", baseURL()+"/upload", &countReader{r: pipeReader, sent: sent})
@@ -757,6 +767,7 @@ func sendUploadAttempt(ctx context.Context, client *http.Client, filePath string
 		return result, 0, nil, fmt.Errorf("could not create upload request: %w", err)
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("X-Upload-Token", f.slot.Rec.Secrets["token"])
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("Referer", baseURL()+"/")
 
@@ -768,7 +779,7 @@ func sendUploadAttempt(ctx context.Context, client *http.Client, filePath string
 		if streamResult.err != nil && streamResult.local {
 			return result, 0, nil, streamResult.err
 		}
-		return result, 0, fmt.Errorf("upload request failed: %w; the server response was ambiguous and the upload may have completed (upload ID %s)", requestErr, crypt.uploadID), nil
+		return result, 0, fmt.Errorf("upload request failed: %w; the server response was ambiguous and the upload may have completed (upload ID %s)", requestErr, f.slot.Rec.UploadID), nil
 	}
 
 	respBody, readErr := readBoundedResponse(resp.Body)
@@ -787,7 +798,7 @@ func sendUploadAttempt(ctx context.Context, client *http.Client, filePath string
 		if strings.HasPrefix(readErr.Error(), "response exceeds ") {
 			return result, 0, nil, fmt.Errorf("server returned HTTP 200 but its response was invalid: %w", readErr)
 		}
-		return result, 0, fmt.Errorf("server returned HTTP 200 but its response could not be read: %w; the upload may have completed (upload ID %s)", readErr, crypt.uploadID), nil
+		return result, 0, fmt.Errorf("server returned HTTP 200 but its response could not be read: %w; the upload may have completed (upload ID %s)", readErr, f.slot.Rec.UploadID), nil
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
@@ -805,22 +816,22 @@ func sendUploadAttempt(ctx context.Context, client *http.Client, filePath string
 	}
 
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return result, 0, nil, fmt.Errorf("server returned HTTP 200 but its response was invalid: %w; the upload may have completed (upload ID %s)", err, crypt.uploadID)
+		return result, 0, nil, fmt.Errorf("server returned HTTP 200 but its response was invalid: %w; the upload may have completed (upload ID %s)", err, f.slot.Rec.UploadID)
 	}
 	return result, 0, nil, nil
 }
 
 // writeUploadBody encrypts the source into the multipart body (file part
 // first, then the crypto metadata fields) for one attempt.
-func writeUploadBody(writer *multipart.Writer, filePath string, info os.FileInfo, attempt int, crypt *uploadCrypto) uploadStreamResult {
+func writeUploadBody(writer *multipart.Writer, f *guestFile, attempt int, key []byte) uploadStreamResult {
+	filePath, info, rec := f.path, f.info, f.slot.Rec
 	in, err := os.Open(filePath)
 	if err != nil {
 		return uploadStreamResult{fmt.Errorf("could not open file: %w", err), true}
 	}
 	defer in.Close()
 
-	// Re-stat the open descriptor so each attempt encrypts exactly the
-	// inode and size it opened, and detects mutation while reading it.
+	// Bind the bytes before sealing, including retries with unchanged stat data.
 	st, err := in.Stat()
 	if err != nil {
 		return uploadStreamResult{fmt.Errorf("could not stat open file: %w", err), true}
@@ -836,14 +847,39 @@ func writeUploadBody(writer *multipart.Writer, filePath string, info os.FileInfo
 	if err != nil {
 		return uploadStreamResult{err: fmt.Errorf("could not create form file: %w", err)}
 	}
-	trackedPart := &uploadPartWriter{w: part}
-	if err := e2ee.EncryptStream(in, trackedPart, crypt.fileKey, st.Size()); err != nil {
-		return uploadStreamResult{fmt.Errorf("encryption failed: %w", err), trackedPart.writeErr == nil}
+	sealer, err := e2ee.NewSealer(key, rec.Header)
+	if err != nil {
+		return uploadStreamResult{err, true}
 	}
-
-	fields := crypt.fields()
-	fields["e2e"], fields["is_temp"] = "true", "true"
-	fields["upload_id"], fields["user_id"] = crypt.uploadID, crypt.uploadID
+	if _, err := part.Write(rec.Header); err != nil {
+		return uploadStreamResult{err: err}
+	}
+	left := st.Size()
+	buf := make([]byte, min(left, e2ee.ChunkSize)+e2ee.FrameOverhead)
+	for i := 0; i < e2ee.ChunkCount(st.Size()); i++ {
+		n := int(min(left, e2ee.ChunkSize))
+		plain := buf[4 : 4+n]
+		if _, err := io.ReadFull(in, plain); err != nil {
+			return uploadStreamResult{err, true}
+		}
+		if err := f.slot.BindPart(key, i, plain); err != nil {
+			return uploadStreamResult{err, true}
+		}
+		if _, err := part.Write(sealer.Seal(i, buf, n)); err != nil {
+			return uploadStreamResult{err: err}
+		}
+		left -= int64(n)
+	}
+	if n, err := in.Read(buf[:1]); n != 0 || err != io.EOF {
+		return uploadStreamResult{resumable.ErrChanged, true}
+	}
+	if end, err := os.Stat(filePath); err != nil || !os.SameFile(end, st) || end.Size() != st.Size() || !end.ModTime().Equal(st.ModTime()) {
+		return uploadStreamResult{resumable.ErrChanged, true}
+	}
+	fields := map[string]string{"e2e": "true", "is_temp": "true", "upload_id": rec.UploadID}
+	for name, value := range rec.Fields {
+		fields[name] = value
+	}
 	for name, value := range fields {
 		if err := writer.WriteField(name, value); err != nil {
 			return uploadStreamResult{err: fmt.Errorf("could not write form field %s: %w", name, err)}

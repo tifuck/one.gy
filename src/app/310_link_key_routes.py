@@ -64,12 +64,16 @@ def regenerate_file_link(file_id):
         # race the PK rotation below, and the staged copy must still be the
         # committed payload.
         db.session.rollback()
-        file = db.session.get(File, file_id, populate_existing=True)
+        if file.registered_user_id:
+            _sync_lock_user_row(file.registered_user_id)
+        file = db.session.get(File, file_id, populate_existing=True, with_for_update=True)
         if not file or file.is_trashed:
             return jsonify({'error': 'FILE NOT FOUND'}), 404
         if (file.filename, file.disk_size, file.payload_checksum) != staged:
             return jsonify({'error': 'FILE CHANGED DURING REGENERATE, TRY AGAIN'}), 409
 
+        if file.download_reserved:
+            return jsonify({'error': 'DOWNLOAD IN PROGRESS, TRY AGAIN'}), 409
         old_id = file.id
         old_filename = file.filename
         old_code = file.short_code
@@ -126,17 +130,25 @@ def regenerate_file_link(file_id):
             if sync_owner:
                 _sync_lock_user_row(sync_owner)
             db.session.execute(
-                db.text('UPDATE file SET id = :new_id, filename = :new_filename WHERE id = :old_id'),
+                db.text('UPDATE file SET id = :new_id, filename = :new_filename, '
+                        'encrypted_meta = NULL, meta_nonce = NULL WHERE id = :old_id'),
                 {'new_id': new_id, 'new_filename': new_filename, 'old_id': old_id}
             )
             # AUDIT FIX (A1): versions and open/committed sync uploads reference
             # the live id without an FK; left on old_id the versions were reaped.
             db.session.execute(
-                db.text('UPDATE file SET version_of_id = :new_id WHERE version_of_id = :old_id'),
+                db.text('UPDATE file SET version_of_id = :new_id, encrypted_meta = NULL, '
+                        'meta_nonce = NULL WHERE version_of_id = :old_id'),
                 {'new_id': new_id, 'old_id': old_id}
             )
-            SyncUploadSession.query.filter_by(replace_file_id=old_id).update(
-                {'replace_file_id': new_id, 'file_id': new_id}, synchronize_session=False)
+            # Metadata authenticates the old live UUID, including in versions
+            # and in replacement jobs that haven't published their bytes yet.
+            for pending in SyncUploadSession.query.filter_by(replace_file_id=old_id).with_for_update().all():
+                pending.replace_file_id = pending.file_id = new_id
+                if pending.meta_json:
+                    spec = json.loads(pending.meta_json)
+                    spec.update(encrypted_meta=None, meta_nonce=None)
+                    pending.meta_json = json.dumps(spec)
             for upload_model in (SyncUploadSession, UploadSession):
                 upload_model.query.filter_by(committed_file_id=old_id).update(
                     {'committed_file_id': new_id}, synchronize_session=False)
@@ -191,6 +203,9 @@ def regenerate_file_link(file_id):
             _commit_with_short_code_retry(file)
         except Exception as e:
             db.session.rollback()
+            if not _payload_confirmed_unowned(new_id):
+                print(f'[FILE] Uncertain commit during regenerate; preserving {new_id} and its thumbnails: {e}')
+                return jsonify({'error': 'REGENERATE OUTCOME UNCERTAIN, REFRESH FILES'}), 500
             # Remove the copy since the DB update failed (original file is still intact)
             try:
                 if storage.file_exists(new_filename):
@@ -234,8 +249,10 @@ def regenerate_file_link(file_id):
 def regenerate_folder_link(folder_id):
     """Regenerate the share link for a folder by assigning a new share_token.
     This invalidates the old share URL."""
-    user = _current_session_user()
-    folder = Folder.query.filter_by(id=folder_id, user_id=user.id, is_trashed=False).first()
+    user_id = _current_session_user().id
+    db.session.rollback()
+    _sync_lock_user_row(user_id)
+    folder = Folder.query.filter_by(id=folder_id, user_id=user_id, is_trashed=False).first()
     if not folder:
         return jsonify({'error': 'FOLDER NOT FOUND'}), 404
 
@@ -259,6 +276,16 @@ def regenerate_folder_link(folder_id):
     new_share_url = f'https://{domain}/f/{folder.share_token}'
     print(f'[FOLDER] Regenerated share link for folder: {_log_safe(folder.name)} (old token: {old_token}, new token: {folder.share_token})')
     return jsonify({'success': True, 'share_url': new_share_url, 'share_token': folder.share_token})
+
+def _link_key_context_matches(file, data, scope):
+    """Check the inputs used to produce this wrap under the owner and file row locks."""
+    if not file.encrypted_file_key or data.get('expected_encrypted_file_key') != file.encrypted_file_key:
+        return False
+    if scope == 'folder':
+        token = (_effective_folder_share_info(file.folder_id) or {}).get('share_token')
+        return bool(token and data.get('folder_link_share_token') == token)
+    return True
+
 
 @app.route('/f/<file_id>/link-key', methods=['POST'])
 @limiter.limit(file_ops_rate_limit)
@@ -295,6 +322,14 @@ def set_link_key(file_id):
     if _wrap_err:
         return _wrap_err
     
+    user_id = _link_key_user.id
+    db.session.rollback()
+    _sync_lock_user_row(user_id)
+    file = File.query.filter_by(id=file_id, registered_user_id=user_id, is_e2e_encrypted=True,
+                                is_trashed=False).populate_existing().with_for_update().first()
+    if not file or file.id != file_id or not _link_key_context_matches(file, data, scope):
+        return jsonify({'error': 'FILE OR SHARE KEY CHANGED, REFRESH AND TRY AGAIN'}), 409
+
     # Store link-wrapped key in separate columns (does NOT overwrite the primary key)
     # The primary encrypted_file_key stays master-key-wrapped for the owner's own access
     if scope == 'folder':
@@ -319,8 +354,11 @@ def set_folder_link_secret(folder_id):
     so the server no longer stores or returns it.
     
     If this folder is a child of a browsable ancestor, the ancestor is marked instead."""
-    user = _current_session_user()
-    folder = Folder.query.filter_by(id=folder_id, user_id=user.id, is_trashed=False).first()
+    user_id = _current_session_user().id
+    data = request.get_json(silent=True)
+    db.session.rollback()
+    _sync_lock_user_row(user_id)
+    folder = _lock_live_folder_for_placement(folder_id, user_id)
     if not folder:
         return jsonify({'error': 'FOLDER NOT FOUND'}), 404
     
@@ -337,6 +375,9 @@ def set_folder_link_secret(folder_id):
                 return jsonify({'success': True, 'redirected_to_ancestor': True, 'ancestor_share_token': browsable_ancestor.share_token})
             target_folder = browsable_ancestor
     
+    if isinstance(data, dict) and 'folder_link_share_token' in data and (
+            not target_folder.is_browsable or data['folder_link_share_token'] != target_folder.share_token):
+        return jsonify({'error': 'FOLDER SHARE CHANGED, REFRESH AND TRY AGAIN'}), 409
     target_folder.is_link_shared = True
     db.session.commit()
     
@@ -420,11 +461,21 @@ def batch_set_folder_name_link_keys():
         if wrap_err:
             return wrap_err
         wraps[folder_id] = item
-    folders = _name_link_key_folders(user.id).filter(Folder.id.in_(list(wraps))).all()
+    user_id = user.id
+    db.session.rollback()
+    _sync_lock_user_row(user_id)
+    folders = _name_link_key_folders(user_id).filter(Folder.id.in_(list(wraps))).with_for_update().all()
     keyed = []
+    locked = {f.id: f for f in folders}
     for folder in folders:
+        wrap = wraps[folder.id]
+        if 'expected_encrypted_name_key' in wrap and folder.encrypted_name_key != wrap['expected_encrypted_name_key']:
+            continue
+        if 'folder_link_share_token' in wrap and not _locked_link_target_matches(
+                folder.id, user_id, wrap['folder_link_share_token'], locked):
+            continue
         if folder.encrypted_name_key:
-            _store_name_link_key(folder, wraps[folder.id])
+            _store_name_link_key(folder, wrap)
             keyed.append(folder.id)
     db.session.commit()
     print(f'[FOLDER] Link name keys set for {len(keyed)} folders')
@@ -458,6 +509,7 @@ def encrypt_folder_name(folder_id):
         print(f'[FOLDER] Rejected encrypt-name for folder id={folder_id}: {err_msg}')
         return jsonify({'error': err_msg}), 400
     
+    folder.is_e2e = True
     folder.encrypted_name = enc_name
     folder.name_nonce = enc_nonce
     folder.encrypted_name_key = enc_key
@@ -829,22 +881,16 @@ def download_encrypted(file_id):
         return _build_streaming_response(
             lambda: iter(()), 'application/octet-stream', content_length=file.disk_size)
 
-    # Owner preview/play must not consume share-link slots. Deliberate downloads
-    # omit ?preview=1 and still increment. Visitors cannot skip the counter.
-    owner_preview = is_owner and request.args.get('preview') == '1'
-    if not owner_preview:
-        success, error = check_and_increment_download(file)
-        if not success:
-            if error == 'limit_reached':
-                return 'Download limit reached', 410
-            return render_template('notfound.html',
-                title='DOWNLOAD UNAVAILABLE',
-                subtitle='THIS FILE COULD NOT BE DOWNLOADED AT THIS TIME',
-                detail='THE DOWNLOAD CHECK FAILED. THE FILE MAY HAVE BEEN REMOVED'), 404
+    generation = _download_generation(file)
+    file_id = file.id
+    guest_owner = (file.registered_user_id is None and file.is_temp_upload and
+                   (session.get('user_id') == file.user_id or
+                    (file.manager_cookie_id and request.cookies.get('onegy_manager') == file.manager_cookie_id)))
+    owner_preview = (is_owner or guest_owner) and request.args.get('preview') == '1'
 
     # Send the raw encrypted data back to client for decryption.
     # E2E files are NOT Fernet encrypted - they're stored as-is from client encryption.
-    response_headers = {}
+    response_headers = _download_headers(generation)
     # Legacy E2E metadata (old passphrase-based system)
     if file.e2e_salt:
         response_headers['X-E2E-Salt'] = file.e2e_salt
@@ -861,16 +907,22 @@ def download_encrypted(file_id):
     
     expose_headers = 'X-E2E-Salt, X-E2E-IV, X-Encrypted-File-Key, X-File-Key-Nonce, X-File-Key-Salt'
     response_headers['Access-Control-Expose-Headers'] = expose_headers
-    # Download count was already atomically incremented above.
+    reservation = None
+    if not owner_preview:
+        success, error, reservation = check_and_reserve_download(file, generation)
+        if not success:
+            if error == 'limit_reached':
+                return 'Download limit reached', 410
+            return 'FILE CHANGED', 409
     # Verify on-disk size + SHA-256 matches what was recorded at upload time
     # so silent corruption of the encrypted blob produces an [ERROR] log line
     # and aborts the response. AUDIT Tier 0 #1.
     return _build_streaming_response(
         lambda: _iter_file_chunks(
             encrypted_path,
-            expected_checksum=file.payload_checksum,
-            expected_size=file.disk_size,
-            file_id=file.id,
+            expected_checksum=generation['payload_checksum'],
+            expected_size=generation['disk_size'],
+            file_id=file_id,
             corruption_kind='e2ee-payload',
         ),
         'application/octet-stream',
@@ -879,8 +931,8 @@ def download_encrypted(file_id):
         # bytes actually sent, already integrity-checked above) -- file.size
         # is the PLAINTEXT size and clients saw a body shorter/longer than
         # the advertised length whenever the E2EE framing overhead differed.
-        content_length=file.disk_size,
+        content_length=generation['disk_size'],
         headers=response_headers,
-        on_finalize=(None if owner_preview else (lambda completed: finalize_reserved_download(file.id, completed)))
+        reservation=reservation
     )
 

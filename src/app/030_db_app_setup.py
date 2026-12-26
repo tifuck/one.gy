@@ -263,12 +263,10 @@ def _work_dir_last_activity(path):
         return None
     return newest
 
-def _progress_path(file_id):
-    """Return path to progress file for a given upload, sanitizing the file_id"""
-    import re
-    if not re.match(r'^[0-9a-zA-Z_\-]+$', file_id):
-        return os.path.join(_PROGRESS_DIR, 'invalid.json')
-    return os.path.join(_PROGRESS_DIR, file_id + '.json')
+def _progress_path(file_id, owner=None):
+    owner = owner or _progress_owner_token()
+    key = hashlib.sha256(f'{owner}:{file_id}'.encode('utf-8')).hexdigest()
+    return os.path.join(_PROGRESS_DIR, f'upload_{key}.json')
 
 def _progress_owner_token():
     # /upload pins the identity the browser had BEFORE it minted a guest id,
@@ -276,10 +274,14 @@ def _progress_owner_token():
     pinned = getattr(g, '_progress_owner_token', None) if has_request_context() else None
     if pinned:
         return pinned
-    sid = session.get('sid') or ''
+    if not has_request_context():
+        return hashlib.sha256(b':::').hexdigest()[:32]
+    sid = session.get('sid') or session.get('csrf_token') or ''
     guest = session.get('user_id') or ''
     uid = session.get('logged_in_user_id') or ''
     mgr = request.cookies.get('onegy_manager') or ''
+    if not (sid or guest or uid or mgr) and request.headers.get('X-Upload-Token'):
+        return hashlib.sha256(request.headers['X-Upload-Token'].encode()).hexdigest()[:32]
     return hashlib.sha256(f'{sid}:{guest}:{uid}:{mgr}'.encode('utf-8')).hexdigest()[:32]
 
 
@@ -296,12 +298,15 @@ def set_upload_progress(file_id, phase, percent, speed=None):
     the temp file is removed if anything fails."""
     tmp_path = None
     try:
+        if not g.get('_progress_attempt'):
+            g._progress_attempt = f'{time.time_ns():020d}:{uuid.uuid4().hex}'
         data = json.dumps({
             'phase': phase,
             'percent': percent,
             'speed': speed,
             'timestamp': time.time(),
             'owner': _progress_owner_token(),
+            'attempt': g._progress_attempt,
         })
         path = _progress_path(file_id)
         fd, tmp_path = tempfile.mkstemp(
@@ -310,8 +315,18 @@ def set_upload_progress(file_id, phase, percent, speed=None):
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = None
+        lock = _acquire_scoped_lock(path, prefix='progress')
+        try:
+            try:
+                with open(path) as current:
+                    if json.load(current).get('attempt', '') > g._progress_attempt:
+                        return  # A newer attempt already owns this progress id.
+            except FileNotFoundError:
+                pass
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            _release_scoped_lock(lock)
     except Exception as e:
         print(f'[ERROR] Failed to write upload progress for {file_id}: {e}')
     finally:
@@ -331,6 +346,7 @@ def get_upload_progress(file_id):
         if owner and not hmac.compare_digest(str(owner), _progress_owner_token()):
             return None
         data.pop('owner', None)
+        data.pop('attempt', None)
         return data
     except (FileNotFoundError, json.JSONDecodeError):
         return None
@@ -338,14 +354,27 @@ def get_upload_progress(file_id):
         print(f'[ERROR] Failed to read upload progress for {file_id}: {e}')
         return None
 
-def clear_upload_progress(file_id):
-    """Remove progress tracking for a completed upload"""
+def clear_upload_progress(file_id, owner=None, attempt=None):
+    """An older request's timer must never unlink a newer attempt's progress."""
+    path = _progress_path(file_id, owner)
+    if has_request_context():
+        attempt = attempt or g.get('_progress_attempt')
+        if not attempt:
+            return
+    lock = None
     try:
-        os.remove(_progress_path(file_id))
+        lock = _acquire_scoped_lock(path, prefix='progress')
+        if attempt:
+            with open(path) as f:
+                if json.load(f).get('attempt') != attempt:
+                    return
+        os.remove(path)
     except FileNotFoundError:
         pass
     except Exception as e:
         print(f'[ERROR] Failed to clear upload progress for {file_id}: {e}')
+    finally:
+        _release_scoped_lock(lock)
 
 # ─── Purge progress tracking (background local purge) ──────────────────
 _PURGE_PROGRESS_FILE = os.path.join(_PROGRESS_DIR, 'purge_local.json')

@@ -1101,7 +1101,8 @@
       headers: {
         'Content-Type': 'application/octet-stream',
         'X-Requested-With': 'XMLHttpRequest',
-        'X-CSRFToken': getCSRFToken()
+        'X-CSRFToken': getCSRFToken(),
+        'X-Expected-Content-Version': encInfo.contentVersion
       },
       body: encoded
     })
@@ -1200,7 +1201,8 @@
       method: 'POST',
       headers: {
         'X-Requested-With': 'XMLHttpRequest',
-        'X-CSRFToken': getCSRFToken()
+        'X-CSRFToken': getCSRFToken(),
+        'X-Expected-Content-Version': encInfo.contentVersion
       },
       body: formData
     })
@@ -1559,6 +1561,10 @@
     _markTextEditorModified(ed)
     if (!ed.isModified || ed.saving || !_textEditorIsCurrent(ed)) return
 
+    if (!ed.encInfo.contentVersion) {
+      _setEditorStatus(els, 'Missing file version. Reopen the file.', 'error')
+      return
+    }
     ed.saving = true
     const currentText = _editorText(els.codeEl)
     const submittedRevision = ed.editRevision
@@ -1575,7 +1581,8 @@
         response = await saveFileContent(ed.fileId, currentText, ed.encInfo)
       }
 
-      if (response.success) {
+      if (response.success === true) {
+        ed.encInfo.contentVersion = response.content_version
         ed.savedRevision = submittedRevision
         ed.editor._originalText = currentText
         if (!_textEditorIsCurrent(ed)) return
@@ -1598,6 +1605,14 @@
 
   function _onTextEditorSaved(ed, response, submittedRevision) {
     const els = ed.els
+    const downloadBtn = document.getElementById('previewDownloadBtn')
+    if (downloadBtn) {
+      const bytes = encodeTextBytes(ed.editor._originalText, ed.encInfo)
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'text/plain' }))
+      _clearPreviewBlobUrls()
+      _previewBlobUrls.push(url)
+      downloadBtn.href = url
+    }
     if (ed.editRevision === submittedRevision) {
       ed.isModified = false
       _setEditorStatus(els, 'Saved', 'saved')
@@ -1663,7 +1678,7 @@
         return
       }
 
-      const encResp = await fetch('/f/' + fileId + '/encrypted', { signal })
+      const encResp = await fetch('/f/' + fileId + '/encrypted?preview=1', { signal })
       if (!_isPreviewCurrent(generation)) return
       if (!encResp.ok) {
         previewBody.innerHTML = '<div class="preview-error">FAILED TO FETCH ENCRYPTED FILE</div>'
@@ -1714,6 +1729,7 @@
         const textBytes = await decrypted.arrayBuffer()
         if (!_isPreviewCurrent(generation)) return
         const decodedText = decodeTextBytes(textBytes)
+        decodedText.contentVersion = encResp.headers.get('X-Content-Version')
         decodedText.eol = detectEol(decodedText.text)
         const text = decodedText.text
         const blob = new Blob([decrypted], { type: 'text/plain' })
@@ -1902,11 +1918,13 @@
           // An error page must not be decoded into the editable editor.
           if (!r.ok) throw new Error('HTTP ' + r.status)
           const contentLength = parseInt(r.headers.get('Content-Length') || '0', 10)
-          return r.arrayBuffer().then(buf => ({ buf, contentLength }))
+          const contentVersion = r.headers.get('X-Content-Version')
+          return r.arrayBuffer().then(buf => ({ buf, contentLength, contentVersion }))
         })
-        .then(({ buf, contentLength }) => {
+        .then(({ buf, contentLength, contentVersion }) => {
           if (!_isPreviewCurrent(generation)) return
           const decodedText = decodeTextBytes(buf)
+          decodedText.contentVersion = contentVersion
           decodedText.eol = detectEol(decodedText.text)
           const text = decodedText.text
           const byteSize = contentLength || buf.byteLength

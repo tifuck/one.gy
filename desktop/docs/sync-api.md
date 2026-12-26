@@ -92,7 +92,7 @@ opaque response and limits as `/auth/pre-login`, but without a CSRF session.
 
 ```json
 {"username": "alice", "auth_token": "b64", "totp_code": "123456",
- "device_name": "LAPTOP", "platform": "windows", "client_version": "0.1.0"}
+ "device_name": "LAPTOP", "platform": "windows", "client_version": "0.10.1"}
 ```
 `auth_token` = split-key auth token (see `static/crypto.js`
 `deriveAuthAndWrappingKeys`, salt from `POST /apiv1/devices/pre-login`).
@@ -221,6 +221,7 @@ unlocked engine can rebuild.
  "files": [{"id": "uuid", "tree_file_key_wrap": "b64", "tree_file_key_nonce": "b64", "tree_key_folder_id": 12}]}
 ```
 → `{"folders": [node], "files": [node], "conflicts": [folder ids]}`, ≤ 500 items.
+The engine sends `if_seq` on each file and folder item. A changed sequence rejects the batch with `412`; a different current parent rejects it with `409`.
 A folder key is compare-and-set: `if_tree_key_wrap` is the wrap the client
 read (`null` = none); on a mismatch the folder is left alone, listed in
 `conflicts` and returned as it is, so every device wraps children under the
@@ -235,7 +236,7 @@ bytes, nonces 12 (`400`). Without a grant only items inside the scope
 {"protocol": 1, "chunk_size": 67108864, "small_upload_max": 8388608,
  "max_upload": 107374214417, "max_parallel_transfers": 2, "poll_min_seconds": 5,
  "deferred_sha256": true, "async_complete": true, "remote_backup_max_bytes": 5368709120,
- "versioning": true, "backups": true, "min_client_version": "0.1.0"}
+ "versioning": true, "backups": true, "min_client_version": "0.10.1"}
 ```
 `max_upload` is the E2EE container size of the largest accepted file (admin setting
 `account_upload_max_gb`, original size, default 100 GiB = 1600 parts). `deferred_sha256` /
@@ -297,7 +298,7 @@ current `seq` differs → `412` with `current`.
 | `POST /apiv1/sync/files/<id>/restore` | `{}` (not in the trash → `404`) |
 | `POST /apiv1/sync/folders/<id>/restore` | `{}`; brings back what was trashed with the folder (not in the trash → `404`) |
 | `POST /apiv1/sync/files/<id>/meta` | `{"encrypted_meta", "meta_nonce", "if_content_version"}` (required; mismatch → `412`; E2EE files only) |
-| `POST /apiv1/sync/files/<id>/folder-link-key` | folder-link wrap (all three fields; E2EE files only) → node; does not change `seq` |
+| `POST /apiv1/sync/files/<id>/folder-link-key` | folder-link wrap (all three fields plus `expected_encrypted_file_key`; E2EE files only) → node; does not change `seq` |
 
 Folder create: reuse `POST /apiv1/folders` (accepts device tokens; response
 gains `seq`). Use `client_dedupe_token` for idempotency.
@@ -402,7 +403,7 @@ with a random 12-byte nonce (`wrapFileKeyForLink`).
   only), file move, and `POST /apiv1/sync/files/<id>/folder-link-key`.
 - Uploads and moves store the wrap only when its token is the one governing
   the target folder; otherwise it is ignored and the node says
-  `needs_folder_link_key`. The backfill route answers `409 conflict` with
+  `needs_folder_link_key`. The engine also sends `expected_encrypted_file_key` on backfill to detect a rotated file key. The backfill route answers `409 conflict` with
   `current` instead. A move into a differently shared folder drops the old
   wrap (as on the website).
 - Clients: wrap on upload/move when the target's token is known, else answer
@@ -428,7 +429,7 @@ layout; any folder the user picks can be a backup.
 ### `POST /apiv1/sync/folders/<id>/backup` (device)
 `{"enabled": true|false, "if_seq"?}` → folder node.
 - `true`: marks the folder as a backup of the calling device. Already a backup of
-  this device → no-op. A backup of another device → `403 read_only`. Backups never
+  this device → no-op. An expiry on the ancestry or a deletion policy in the subtree → `409 conflict`. A backup of another device → `403 read_only`. Backups never
   nest: an ancestor or descendant that is already a backup → `409 conflict`.
 - `false`: the calling device's backup becomes a normal folder (no-op when it is
   not a backup). Another device's backup → `403 read_only`.
@@ -451,7 +452,7 @@ of hard-deleted files.
 ### `GET /apiv1/sync/files/<id>/versions` (device)
 Live (non-trashed) files only. Newest first.
 ```json
-{"file_id": "uuid", "content_version": 4,
+{"file_id": "uuid", "content_version": 4, "seq": 42,
  "versions": [{"version_id": "uuid", "content_version": 3, "size": 1234, "disk_size": 1234,
                "payload_checksum": "hex", "encrypted_meta": "b64|null", "meta_nonce": "b64|null",
                "encrypted_file_key": "b64|null", "file_key_nonce": "b64|null",
@@ -475,7 +476,7 @@ A replace with the version's payload: `content_version + 1`, the current content
 becomes a version (when kept), the restored version stays. `base_content_version`
 mismatch → `409` with `current`. `encrypted_meta` + `meta_nonce` (for the new
 `content_version`) are optional; without them the node's meta is null.
-When `same_key` is false the live file takes the version's key, so the live
+When `same_key` is false send `if_seq` from the node used to wrap the live name (`412` on change), and `folder_link_share_token` when providing a folder-link wrap (`409` if stale). The live file takes the version's key, so the live
 name (`encrypted_name` + `name_nonce`) and, when the file has them, its link
 wraps must be sent re-encrypted / re-wrapped under the version's key; missing →
 `400` with `key_changed: true` and `field`. Inside another device's backup → `403`.

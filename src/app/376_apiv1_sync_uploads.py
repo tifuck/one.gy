@@ -118,6 +118,8 @@ def _sync_parse_spec(data):
     is_e2e = mode == 'e2ee'
 
     if spec['replace_file_id']:
+        if spec['file_id'] and spec['file_id'] != spec['replace_file_id']:
+            return None, _sync_error(400, 'bad_request', 'file_id differs from replace_file_id', field='file_id')
         if len(spec['replace_file_id']) > 36:
             return None, _sync_error(400, 'bad_request', 'Invalid replace_file_id', field='replace_file_id')
         if base_version is None:
@@ -167,6 +169,8 @@ def _sync_replace_error(file, spec):
         return _sync_error(400, 'bad_request', 'Replace cannot change the encryption mode', field='mode')
     if _backup_read_only(file.folder_id):
         return _backup_read_only_error()
+    if _file_generation_closed(file):
+        return _sync_error(410, 'file_gone', 'The file has expired or reached its download limit')
     if int(file.content_version or 1) != spec['base_content_version']:
         return _sync_error(409, 'conflict', 'The file changed on the server', current=_sync_file_node(file))
     return None
@@ -294,8 +298,9 @@ def _sync_record_oneshot_replace(spec, file):
     db.session.add(SyncUploadSession(
         user_id=uid, device_id=g.device.id, upload_id=spec['upload_id'], file_id=file.id,
         folder_id=file.folder_id, replace_file_id=file.id, base_content_version=spec['base_content_version'],
-        mode=spec['mode'], chunk_count=1, cipher_size=int(file.disk_size or 0),
-        cipher_sha256=(file.payload_checksum or '0' * 64)[:64], parts_received='[]',
+        mode=spec['mode'], chunk_count=1, cipher_size=file.size,
+        cipher_sha256=file.content_hash, parts_received='[]',
+        meta_json=json.dumps({'oneshot': _upload_receipt(file, 'sync-replace', spec)}),
         expires_at=_sync_session_expiry(), state='committed', committed_file_id=file.id))
 
 
@@ -385,11 +390,11 @@ def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
             encrypted_meta=spec['encrypted_meta'],
             meta_nonce=spec['meta_nonce'],
         )
-        _sync_apply_folder_link_wrap(file_record, _sync_folder_link_wrap(spec)[0])
+        file_record.upload_receipt = _sync_create_receipt(file_record, spec)
         try:
             outcome, row = _commit_new_upload(file_record, payload_path, uid, {'registered_user_id': uid},
                                               thumbnail_part=thumbnail_part, thumbnail_nonce=thumbnail_nonce,
-                                              log_prefix='SYNC-UPLOAD')
+                                              log_prefix='SYNC-UPLOAD', folder_wrap=_sync_folder_link_wrap(spec)[0])
         except _IdempotencyIntegrityError as e:
             # A concurrent upload took the proposed file_id after the check above.
             if 'primary' not in str(getattr(e, 'orig', e)).lower():
@@ -403,7 +408,8 @@ def _sync_create_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce)
     if outcome in ('db_error', 'lock_lost'):
         return _sync_busy(), None
     if outcome == 'reused':
-        if row.is_temp_upload or (spec['file_id'] and row.id != spec['file_id']):
+        if (row.is_temp_upload or row.content_hash != content_hash
+                or row.upload_receipt != _sync_create_receipt(row, spec)):
             return _sync_upload_key_taken(), None
         return _sync_existing_response(row), row.id
     print(f'[SYNC-UPLOAD] Created file {file_id} ({spec["mode"]}, {disk_size} bytes) in folder '
@@ -535,23 +541,31 @@ def apiv1_sync_upload_file():
 
         def work():
             nonlocal work_dir
-            existing = _sync_find_existing(spec['upload_id'])
-            if existing:
-                return _sync_existing_response(existing)
-            done = SyncUploadSession.query.filter_by(user_id=g.api_user.id, upload_id=spec['upload_id'],
-                                                     state='committed').first()
-            if done is not None:
-                return _sync_committed_session_response(done)
-            if not spec['replace_file_id'] and _sync_upload_key_file(spec['upload_id']) is not None:
-                return _sync_upload_key_taken()
-            error = _sync_check_target(spec)
-            if error:
-                return error
             work_dir = tempfile.mkdtemp(prefix='oneshot_', dir=_sync_sessions_root())
             staged_path = os.path.join(work_dir, 'upload')
             part.save(staged_path)
             if os.path.getsize(staged_path) > SYNC_SMALL_UPLOAD_MAX:
                 return _sync_error(400, 'bad_request', 'File too large for a one-shot upload; use an upload session', field='file')
+            existing = _sync_upload_key_file(spec['upload_id'])
+            if existing is not None:
+                if (spec['replace_file_id'] or existing.is_temp_upload or existing.is_trashed
+                        or existing.upload_receipt != _sync_create_receipt(existing, spec)
+                        or existing.content_hash != _sha256_file(staged_path)):
+                    return _sync_upload_key_taken()
+                return _sync_existing_response(existing)
+            done = SyncUploadSession.query.filter_by(user_id=g.api_user.id, upload_id=spec['upload_id']).first()
+            if done is not None and done.state == 'committed':
+                file = _sync_load_owned_file(done.committed_file_id)
+                if (not file or not spec['replace_file_id'] or file.is_trashed
+                        or json.loads(done.meta_json or '{}').get('oneshot') != _upload_receipt(file, 'sync-replace', spec)
+                        or file.content_hash != _sha256_file(staged_path)):
+                    return _sync_upload_key_taken()
+                return _sync_existing_response(file)
+            if spec['replace_file_id'] and _sync_session_open(done):
+                return _sync_upload_key_taken()
+            error = _sync_check_target(spec)
+            if error:
+                return error
             resp, _committed_id = _sync_commit_upload(
                 spec, staged_path, work_dir, thumb_part, thumb_nonce,
                 record_replace=lambda file: _sync_record_oneshot_replace(spec, file))
@@ -594,11 +608,21 @@ def _sync_session_payload_size(session):
     return int(session.cipher_size) - (_E2EE_HEADER_SIZE if session.mode == 'e2ee' else 0)
 
 
+def _sync_create_receipt(file, spec):
+    if 'chunk_count' in spec:
+        # The server can choose the id and the staging row eventually expires.
+        spec = {**spec, 'file_id': spec.get('file_id') or file.id}
+        spec.pop('session_id', None)
+        return _upload_receipt(file, 'sync-session', spec)
+    return _upload_receipt(file, 'sync-create', spec)
+
+
 def _sync_session_spec(session):
     spec = dict(json.loads(session.meta_json or '{}'))
     spec.update(upload_id=session.upload_id, file_id=session.file_id, folder_id=session.folder_id,
                 mode=session.mode, replace_file_id=session.replace_file_id,
-                base_content_version=session.base_content_version, session_id=session.id)
+                base_content_version=session.base_content_version, session_id=session.id,
+                chunk_count=session.chunk_count, cipher_size=session.cipher_size, header_b64=session.header_b64)
     return spec
 
 
@@ -621,10 +645,17 @@ def _sync_session_expiry():
     return datetime.now(timezone.utc) + timedelta(seconds=max(60, get_numeric_setting('sync_upload_session_ttl')))
 
 
-def _sync_committed_session_response(session):
+def _sync_committed_session_response(session, digest=None):
     file = _sync_load_owned_file(session.committed_file_id) if session.committed_file_id else None
     if not file:
         return _sync_error(404, 'not_found', 'The uploaded file no longer exists')
+    expected_version = session.base_content_version + 1 if session.replace_file_id else 1
+    if (file.id != session.file_id or file.content_version != expected_version
+            or (not session.replace_file_id and not file.is_trashed and file.upload_receipt
+                and file.upload_receipt != _sync_create_receipt(file, _sync_session_spec(session)))
+            or (session.cipher_sha256 and file.content_hash != session.cipher_sha256)
+            or (digest and file.content_hash != digest)):
+        return _sync_upload_key_taken()
     return _sync_existing_response(file)
 
 
@@ -714,35 +745,39 @@ def apiv1_sync_upload_session_create():
         return _sync_error(400, 'bad_request', 'Too many chunks for this size', field='chunk_count')
 
     uid = g.api_user.id
+    requested = dict(spec, chunk_count=chunk_count, cipher_size=cipher_size, header_b64=header_b64)
 
     def work():
         session = SyncUploadSession.query.filter_by(user_id=uid, upload_id=spec['upload_id']).first()
         if session is not None:
+            if (session.state == 'committed' or _sync_session_open(session)
+                    or (session.file_id_claimed_at and _sync_upload_key_file(session.upload_id) is not None)):
+                expected = _sync_session_spec(session)
+                expected.pop('session_id')
+                resumed = {**requested, 'file_id': spec['file_id'] or session.file_id}
+                if (resumed != expected or (cipher_sha256 and session.cipher_sha256 != cipher_sha256)):
+                    return _sync_upload_key_taken()
             if session.state == 'committed':
-                return _sync_committed_session_response(session)
+                return _sync_committed_session_response(session, cipher_sha256)
             # Check publication identity before returning any live file by key,
             # even on a retry after a conflict aborted this session.
             settled = _sync_settle_by_key(session)
             if settled is not None:
                 return settled
             if _sync_session_open(session):
-                # Without a whole-file digest nothing later would catch parts of two encryptions.
-                if not session.cipher_sha256 and (
-                        session.header_b64, session.chunk_count, int(session.cipher_size)) != (
-                        header_b64, chunk_count, cipher_size):
-                    return _sync_error(409, 'conflict', 'This upload_id has an open session for different content')
                 return jsonify(_sync_session_json(session))
             # Aborted or expired: start over under the same upload_id.
             stale_id = session.id
             db.session.delete(session)
             db.session.commit()
             _sync_remove_dir(_sync_session_dir(stale_id))
-        else:
-            existing = _sync_find_existing(spec['upload_id'])
-            if existing:
-                return _sync_existing_response(existing)
-        if not spec['replace_file_id'] and _sync_upload_key_file(spec['upload_id']) is not None:
-            return _sync_upload_key_taken()
+        existing = _sync_upload_key_file(spec['upload_id'])
+        if existing is not None:
+            if (spec['replace_file_id'] or existing.is_temp_upload or existing.is_trashed
+                    or existing.upload_receipt != _sync_create_receipt(existing, requested)
+                    or (cipher_sha256 and existing.content_hash != cipher_sha256)):
+                return _sync_upload_key_taken()
+            return _sync_existing_response(existing)
         error = _sync_check_target(spec)
         if error:
             return error
@@ -924,7 +959,7 @@ def apiv1_sync_upload_complete(session_id):
         if session is None or session.state == 'aborted':
             return _sync_error(404, 'not_found', 'Upload session not found')
         if session.state == 'committed':
-            return _sync_committed_session_response(session)
+            return _sync_committed_session_response(session, digest)
         if not _sync_session_open(session):
             return _sync_error(404, 'not_found', 'Upload session not found')
         # AUDIT FIX (U3): push the expiry out under the row lock so cleanup cannot
@@ -983,7 +1018,7 @@ def apiv1_sync_upload_complete(session_id):
         if session is None:
             return _sync_error(404, 'not_found', 'Upload session not found')
         if session.state == 'committed':
-            return _sync_committed_session_response(session)
+            return _sync_committed_session_response(session, digest)
         resp = jsonify({**_sync_session_json(session), 'state': 'finalizing', 'error': None})
         resp.status_code = 202
     return resp

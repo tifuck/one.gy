@@ -422,18 +422,44 @@ def _schedule_thumbnail_bg(file_id, log_prefix='THUMBNAIL'):
 _start_thumbnail_bg_workers()
 
 
+def _thumbnail_revision(file):
+    return (file.content_version, file.payload_checksum, file.content_hash, file.size,
+            file.disk_size, file.orig_name, file.filename, file.thumbnail_checksum)
+
+
+def _publish_plain_thumbnail(file_id, revision, data=None):
+    """Serialize the final current read, disk publication and flag commit with
+    payload rewrites. Rendering itself never holds the rewrite lock."""
+    lock = _acquire_file_rewrite_lock(file_id, timeout=0)
+    if not lock:
+        return False
+    try:
+        db.session.rollback()
+        current = File.query.filter_by(id=file_id).populate_existing().with_for_update().first()
+        if (not current or current.is_trashed or current.is_e2e_encrypted or
+                _thumbnail_revision(current) != revision or
+                os.path.exists(_local_payload_path(current.filename + '.new'))):
+            db.session.rollback()
+            return False
+        if data is not None and not save_thumbnail_to_disk(file_id, data, is_e2e=False):
+            db.session.rollback()
+            return False
+        current.has_thumbnail = True
+        db.session.commit()
+        return True
+    except Exception as e:
+        db.session.rollback()
+        # A lost COMMIT reply does not justify deleting a published thumbnail.
+        print(f'[THUMBNAIL] Failed to publish thumbnail for {file_id}: {e}')
+        return False
+    finally:
+        _release_file_rewrite_lock(lock)
+
+
 def _heal_has_thumbnail_flag(file_record):
     """Set has_thumbnail when we just served bytes for a file whose flag was stale."""
-    if file_record is None or file_record.has_thumbnail:
-        return
-    try:
-        file_record.has_thumbnail = True
-        db.session.commit()
-    except Exception:
-        try:
-            db.session.rollback()
-        except Exception:
-            pass
+    if file_record is not None and not file_record.has_thumbnail:
+        _publish_plain_thumbnail(file_record.id, _thumbnail_revision(file_record))
 
 
 def _thumbnail_disk_space_ok(target_dir, needed_bytes):
@@ -528,7 +554,7 @@ def _generate_thumbnail_locked(file_record):
     file_id = file_record.id
     safe_name = file_record.orig_name
     extension = _get_compound_ext(file_record.orig_name)
-    expected_content_hash = file_record.content_hash
+    revision = _thumbnail_revision(file_record)
     content_key = _thumbnail_content_key(file_record)
     image_extensions = _THUMB_IMAGE_EXTS
     image_formats = sorted({'JPEG' if ext in ('jpg', 'jpeg') else ext.upper()
@@ -807,40 +833,7 @@ def _generate_thumbnail_locked(file_record):
                     
                     img.save(thumb_buffer, 'JPEG', quality=80)
         
-        thumb_bytes = thumb_buffer.getvalue()
-        # Re-check the file hash before publishing the thumbnail so an older
-        # render cannot overwrite or delete a newer valid thumbnail. The file may
-        # also have been deleted (trashed/purged) while this render ran, so guard
-        # the refresh against a concurrently-removed row (ObjectDeletedError).
-        try:
-            db.session.refresh(file_record)
-        except Exception:
-            db.session.rollback()
-            print(f'[THUMBNAIL] Skipping thumbnail for {safe_name} — file removed during generation')
-            return False
-        if expected_content_hash and file_record.content_hash != expected_content_hash:
-            print(f'[THUMBNAIL] Skipping stale thumbnail for {safe_name} — content changed during generation')
-            return False
-        # A Fernet->E2E conversion during the render must never get a plaintext
-        # thumbnail published (rows with no content_hash skip the check above).
-        if file_record.is_e2e_encrypted:
-            print(f'[THUMBNAIL] Skipping thumbnail for {safe_name} — file became end-to-end encrypted during generation')
-            return False
-        if save_thumbnail_to_disk(file_record.id, thumb_bytes, is_e2e=False):
-            file_record.has_thumbnail = True
-            # The row can still vanish between the refresh and the flush; a 0-row
-            # UPDATE raises StaleDataError. Roll back and drop the orphan thumbnail
-            # we just wrote so nothing dangles on disk.
-            try:
-                db.session.commit()
-            except Exception:
-                db.session.rollback()
-                try:
-                    delete_thumbnail_from_disk(file_id)
-                except Exception:
-                    pass
-                print(f'[THUMBNAIL] Skipping thumbnail for {safe_name} — file removed during commit')
-                return False
+        if _publish_plain_thumbnail(file_id, revision, thumb_buffer.getvalue()):
             print(f'[THUMBNAIL] Generated thumbnail for: {safe_name}')
             return True
         return False

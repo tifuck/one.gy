@@ -80,7 +80,9 @@ def _storage_node_config_key_error(node_type, config):
     return None
 
 def _storage_node_location(node_type, config):
-    return tuple(str(config.get(key) or default).strip()
+    # Whitespace in a path or prefix is part of the object name. Compare
+    # literal values on relocation, even if the alias check is conservative.
+    return tuple(str(config[key] if config.get(key) is not None else default)
                  for key, default in _STORAGE_NODE_LOCATION_KEYS.get(node_type, ()))
 
 def _storage_node_port_error(config):
@@ -99,36 +101,57 @@ def _storage_node_port_error(config):
     config['port'] = port_num
     return None
 
+class _StorageLocationConflict(ValueError):
+    pass
+
+
+def _storage_node_identity(node_type, config):
+    """Comparable destination authority and path, independent of credentials."""
+    from urllib.parse import urlsplit
+    host, port_or_bucket, path = (v.strip() for v in _storage_node_location(node_type, config))
+    if node_type == 'ssh':
+        try:
+            port_or_bucket = int(port_or_bucket or 22)
+        except ValueError:
+            pass
+        return ('ssh', host.lower().rstrip('.'), port_or_bucket), path
+    endpoint = urlsplit(host.lower())
+    hostname = (endpoint.hostname or '').rstrip('.')
+    try:
+        port = endpoint.port
+    except ValueError:
+        port = endpoint.netloc
+    if port == {'http': 80, 'https': 443}.get(endpoint.scheme):
+        port = None
+    # AWS's default, global and regional S3 endpoints share one bucket namespace.
+    if not port and re.fullmatch(r's3(?:[.-][a-z0-9-]+)*\.amazonaws\.com', hostname):
+        hostname = ''
+    return ('s3', hostname, port, endpoint.path.rstrip('/'), port_or_bucket.lower()), path
+
+
 def _storage_location_paths_nest(a, b):
-    a = '/' + '/'.join(part for part in str(a).split('/') if part and part != '.')
-    b = '/' + '/'.join(part for part in str(b).split('/') if part and part != '.')
+    import posixpath
+    a = posixpath.normpath('/' + str(a).lstrip('/'))
+    b = posixpath.normpath('/' + str(b).lstrip('/'))
     if a == b:
         return True
     a, b = a.rstrip('/') + '/', b.rstrip('/') + '/'
     return a.startswith(b) or b.startswith(a)
 
-def _storage_node_location_conflict(node_type, config, exclude_node_id=None):
+def _storage_node_location_conflict(node_type, config, exclude_node_id=None, nodes=None):
     """Name of an existing node whose location equals or nests inside this one, else None.
     AUDIT FIX (S2): two nodes aliasing one store were counted as distinct copies by
     local purge and node-removal exclusivity checks."""
     if node_type not in _STORAGE_NODE_LOCATION_KEYS:
         return None
 
-    def _norm(cfg):
-        loc = _storage_node_location(node_type, cfg)
-        if node_type == 'ssh':
-            try:
-                port = int(loc[1])
-            except (TypeError, ValueError):
-                port = loc[1]
-            return (loc[0].lower().rstrip('.'), port), loc[2]
-        return (loc[0].lower().rstrip('/'), loc[1].lower()), loc[2]
-
-    mine_key, mine_path = _norm(config)
-    for other in StorageNode.query.filter_by(node_type=node_type).all():
-        if exclude_node_id is not None and other.id == exclude_node_id:
+    mine_key, mine_path = _storage_node_identity(node_type, config)
+    if nodes is None:
+        nodes = StorageNode.query.filter_by(node_type=node_type).all()
+    for other in nodes:
+        if other.node_type != node_type or other.id == exclude_node_id:
             continue
-        other_key, other_path = _norm(other.get_config())
+        other_key, other_path = _storage_node_identity(node_type, other.get_config())
         if other_key == mine_key and _storage_location_paths_nest(mine_path, other_path):
             return other.name
     return None
@@ -139,7 +162,7 @@ def _storage_node_has_placed_replicas(node_id):
         db.session.query(model.id).filter(
             model.node_id == node_id,
             model.status.in_(('synced', 'syncing')),
-        ).first() is not None
+        ).with_for_update().first() is not None
         for model in (FileReplica, NoteReplica, ThumbnailReplica)
     )
 
@@ -243,6 +266,8 @@ def admin_api_storage_nodes_create():
         storage.invalidate_tracked_storage_breakdowns()
         print(f'[ADMIN] Added storage node: {name} ({node_type})')
         return jsonify({'success': True, 'node_id': node.id, 'message': 'NODE ADDED. BACKFILL STARTED.'})
+    except _StorageLocationConflict as e:
+        return jsonify({'error': str(e)}), 409
     except ValueError as e:
         # Fail-safe validation refusals (duplicate local node, unknown type,
         # http S3 endpoint without opt-in) reach the operator verbatim.
@@ -265,13 +290,10 @@ def admin_api_storage_nodes_update(node_id):
     # serializes across app hosts), so a concurrent PUT re-reads the first
     # PUT's merged config. Mirrors the populate_existing().with_for_update()
     # idiom used by the folder/notebook placement locks.
-    node = (
-        StorageNode.query
-        .filter_by(id=node_id)
-        .populate_existing()
-        .with_for_update()
-        .first()
-    )
+    # Use the same lock order and current reads as add_node, including all
+    # candidate destinations, not just the node being moved.
+    locked_nodes = storage._lock_storage_node_rows()
+    node = next((n for n in locked_nodes if n.id == node_id), None)
     if not node:
         return jsonify({'error': 'NODE NOT FOUND'}), 404
 
@@ -354,7 +376,10 @@ def admin_api_storage_nodes_update(node_id):
             print(f'[ADMIN] Rejected location change for storage node {node_id}: it still holds synced replicas')
             return jsonify({'error': 'CANNOT CHANGE THE LOCATION (HOST, PORT, PATH, ENDPOINT, BUCKET OR PREFIX) OF A NODE THAT HOLDS SYNCED DATA. ADD A NEW NODE INSTEAD'}), 409
         if _storage_node_location(node.node_type, existing_config) != old_location:
-            _alias_of = _storage_node_location_conflict(node.node_type, existing_config, exclude_node_id=node.id)
+            if storage._pending_deletes_targeting(node.id, for_update=True):
+                return jsonify({'error': 'CANNOT MOVE A NODE WITH OUTSTANDING REMOTE DELETES. FINISH THEM FIRST'}), 409
+            _alias_of = _storage_node_location_conflict(node.node_type, existing_config, exclude_node_id=node.id,
+                                                        nodes=locked_nodes)
             if _alias_of:
                 print(f'[ADMIN] Rejected location change for storage node {node_id}: overlaps node {_alias_of!r}')
                 return jsonify({'error': f'THIS LOCATION IS THE SAME AS, OR NESTED INSIDE, EXISTING NODE {_alias_of!r}. TWO NODES MUST NOT SHARE STORAGE'}), 409

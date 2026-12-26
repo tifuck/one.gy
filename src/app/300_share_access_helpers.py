@@ -32,6 +32,30 @@ def _walker_cache(name):
             return {}
     return cache
 
+def _locked_link_target_matches(folder_id, user_id, token, locked):
+    """During initial sharing the folder is browsable before is_link_shared is set.
+    Cache only rows locked by this write, never a pre-lock walker snapshot."""
+    if not isinstance(token, str) or not token:
+        return False
+    seen = set()
+    nearest = None
+    while folder_id is not None:
+        if folder_id in seen or len(seen) >= _MAX_FOLDER_WALK_STEPS:
+            return False
+        seen.add(folder_id)
+        if folder_id not in locked:
+            locked[folder_id] = _lock_live_folder_for_placement(folder_id, user_id)
+        folder = locked[folder_id]
+        if not folder:
+            return False
+        if folder.is_browsable:
+            return folder.share_token == token
+        if nearest is None and folder.is_link_shared:
+            nearest = folder.share_token
+        folder_id = folder.parent_id
+    return nearest == token
+
+
 def get_shared_ancestor_info(folder_id):
     """Walk up the folder tree from folder_id to find the shared ancestor.
     Returns { 'share_token': str, 'folder_id': int } of the browsable ancestor

@@ -168,8 +168,8 @@ type retry struct {
 }
 
 type action struct {
-	kind, path, verb string
-	downgrade        bool // keep_remote answers the E2EE downgrade issue: a standard file may replace the encrypted one
+	review, path, verb string
+	downgrade          bool // keep_remote answers the E2EE downgrade issue: a standard file may replace the encrypted one
 }
 
 // NewRunner creates the runner of sync id.
@@ -231,19 +231,16 @@ func (r *Runner) setState(ctx context.Context, st string, synced bool) error {
 	if !changed && !synced {
 		return nil
 	}
-	cur, err := r.env.Exec.DB.GetSync(ctx, r.ID)
+	var syncedAt string
+	if synced {
+		syncedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	ok, err := r.env.Exec.DB.SetSyncStatus(ctx, r.ID, st, syncedAt)
 	if err != nil {
 		return err
 	}
-	if cur == nil {
+	if !ok {
 		return ErrGone
-	}
-	cur.State = st
-	if synced {
-		cur.LastSyncedAt = time.Now().UTC().Format(time.RFC3339)
-	}
-	if err := r.env.Exec.DB.PutSync(ctx, cur); err != nil {
-		return err
 	}
 	if r.env.Events.Sync != nil {
 		r.env.Events.Sync(r.ID)
@@ -586,7 +583,12 @@ func (r *Runner) runnable(ops []reconcile.Op) (run []reconcile.Op, waiting strin
 	var out []reconcile.Op
 	var retrying, full, noSpace, changing int
 	future := map[string]time.Time{}
+	uploads := map[string]bool{}
 	for _, o := range ops {
+		// The plan orders content before deletes. Defer both halves together.
+		if o.AfterUpload && !uploads[o.Path] {
+			continue
+		}
 		if rt := r.retries[retryKey(o)]; rt != nil && now.Before(rt.until) {
 			later(rt.until)
 			retrying++
@@ -622,6 +624,9 @@ func (r *Runner) runnable(ops []reconcile.Op) (run []reconcile.Op, waiting strin
 				changing++
 				continue
 			}
+		}
+		if o.Kind == reconcile.Upload && o.RemoteID == "" {
+			uploads[o.Path] = true
 		}
 		out = append(out, o)
 	}
@@ -675,10 +680,14 @@ func (r *Runner) execute(ctx context.Context, x *exec.Executor, ops []reconcile.
 		i++
 	}
 	r.setDetail("")
-	if err := r.parallel(ctx, x, content); err != nil {
+	uploaded := map[string]bool{}
+	if err := r.parallel(ctx, x, content, uploaded); err != nil {
 		return err
 	}
 	for i, o := range deletes {
+		if o.AfterUpload && !uploaded[o.Path] {
+			continue
+		}
 		r.setBusy(fmt.Sprintf("Removing deleted items (%d of %d)", i+1, len(deletes)))
 		if err := r.one(ctx, x, o); err != nil {
 			return err
@@ -800,7 +809,7 @@ func (r *Runner) createDirs(ctx context.Context, x *exec.Executor, ops []reconci
 		}
 		done += len(level)
 		r.setBusy(fmt.Sprintf("Creating and moving folders and files (%d of %d)", done, total))
-		if err := r.parallel(ctx, x, level); err != nil {
+		if err := r.parallel(ctx, x, level, nil); err != nil {
 			return err
 		}
 		for _, o := range level {
@@ -811,7 +820,7 @@ func (r *Runner) createDirs(ctx context.Context, x *exec.Executor, ops []reconci
 	return nil
 }
 
-func (r *Runner) parallel(ctx context.Context, x *exec.Executor, ops []reconcile.Op) error {
+func (r *Runner) parallel(ctx context.Context, x *exec.Executor, ops []reconcile.Op, uploaded map[string]bool) error {
 	n := max(r.Workers, 1)
 	ch := make(chan reconcile.Op)
 	var wg sync.WaitGroup
@@ -824,7 +833,13 @@ func (r *Runner) parallel(ctx context.Context, x *exec.Executor, ops []reconcile
 		go func() {
 			defer wg.Done()
 			for o := range ch {
-				if err := r.safeOne(ctx, x, o); err != nil {
+				ok, err := r.safeOne(ctx, x, o)
+				if ok && o.Kind == reconcile.Upload && o.RemoteID == "" {
+					mu.Lock()
+					uploaded[o.Path] = true
+					mu.Unlock()
+				}
+				if err != nil {
 					mu.Lock()
 					if first == nil {
 						first = err
@@ -855,7 +870,10 @@ func (r *Runner) parallel(ctx context.Context, x *exec.Executor, ops []reconcile
 // one executes an op and books its outcome. Only errors that end the pass
 // (offline, cancelled, crash) are returned.
 func (r *Runner) one(ctx context.Context, x *exec.Executor, o reconcile.Op) error {
-	err := x.Execute(ctx, o)
+	return r.outcome(ctx, x, o, x.Execute(ctx, o))
+}
+
+func (r *Runner) outcome(ctx context.Context, x *exec.Executor, o reconcile.Op, err error) error {
 	slog.Debug("op", "sync_id", r.ID, "kind", o.Kind, "path", o.Path, "err", err)
 	var ie *exec.IssueError
 	switch {
@@ -900,9 +918,10 @@ func (r *Runner) one(ctx context.Context, x *exec.Executor, o reconcile.Op) erro
 
 // safeOne is one for the content workers: a panic outside the executor's
 // own recovery ends the pass (as logx.ErrPanic) instead of the engine.
-func (r *Runner) safeOne(ctx context.Context, x *exec.Executor, o reconcile.Op) (err error) {
+func (r *Runner) safeOne(ctx context.Context, x *exec.Executor, o reconcile.Op) (ok bool, err error) {
 	defer logx.Recover(&err, "sync op")
-	return r.one(ctx, x, o)
+	result := x.Execute(ctx, o)
+	return result == nil, r.outcome(ctx, x, o, result)
 }
 
 func (r *Runner) failed(why string) {

@@ -34,6 +34,13 @@ def _link_or_copy(src, dst):
     _fsync_path(os.path.dirname(dst), kind='dir')
 
 
+@event.listens_for(db.session, 'after_transaction_end')
+def _release_version_locks(session, transaction):
+    if transaction.parent is None:
+        for lock in session.info.pop('version_locks', []):
+            _release_file_rewrite_lock(lock)
+
+
 def _snapshot_file_version(file, new_disk_size):
     """Before a content rewrite of file commits (the caller holds its rewrite and
     quota locks and has not changed its columns yet): keep the current payload as
@@ -53,9 +60,9 @@ def _snapshot_file_version(file, new_disk_size):
         # quota and user-row locks. Cache mode without a local copy keeps no version.
         print(f'[VERSIONS] Not keeping a version of {file.id}: current payload is not on local disk')
         return None
-    if not _payload_disk_size_matches(src, file.disk_size):
-        print(f'[VERSIONS] [WARNING] Not keeping a version of {file.id}: current payload unavailable')
-        return None
+    if (not _payload_disk_size_matches(src, file.disk_size) or
+            (file.payload_checksum and _sha256_file(src) != file.payload_checksum)):
+        raise OSError(f'Current payload of {file.id} failed integrity check; refusing rewrite')
     version_id = str(uuid.uuid4())
     version = File(
         id=version_id,
@@ -86,6 +93,12 @@ def _snapshot_file_version(file, new_disk_size):
         expires_at=None,
         upload_time=datetime.now(timezone.utc),
     )
+    # A hard link inherits the old mtime, so the orphan reaper's age guard
+    # cannot protect this name while the new row is invisible to other sessions.
+    lock = _acquire_file_rewrite_lock(version_id)
+    if not lock:
+        raise OSError('Could not lock version payload')
+    db.session.info.setdefault('version_locks', []).append(lock)
     _link_or_copy(src, storage._local_backend.get_path('files', version.filename))
     db.session.add(version)
     return version
@@ -96,7 +109,7 @@ def _file_version_committed(version):
     replica and queue its remote copies. Best effort (replication self-heals)."""
     if version is None:
         return
-    version_id = version.id
+    version_id = inspect(version).identity[0]
     try:
         storage.queue_file_replication(version_id, verified_at=datetime.now(timezone.utc))
         db.session.commit()
@@ -122,9 +135,13 @@ def _finish_committed_rewrite(filename, file_id, version, action_label):
 
 
 def _file_version_discard(version):
-    """The rewrite failed before committing: drop the version's payload link."""
+    """A lost COMMIT acknowledgement must not unlink a committed snapshot."""
     if version is not None:
-        storage._local_backend.delete('files', version.filename)
+        # A flushed instance can be expired or detached after COMMIT fails.
+        state = inspect(version)
+        version_id = state.identity[0] if state.identity else state.dict.get('id')
+        if version_id and _payload_confirmed_unowned(version_id):
+            storage._local_backend.delete('files', f'{version_id}.enc')
 
 
 # ─── Shared route logic (device and website) ─────────────────────────────────
@@ -175,6 +192,7 @@ def _versions_list_response(user_id, file_id):
     ).order_by(File.content_version.desc(), File.upload_time.desc()).all()
     return jsonify({
         'file_id': live.id,
+        'seq': int(live.change_seq or 0),
         'content_version': int(live.content_version or 1),
         'versions': [_version_json(v, live) for v in versions],
     })
@@ -196,7 +214,7 @@ _RESTORE_STRING_FIELDS = ('encrypted_name', 'name_nonce', 'link_encrypted_file_k
 
 def _restore_needs_folder_link(live):
     """The live file has (or, in a shared folder, needs) a folder-link wrap of its key."""
-    return bool(live.folder_link_encrypted_file_key or (live.folder_id and get_shared_ancestor_info(live.folder_id)))
+    return bool(live.folder_link_encrypted_file_key or _effective_folder_share_info(live.folder_id))
 
 
 def _restore_key_error(live, body):
@@ -215,6 +233,13 @@ def _restore_key_error(live, body):
             return _sync_error(400, 'bad_request', f'This version uses another file key: {value_field} and '
                                f'{nonce_field} re-encrypted under it are required', field=value_field,
                                key_changed=True)
+    if body.get('if_seq') is None:
+        return _sync_error(400, 'bad_request', 'Restoring a different key requires if_seq', field='if_seq')
+    if _restore_needs_folder_link(live) or body.get('folder_link_encrypted_file_key'):
+        token = (_effective_folder_share_info(live.folder_id) or {}).get('share_token')
+        if not token or body.get('folder_link_share_token') != token:
+            return _sync_error(409, 'conflict', 'The folder share changed, refresh and try again',
+                               field='folder_link_share_token')
     fields = []
     for value_field, nonce_field, size in pairs:
         fields += [(value_field, body[value_field], size), (nonce_field, body[nonce_field], 12)]
@@ -227,8 +252,13 @@ def _restore_check(user_id, live, version, body, base_version):
     refusals first) and again under the locks, where its answer is final."""
     if _backup_read_only(live.folder_id):
         return _backup_read_only_error(), None
+    if _file_generation_closed(live):
+        return _sync_error(410, 'file_gone', 'The file has expired or reached its download limit'), None
     if base_version is not None and base_version != int(live.content_version or 1):
         return _sync_error(409, 'conflict', 'The file changed on the server', current=_sync_file_node(live)), None
+    error = _sync_check_if_seq(live, body)
+    if error:
+        return error, None
     if bool(version.is_e2e_encrypted) != bool(live.is_e2e_encrypted):
         return _sync_error(400, 'bad_request', 'This version uses another encryption mode'), None
     same_key = not live.is_e2e_encrypted or version.encrypted_file_key == live.encrypted_file_key
@@ -296,6 +326,8 @@ def _restore_file_version(user_id, file_id, version_id, body, label):
         if quota_lock is None:
             return _sync_busy(), None
         lifecycle_lock = _acquire_user_lifecycle_lock(user_id)
+        # Drop the preflight snapshot, including any loaded ancestor rows.
+        db.session.rollback()
         _sync_lock_user_row(user_id)
         live = _versions_live_file(user_id, file_id, for_update=True)
         version = _versions_load(live.id, version_id) if live else None
@@ -492,38 +524,61 @@ def file_version_delete(file_id, version_id):
 
 # ─── Retention (cleanup_job, 350_scheduler.py) ───────────────────────────────
 
-def _cleanup_file_versions():
-    """Delete versions beyond file_version_retention_count per file, older than
-    file_version_retention_days, or whose live file is gone."""
-    keep = max(0, get_numeric_setting('file_version_retention_count'))
-    days = max(0, get_numeric_setting('file_version_retention_days'))
+def _versions_past_retention(only_live_id=None):
+    # Bypass the settings cache and fallback-on-error parser for destructive
+    # cleanup. Only absent rows mean defaults; a failed read aborts the scan.
+    count_key, days_key = 'file_version_retention_count', 'file_version_retention_days'
+    settings = db.session.query(AppSetting.key, AppSetting.value).filter(
+        AppSetting.key.in_([count_key, days_key]))
+    if only_live_id is not None:
+        settings = settings.with_for_update(read=True)
+    values = dict(settings.all())
+    keep = int(values.get(count_key, _SETTING_DEFAULTS[count_key]))
+    days = int(values.get(days_key, _SETTING_DEFAULTS[days_key]))
+    if not 0 <= keep <= 100 or not 0 <= days <= 3650:
+        raise ValueError('Invalid file version retention settings')
     cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days else None
     live = db.aliased(File)
-    try:
-        # ponytail: scans every version row per tick; page by version_of_id if versions reach millions.
-        rows = db.session.query(File.id, File.version_of_id, File.upload_time, live.id).outerjoin(
-            live, live.id == File.version_of_id
-        ).filter(File.version_of_id.isnot(None)).order_by(
-            File.version_of_id, File.content_version.desc(), File.upload_time.desc()).all()
-        db.session.rollback()
-    except Exception as e:
-        db.session.rollback()
-        print(f'[VERSIONS] Retention scan failed: {e}')
-        return 0
+    # ponytail: scans every version row per tick; page by version_of_id if versions reach millions.
+    query = db.session.query(File.id, File.version_of_id, File.upload_time, live.id).outerjoin(
+        live, live.id == File.version_of_id
+    ).filter(File.version_of_id.isnot(None))
+    if only_live_id is not None:
+        query = query.filter(File.version_of_id == only_live_id)
+    rows = query.order_by(File.version_of_id, File.content_version.desc(),
+                          File.upload_time.desc(), File.id).all()
     doomed, rank, previous = [], 0, None
     for version_id, live_id, uploaded, live_exists in rows:
         rank = rank + 1 if live_id == previous else 1
         previous = live_id
         if live_exists is None or rank > keep or (cutoff and uploaded and _sync_aware(uploaded) < cutoff):
             doomed.append((version_id, live_id))
+    return doomed
+
+
+def _cleanup_file_versions():
+    """Delete versions beyond file_version_retention_count per file, older than
+    file_version_retention_days, or whose live file is gone."""
+    try:
+        db.session.rollback()
+        doomed = _versions_past_retention()
+        db.session.rollback()
+    except Exception as e:
+        db.session.rollback()
+        print(f'[VERSIONS] Retention scan failed: {e}')
+        return 0
     removed = 0
     for version_id, live_id in _take_capped_batch(doomed, 'file versions past retention'):
         rewrite_lock = _acquire_file_rewrite_lock(live_id)
         local_targets = []
         try:
             db.session.rollback()
-            version = File.query.filter(File.id == version_id, File.version_of_id == live_id).first()
+            if (version_id, live_id) not in _versions_past_retention(live_id):
+                db.session.rollback()
+                continue
+            version = File.query.filter(File.id == version_id, File.version_of_id == live_id).with_for_update().first()
             if not version:
+                db.session.rollback()
                 continue
             local_targets = storage.stage_payload_deletes(_file_payload_delete_keys(version))
             db.session.delete(version)
@@ -537,5 +592,5 @@ def _cleanup_file_versions():
             _release_file_rewrite_lock(rewrite_lock)
         storage.purge_staged_locals(local_targets)
     if removed:
-        print(f'[VERSIONS] Removed {removed} file version(s) past retention (keep {keep}, {days or "no"} day limit)')
+        print(f'[VERSIONS] Removed {removed} file version(s) past retention')
     return removed

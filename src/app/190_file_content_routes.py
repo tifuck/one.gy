@@ -21,6 +21,7 @@ def delete_user_file(file_id):
         # silently drag it back out of the trash.
         file.trashed_via_folder = False
         source_folder_id = file.folder_id
+        _clear_file_folder_link_key(file)
         file.folder_id = None  # Remove from folder view
         # Revoke sharing so trashed files are not accessible via share links
         file.is_public = False
@@ -256,6 +257,7 @@ def file_preview(file_id):
             response.direct_passthrough = False
             response.headers['Content-Disposition'] = safe_content_disposition(_preview_disposition, file.orig_name)
             response.headers['Accept-Ranges'] = 'bytes'
+            response.headers['X-Content-Version'] = str(file.content_version)
             return response
 
         # Stream all files using chunked decryption to avoid memory issues.
@@ -276,6 +278,7 @@ def file_preview(file_id):
         response = Response(generate(), mimetype=mimetype, direct_passthrough=True)
         response.headers['Content-Disposition'] = safe_content_disposition(_preview_disposition, file.orig_name)
         response.headers['Content-Length'] = file.size
+        response.headers['X-Content-Version'] = str(file.content_version)
         # Indicate Range support for audio files
         if audio_ranges:
             response.headers['Accept-Ranges'] = 'bytes'
@@ -514,7 +517,7 @@ def file_create_blank():
             )
 
         lifecycle_lock = _acquire_user_lifecycle_lock(user.id)
-        if not _lock_live_folder_for_placement(folder_id, user.id):
+        if not _lock_upload_destination(folder_id, user.id, is_e2e):
             db.session.rollback()
             _release_lifecycle_lock(lifecycle_lock)
             lifecycle_lock = None
@@ -545,27 +548,21 @@ def file_create_blank():
             result['ancestor_folder_id'] = ancestor_info['folder_id']
         return jsonify(result)
 
-    except RequestEntityTooLarge:
-        # AUDIT FIX (upload/download integrity): the per-request cap fired.
-        try:
-            db.session.rollback()
-        except Exception:
-            pass
-        try:
-            storage.delete_file(encrypted_filename)
-        except Exception:
-            pass
-        return jsonify({'error': 'BLANK FILE PAYLOAD TOO LARGE'}), 413
     except Exception as e:
-        db.session.rollback()
         if committed:
             print(f'[ERROR] Blank file {file_id} was created but building the response failed: {e}')
             return jsonify({'error': 'FILE CREATED BUT THE RESPONSE FAILED. RELOAD TO SEE IT.'}), 500
         print(f'[ERROR] Failed to create blank file: {e}')
+        # A lost COMMIT acknowledgement is not a rollback. Only remove the
+        # payload after a fresh, locking read proves the row is absent.
         try:
-            storage.delete_file(encrypted_filename)
-        except Exception:
-            pass
+            db.session.rollback()
+            if db.session.get(File, file_id, with_for_update=True) is None:
+                storage.delete_file(encrypted_filename)
+        except Exception as cleanup_error:
+            print(f'[ERROR] Blank file {file_id} left for orphan cleanup: {cleanup_error}')
+        if isinstance(e, RequestEntityTooLarge):
+            return jsonify({'error': 'BLANK FILE PAYLOAD TOO LARGE'}), 413
         return jsonify({'error': 'FAILED TO CREATE FILE'}), 500
     finally:
         # AUDIT FIX S4: the E2EE branch staged the uploaded blob in temp_dir;
@@ -581,6 +578,74 @@ def file_create_blank():
 MAX_EDIT_SIZE = 5 * 1024 * 1024  # 5 MB limit for text editing
 
 
+def _rewrite_source(file):
+    return file.is_e2e_encrypted, file.content_version, file.payload_checksum
+
+
+def _file_generation_closed(file):
+    expires = file.get_expires_at_aware()
+    return (file.pending_delete_at is not None or (expires and expires <= datetime.now(timezone.utc))
+            or (file.max_downloads and (file.download_count or 0) >= file.max_downloads))
+
+
+def _content_rewrite_error(file, source):
+    """Check the locked row against both the initial lookup and the client's read."""
+    if not file or _rewrite_source(file) != source:
+        return jsonify({'error': 'FILE CHANGED. REOPEN IT BEFORE SAVING.'}), 409
+    if _file_generation_closed(file):
+        return jsonify({'error': 'FILE NO LONGER AVAILABLE'}), 410
+    if _staged_rewrite_pending(file):
+        return jsonify({'error': 'FILE CONTENT IS PENDING RECOVERY. TRY AGAIN LATER.'}), 503
+    if _backup_read_only(file.folder_id):
+        return _backup_read_only_error()
+    expected = request.headers.get('X-Expected-Content-Version')
+    if expected is None:
+        # Legacy non-browser API clients predate version headers. Their
+        # requests still cannot race a rewrite during the body transfer.
+        if any(h in request.headers for h in ('Origin', 'Sec-Fetch-Site', 'Sec-Fetch-Mode')):
+            return jsonify({'error': 'FILE VERSION REQUIRED. REOPEN THE FILE.'}), 428
+    elif not re.fullmatch(r'[1-9][0-9]{0,9}', expected):
+        return jsonify({'error': 'INVALID FILE VERSION'}), 400
+    elif expected != str(file.content_version):
+        return jsonify({'error': 'FILE CHANGED. REOPEN IT BEFORE SAVING.'}), 409
+
+
+def _already_converted(file):
+    """Even the idempotent make-private path can change visibility."""
+    file_id, owner_id, source = file.id, file.registered_user_id, _rewrite_source(file)
+    rewrite_lock = _acquire_file_rewrite_lock(file_id)
+    try:
+        db.session.rollback()
+        current = File.query.filter_by(id=file_id, registered_user_id=owner_id,
+                                       is_trashed=False).with_for_update().first()
+        error = _content_rewrite_error(current, source)
+        if error:
+            return error
+        if current.is_e2e_encrypted and current.is_public:
+            current.is_public = False
+            db.session.commit()
+        return jsonify({'success': True})
+    finally:
+        _release_file_rewrite_lock(rewrite_lock)
+
+
+def _advance_content_version(file):
+    file.content_version = int(file.content_version or 1) + 1
+    file.encrypted_meta = None
+    file.meta_nonce = None
+
+
+def _guest_edit_exceeds_cap(file, new_disk_size):
+    """Caller holds the guest finalize and in-flight ledger locks through commit."""
+    delta = new_disk_size - _quota_bytes_for_file(file)
+    cap = _upload_setting_bytes('temp_total_max_gb')
+    if delta <= 0 or not cap:
+        return False
+    used = (_guest_temp_storage_used_bytes() + _guest_upload_session_reserved_bytes()
+            + _sum_guest_temp_inflight(_read_guest_temp_inflight_entries()))
+    return used + delta > cap
+
+
 @app.route('/file/<file_id>/save-content', methods=['POST'])
 @limiter.limit(upload_rate_limit)
 def file_save_content(file_id):
@@ -588,7 +653,7 @@ def file_save_content(file_id):
     import tempfile
     from werkzeug.exceptions import RequestEntityTooLarge
     file = None
-    quota_lock = None
+    quota_lock = guest_cap_lock = ledger_lock = None
     # AUDIT FIX M4: lifecycle lock acquired inside the try (canonical order
     # rewrite -> quota -> lifecycle), released in the finally below.
     lifecycle_lock = None
@@ -630,13 +695,19 @@ def file_save_content(file_id):
     # it -- making this parser cap effective for both the multipart (E2EE) and
     # raw (Fernet) request bodies.
     _set_request_upload_cap(MAX_EDIT_SIZE)
-    # AUDIT FIX: read the raw Fernet body before taking the locks below, so a
-    # slow sender cannot hold them; get_data() caches it for _save_content_fernet.
-    if not file.is_e2e_encrypted:
-        try:
+    source = _rewrite_source(file)
+    expected_type = 'multipart/form-data' if file.is_e2e_encrypted else 'application/octet-stream'
+    if request.mimetype != expected_type:
+        return jsonify({'error': 'WRONG CONTENT FORMAT FOR FILE ENCRYPTION MODE'}), 415
+    # Parse before taking any locks. A multipart body must never become
+    # plaintext if the encryption mode changes while the request is waiting.
+    try:
+        if file.is_e2e_encrypted:
+            request.files.get('file')
+        else:
             request.get_data()
-        except RequestEntityTooLarge:
-            return jsonify({'error': 'FILE TOO LARGE TO SAVE (5 MB LIMIT)'}), 413
+    except RequestEntityTooLarge:
+        return jsonify({'error': 'FILE TOO LARGE TO SAVE (5 MB LIMIT)'}), 413
 
     # Check storage quota for registered users before accepting edited content.
     # This prevents users from growing files beyond their storage limit via repeated edits.
@@ -669,6 +740,17 @@ def file_save_content(file_id):
             if quota_lock is None:
                 return _quota_lock_busy()
             _refresh_quota_snapshot()
+        else:
+            # Same order as guest session admission. Count both its open
+            # sessions and concurrent one-shot reservations until commit.
+            guest_cap_lock = _acquire_upload_idempotency_lock(
+                'guest_temp_cap', timeout=_UPLOAD_ADMISSION_WAIT_SECONDS)
+            if guest_cap_lock is None:
+                return _quota_lock_busy()
+            ledger_lock = _acquire_scoped_lock(
+                _GUEST_TEMP_INFLIGHT_SCOPE, prefix='guest', timeout=_UPLOAD_ADMISSION_WAIT_SECONDS)
+            if ledger_lock is None:
+                return _quota_lock_busy()
         # AUDIT FIX M4 (TOCTOU vs concurrent trash/delete): the resolution and
         # trashed check above ran BEFORE the rewrite/quota locks, so a
         # lifecycle-lock holder (delete_user_file, permanent_delete_file,
@@ -690,13 +772,8 @@ def file_save_content(file_id):
         registered_owner = (
             db.session.get(User, _m4_owner_id, populate_existing=True)
             if _m4_owner_id is not None else None)
-        file = db.session.get(File, _m4_file_pk, populate_existing=True)
+        file = db.session.get(File, _m4_file_pk, populate_existing=True, with_for_update=True)
         if file is None:
-            # Row permanently deleted since resolution (trash emptied /
-            # permanent delete won the race). Drop any stale staged payload
-            # from an earlier crashed rewrite of this same slot; this request
-            # has staged nothing yet.
-            storage.rollback_staged_file(_m4_staged_name)
             return jsonify({'error': 'FILE NOT FOUND'}), 404
         _m4_session_owner_id = None
         if 'logged_in_user_id' in session:
@@ -713,14 +790,13 @@ def file_save_content(file_id):
             or (_m4_cookie
                 and file.registered_user_id is None
                 and file.is_temp_upload and file.manager_cookie_id == _m4_cookie))
-        if not _m4_still_owned:
-            storage.rollback_staged_file(_m4_staged_name)
+        if not _m4_still_owned or file.registered_user_id != _m4_owner_id:
             return jsonify({'error': 'FILE NOT FOUND'}), 404
         if file.is_trashed:
-            storage.rollback_staged_file(_m4_staged_name)
             return jsonify({'error': 'CANNOT EDIT TRASHED FILES'}), 410
-        if _backup_read_only(file.folder_id):
-            return _backup_read_only_error()
+        error = _content_rewrite_error(file, source)
+        if error:
+            return error
 
         if file.is_e2e_encrypted:
             return _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dirs)
@@ -743,6 +819,8 @@ def file_save_content(file_id):
         for temp_dir in work_dirs:
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
+        _release_scoped_lock(ledger_lock)
+        _release_upload_idempotency_lock(guest_cap_lock)
         _release_user_quota_lock(quota_lock)
         _release_file_rewrite_lock(_rewrite_lock)
 
@@ -770,7 +848,7 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
     if not needs_folder_wrap and file.folder_id:
         needs_folder_wrap = bool(get_shared_ancestor_info(file.folder_id))
 
-    if original_size is None or not encrypted_file_key or not file_key_nonce:
+    if original_size is None or original_size < 0 or not encrypted_file_key or not file_key_nonce:
         return jsonify({'error': 'MISSING E2E METADATA'}), 400
 
     if file.encrypted_name and not (new_enc_name and new_name_nonce):
@@ -819,6 +897,8 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
     # MAX_EDIT_SIZE for AES-GCM/chunk framing overhead.
     if encrypted_size > MAX_EDIT_SIZE + (1024 * 1024):
         return jsonify({'error': 'FILE TOO LARGE TO SAVE (5 MB LIMIT)'}), 413
+    if not registered_owner and _guest_edit_exceeds_cap(file, encrypted_size):
+        return jsonify({'error': 'Temporary storage is full. Please try again later.'}), 507
     encrypted_hash = _sha256_file(temp_path)
 
     # Stage the new file alongside the original (preserves original until DB commit succeeds)
@@ -841,11 +921,7 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
         file.payload_checksum = encrypted_hash
         file.encrypted_file_key = encrypted_file_key
         file.file_key_nonce = file_key_nonce
-        if registered_owner:
-            # New content under a new key: the sync meta is stale and undecryptable.
-            file.content_version = int(file.content_version or 1) + 1
-            file.encrypted_meta = None
-            file.meta_nonce = None
+        _advance_content_version(file)
 
         # Preserve file_key_salt for passphrase-wrapped keys (guest E2E uploads)
         file_key_salt = request.form.get('file_key_salt')
@@ -897,14 +973,14 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
         except Exception as _thumb_err:
             print(f'[FILE] Could not restore previous thumbnail for {thumb_file_id}: {_thumb_err}')
 
-    def _abort_e2e_rewrite(thumb_written):
+    def _abort_e2e_rewrite(thumb_written, commit_attempted=False):
         # Roll back BEFORE any undo: delete_thumbnail_from_disk() commits,
         # and must never persist this request's new file key/checksum
         # while the disk still holds the old ciphertext.
         db.session.rollback()
-        storage.rollback_staged_file(_m4_staged_name)
+        discarded = storage.rollback_staged_file(_m4_staged_name)
         _file_version_discard(version)
-        if thumb_written:
+        if thumb_written and (discarded or not commit_attempted):
             _undo_thumbnail_write()
 
     if save_enc_thumb and save_enc_thumb_nonce:
@@ -933,6 +1009,7 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
         file.encrypted_thumbnail_nonce = None
     file.has_thumbnail = has_thumb
 
+    commit_attempted = False
     try:
         _prep_err = _prepare_staged_rewrite_commit(file, {
             'file_id': file.id,
@@ -946,9 +1023,10 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
             'file_key_nonce': file_key_nonce,
         })
         if not _prep_err:
+            commit_attempted = True
             db.session.commit()
     except Exception:
-        _abort_e2e_rewrite(has_thumb)
+        _abort_e2e_rewrite(has_thumb, commit_attempted)
         raise
     if _prep_err:
         _abort_e2e_rewrite(has_thumb)
@@ -961,7 +1039,8 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
     _finish_committed_rewrite(file.filename, file.id, version, 'E2E SAVE-CONTENT')
 
     print(f'[FILE] Saved edited E2E content for {file.orig_name} (plain {original_size}, encrypted {encrypted_size} bytes)')
-    return jsonify({'success': True, 'new_size': encrypted_size, 'new_size_formatted': format_bytes_for_filesize(encrypted_size), 'has_thumbnail': has_thumb})
+    return jsonify({'success': True, 'content_version': file.content_version, 'new_size': encrypted_size,
+                    'new_size_formatted': format_bytes_for_filesize(encrypted_size), 'has_thumbnail': has_thumb})
 
 
 def _save_content_fernet(file, file_id, registered_owner, _m4_staged_name, work_dirs):
@@ -991,6 +1070,8 @@ def _save_content_fernet(file, file_id, registered_owner, _m4_staged_name, work_
     # Fernet-encrypt the new content (hashes computed in the same pass)
     content_hash, payload_checksum = encrypt_file_chunked(temp_plain_path, temp_encrypted_path)
     encrypted_disk_size = os.path.getsize(temp_encrypted_path)
+    if not registered_owner and _guest_edit_exceeds_cap(file, encrypted_disk_size):
+        return jsonify({'error': 'Temporary storage is full. Please try again later.'}), 507
 
     # Stage the new file alongside the original (preserves original until DB commit succeeds)
     version = None
@@ -1010,8 +1091,7 @@ def _save_content_fernet(file, file_id, registered_owner, _m4_staged_name, work_
         file.disk_size = encrypted_disk_size
         file.content_hash = content_hash
         file.payload_checksum = payload_checksum
-        if registered_owner:
-            file.content_version = int(file.content_version or 1) + 1
+        _advance_content_version(file)
 
         # Mark thumbnail as cleared (disk deletion deferred to after commit)
         file.has_thumbnail = False
@@ -1044,4 +1124,5 @@ def _save_content_fernet(file, file_id, registered_owner, _m4_staged_name, work_
     _schedule_thumbnail_bg(file_id, log_prefix='FILE')
 
     print(f'[FILE] Saved edited content for {file.orig_name} ({plain_size} bytes)')
-    return jsonify({'success': True, 'new_size': plain_size, 'new_size_formatted': format_bytes_for_filesize(plain_size), 'has_thumbnail': False})
+    return jsonify({'success': True, 'content_version': file.content_version, 'new_size': plain_size,
+                    'new_size_formatted': format_bytes_for_filesize(plain_size), 'has_thumbnail': False})

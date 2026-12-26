@@ -29,7 +29,7 @@ function _generatePassphrase() {
 
 // In-memory (never persisted) store for client-generated thumbnails of E2E
 // files. A thumbnail rendered from plaintext must not go to sessionStorage:
-// unlike TempKeychain it would not be wrapped by the cookie-derived AES key,
+// unlike TempKeychain it would not be wrapped by the client-only AES key,
 // so a readable preview of E2E content would live outside the encryption
 // boundary. manage-modal.js reads this same Map. The server-side ENCRYPTED
 // thumbnail still covers the after-reload case.
@@ -47,7 +47,7 @@ function _getMemThumbStore() {
 async function _storePassphraseVerified(fileId, passphrase) {
   if (typeof TempKeychain === 'undefined' || !fileId || !passphrase) return false;
   try {
-    await TempKeychain.store(fileId, passphrase);
+    if (!(await TempKeychain.store(fileId, passphrase))) return false;
     const readBack = await TempKeychain.get(fileId);
     return readBack === passphrase;
   } catch (e) {
@@ -55,8 +55,8 @@ async function _storePassphraseVerified(fileId, passphrase) {
   }
 }
 
-// Blocking hand-off shown when the passphrase could NOT be persisted. The
-// secret exists only in this page's memory, so this panel has no backdrop, no
+// Blocking hand-off when the keychain could not save the link. Do not rely
+// on later recovery of the sealed session: this panel has no backdrop, no
 // escape key and no close button — the user must copy the link or explicitly
 // acknowledge. A beforeunload guard catches an accidental navigation.
 function _showUnsavedShareLinkPanel(shareUrl, alreadyCopied) {
@@ -80,7 +80,7 @@ function _showUnsavedShareLinkPanel(shareUrl, alreadyCopied) {
           </div>
         </div>
         <div class="upload-card-body">
-          <p class="upload-card-note">This link holds the only copy of the decryption secret. It will not appear in the manage panel, and if you leave without saving it nobody can ever decrypt this file.</p>
+          <p class="upload-card-note">The manage panel could not save the decryption secret. Keep a copy of this link to make sure you can open the file.</p>
           <input type="text" id="unsavedShareLink" class="form-input upload-card-link" readonly aria-label="Share link">
           <div class="upload-card-actions">
             <button type="button" id="unsavedShareCopy" class="rd-btn rd-btn-primary">Copy link</button>
@@ -321,8 +321,8 @@ initShareUpload();
 // card exists, so a second drop/pick cannot start a parallel upload.
 let _uploadInFlight = false;
 
-// One file or ZIP up to this size goes up in one request (POST /upload); larger
-// ones in parts that can be resumed (upload-session.js).
+// Only small standard uploads use POST /upload. Encrypted quick shares always
+// need the session's sealed recovery record before sending any file data.
 const ONE_REQUEST_MAX = 64 * 1024 * 1024;
 // Selections above ZIP_MAX are split: files above ZIP_FILE_MAX are sent as they
 // are, each with its own link, and the rest in ZIPs of up to ZIP_MAX.
@@ -417,7 +417,7 @@ async function _uploadFiles(files, resume) {
   }
 
   const oneRequest = limits ? Math.min(ONE_REQUEST_MAX, limits.oneshot_max_bytes - 1024 * 1024) : ONE_REQUEST_MAX;
-  if (resume || items.length > 1 || totalSize > oneRequest) {
+  if (isE2E || resume || items.length > 1 || totalSize > oneRequest) {
     await _uploadInParts(items, { ui, dropZone, isE2E, resume, shortUrl: _shortChecked });
     return;
   }
@@ -430,33 +430,13 @@ async function _uploadFiles(files, resume) {
     return;
   }
 
-  let encryptedFiles = files;
-
-  // For non-E2E uploads with folder structure or multiple files, create zip first
-  // This preserves folder structure in the zip
-  if (!isE2E && (files.length > 1 || _hasFolderStructure(files))) {
-    encryptedFiles = await _zipPlainUpload(files, ui);
-    if (!encryptedFiles) return;
-  }
-
-  // Generate client-side thumbnail before encryption (while plaintext is available)
-  const thumb = await _pendingUploadThumbnail(files, isE2E);
-
-  let e2e = null;
-  if (isE2E) {
-    e2e = await _encryptUpload(files, thumb.blob, ui);
-    if (!e2e) return;
-    encryptedFiles = e2e.files;
-  }
-
-  await _uploadWithRetries(encryptedFiles, {
+  const payload = items[0].zip ? await _zipPlainUpload(files, ui) : files;
+  if (!payload) return;
+  await _uploadWithRetries(payload, {
     ui,
     dropZone,
     files,
-    isE2E,
-    e2e,
     unencryptedConfirmed,
-    thumbDataUrl: thumb.dataUrl,
     // Collect form settings once (before innerHTML replacement)
     form: _collectUploadFormSettings(_shortChecked)
   });
@@ -626,112 +606,6 @@ async function _pendingUploadThumbnail(files, isE2E) {
   return thumb;
 }
 
-// Step 1: Prepare file data
-// For single files (no folder structure): encrypt the raw file directly (no ZIP wrapper)
-// For multiple files or folder uploads: ZIP first, then encrypt the ZIP
-// AUDIT FIX F4: pass the File/zip Blob itself instead of materializing a
-// full ArrayBuffer — crypto.js streams Blob input in 64MB slices inside
-// the worker, so the plaintext never fully lands in main-thread memory
-// (the old `await files[0].arrayBuffer()` held the whole file, then
-// crypto.js made ANOTHER full copy to hand it to the worker).
-async function _prepareE2EPayload(files, statusEl) {
-  let dataToEncrypt;
-  let uploadFileName;
-  const e2eHasFolderStructure = _hasFolderStructure(files);
-
-  if (files.length === 1 && !e2eHasFolderStructure) {
-    statusEl.textContent = 'Preparing…';
-    dataToEncrypt = files[0];
-    uploadFileName = files[0].name;
-  } else {
-    statusEl.textContent = 'Zipping…';
-    dataToEncrypt = await createZip(files);
-    // Use original folder name if this was a folder upload
-    uploadFileName = _zipUploadName(files, e2eHasFolderStructure);
-  }
-  return { dataToEncrypt, uploadFileName };
-}
-
-// E2EE: encrypt the payload, its thumbnail and its name. Returns the upload
-// key metadata plus the File to send, or null (after a toast) on failure.
-async function _encryptUpload(files, pendingThumbnailBlob, ui) {
-  // Temp uploads always use passphrase wrapping (even for logged-in users)
-  // so recipients can decrypt with just the passphrase — no account needed
-  // Passphrase is auto-generated silently — share link contains it in the URL fragment
-  const passphrase = _generatePassphrase();
-
-  ui.showCard('lock', `Encrypting ${files.length} ${files.length === 1 ? 'file' : 'files'}`, 'Encrypting…', false);
-  try {
-    const fillEl = document.getElementById('progressFill');
-    const percentEl = document.getElementById('progressPercent');
-    const statusEl = document.getElementById('progressStatus');
-
-    const { dataToEncrypt, uploadFileName } = await _prepareE2EPayload(files, statusEl);
-
-    statusEl.textContent = 'Encrypting…';
-    if (fillEl) fillEl.style.width = '10%';
-    if (percentEl) percentEl.textContent = '10%';
-
-    // Step 2: Encrypt with per-file key using OneGyCrypto
-    // Temp uploads always use passphrase wrapping for shareability
-    const result = await OneGyCrypto.encryptFileForGuestUpload(dataToEncrypt, passphrase, function(pct) {
-      if (fillEl) fillEl.style.width = (10 + pct * 0.85) + '%';
-      if (percentEl) percentEl.textContent = Math.round(10 + pct * 0.85) + '%';
-    });
-    // passphrase is kept for post-upload keychain persistence
-    const e2e = {
-      passphrase,
-      encryptedFileKey: result.encryptedFileKey,
-      fileKeyNonce: result.fileKeyNonce,
-      fileKeySalt: result.fileKeySalt,
-      thumbBlob: null,
-      thumbNonce: null,
-      encryptedName: null,
-      nameNonce: null,
-      storedExtension: null,
-      files: null
-    };
-
-    // Encrypt thumbnail with the file key (so it can be stored server-side and decrypted later)
-    if (pendingThumbnailBlob && result.fileKey) {
-      try {
-        // Reading our own data: URL with fetch() is blocked by the site's
-        // connect-src CSP. Keep the generated Blob and read it directly.
-        const thumbArrayBuf = await pendingThumbnailBlob.arrayBuffer();
-        const encThumb = await OneGyCrypto.encryptThumbnail(thumbArrayBuf, result.fileKey);
-        e2e.thumbBlob = new Blob([encThumb.data], { type: 'application/octet-stream' });
-        e2e.thumbNonce = encThumb.nonce;
-      } catch (e) {
-        // Thumbnail encryption is non-critical
-      }
-    }
-
-    if (fillEl) fillEl.style.width = '100%';
-    if (percentEl) percentEl.textContent = '100%';
-    statusEl.textContent = 'Encrypted';
-
-    // Encrypt filename (zero-knowledge: server never sees real name)
-    try {
-      const nameResult = await OneGyCrypto.encryptFileName(uploadFileName, result.fileKey);
-      e2e.encryptedName = nameResult.encryptedName;
-      e2e.nameNonce = nameResult.nameNonce;
-      e2e.storedExtension = OneGyCrypto.extractExtension(uploadFileName);
-    } catch (nameErr) {
-      console.error('[E2E NAME ENCRYPT]', nameErr);
-      throw new Error('FILENAME ENCRYPTION FAILED');
-    }
-
-    // Use generic filename in multipart -- real name is in encrypted_name field (zero-knowledge)
-    e2e.files = [new File([result.encryptedBlob], 'encrypted.bin', { type: 'application/octet-stream' })];
-    return e2e;
-
-  } catch (error) {
-    showToast('Encryption failed: ' + error.message, 'error');
-    ui.restore();
-    return null;
-  }
-}
-
 function _collectUploadFormSettings(shortChecked) {
   return {
     expires: document.getElementById('expires')?.value,
@@ -746,9 +620,9 @@ function _collectUploadFormSettings(shortChecked) {
 }
 
 // Build formData (needed for retries — FormData can't be reused after send)
-function _buildUploadFormData(encryptedFiles, fileId, opts) {
+function _buildUploadFormData(payload, fileId, opts) {
   const fd = new FormData();
-  for (let file of encryptedFiles) {
+  for (let file of payload) {
     fd.append('files', file);
   }
   fd.append('file_id', fileId);
@@ -759,8 +633,7 @@ function _buildUploadFormData(encryptedFiles, fileId, opts) {
   // users a public file that self-destructed in 24h), so the intent has to
   // be stated here rather than inferred.
   fd.append('is_temp', 'true');
-  if (!opts.isE2E && opts.unencryptedConfirmed) fd.append('allow_unencrypted', 'true');
-  if (opts.isE2E) _appendE2EUploadFields(fd, opts.e2e);
+  if (opts.unencryptedConfirmed) fd.append('allow_unencrypted', 'true');
   const s = opts.form;
   if (s.csrfToken) fd.append('csrf_token', s.csrfToken);
   if (s.expires) fd.append('expires', s.expires);
@@ -771,35 +644,15 @@ function _buildUploadFormData(encryptedFiles, fileId, opts) {
   return fd;
 }
 
-function _appendE2EUploadFields(fd, e2e) {
-  fd.append('e2e', 'true');
-  // MEGA-style: per-file wrapped key metadata
-  if (e2e.encryptedFileKey) fd.append('encrypted_file_key', e2e.encryptedFileKey);
-  if (e2e.fileKeyNonce) fd.append('file_key_nonce', e2e.fileKeyNonce);
-  if (e2e.fileKeySalt) fd.append('file_key_salt', e2e.fileKeySalt);
-  // E2EE encrypted filename
-  if (e2e.encryptedName) {
-    fd.append('encrypted_name', e2e.encryptedName);
-    fd.append('name_nonce', e2e.nameNonce);
-    fd.append('stored_extension', e2e.storedExtension);
-  }
-  // Encrypted thumbnail (stored server-side, decrypted client-side on page load)
-  if (e2e.thumbBlob && e2e.thumbNonce) {
-    fd.append('encrypted_thumbnail', e2e.thumbBlob, 'thumb.enc.jpg');
-    fd.append('thumbnail_nonce', e2e.thumbNonce);
-  }
-}
-
-async function _uploadWithRetries(encryptedFiles, opts) {
+async function _uploadWithRetries(payload, opts) {
   const MAX_RETRIES = 3;
-  const totalUploadSize = encryptedFiles.reduce((sum, file) => sum + file.size, 0);
+  const totalUploadSize = payload.reduce((sum, file) => sum + file.size, 0);
 
   // bodyFullySent: true once the request body has been fully sent — from that
   // moment the server is in its finalizing/saving phase and may already have
-  // committed the file, so an abort would orphan it (and lose the E2E
-  // passphrase). It stays true across retries: an earlier attempt may already
-  // have committed the file server-side, so cancelling now would orphan it.
-  const state = { cancelled: false, activeXhr: null, bodyFullySent: false };
+  // committed the file. Keep this true across retries to avoid orphaning it.
+  const uploadToken = OneGyCrypto.toBase64(OneGyCrypto.randomBytes(32)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const state = { cancelled: false, activeXhr: null, bodyFullySent: false, uploadToken };
 
   opts.ui.showCard('up', `Uploading ${opts.files.length} ${opts.files.length === 1 ? 'file' : 'files'}`, 'Uploading…', true);
   _wireUploadCancel(state);
@@ -819,7 +672,7 @@ async function _uploadWithRetries(encryptedFiles, opts) {
       _resetUploadProgress();
     }
 
-    const formData = _buildUploadFormData(encryptedFiles, uploadFileId, opts);
+    const formData = _buildUploadFormData(payload, uploadFileId, opts);
 
     try {
       const result = await _sendUploadXhr(formData, uploadFileId, totalUploadSize, state);
@@ -851,8 +704,7 @@ async function _uploadWithRetries(encryptedFiles, opts) {
 function _wireUploadCancel(state) {
   document.getElementById('progressCancel').addEventListener('click', () => {
     // Refuse to abort once the body is fully sent: the server is already
-    // finalizing and may have committed the file. Aborting would leave a
-    // committed upload whose passphrase was never persisted — unrecoverable.
+    // finalizing and may have committed the file.
     if (state.bodyFullySent) {
       showToast('Upload already sent. The server is saving it and it can no longer be cancelled', 'error');
       return;
@@ -899,6 +751,7 @@ function _sendUploadXhr(formData, uploadFileId, totalUploadSize, state) {
     // Header copy of upload_id: lets the server return an already-committed
     // upload on retry before the body is checked against remaining quota.
     xhr.setRequestHeader('X-Upload-Id', uploadFileId);
+    xhr.setRequestHeader('X-Upload-Token', state.uploadToken);
     xhr.timeout = Math.max(baseTimeout, transferTimeout + processingTimeout);
 
     xhr.upload.addEventListener('progress', function(e) {
@@ -925,16 +778,14 @@ function _sendUploadXhr(formData, uploadFileId, totalUploadSize, state) {
 
 function _bindUploadXhrSettlers(xhr, settle, resolve, reject, isSettled) {
   xhr.onload = function() {
-    if (xhr.status === 200) {
+    if (xhr.status >= 200 && xhr.status < 300) {
       let parsed;
       try {
         parsed = JSON.parse(xhr.responseText);
+        if (!OneGyUpload.validResult(parsed)) throw new Error('Invalid upload response');
       } catch (parseErr) {
-        // 200 with a non-JSON body (proxy interstitial, truncated
-        // response). The upload very likely committed server-side, so
-        // retry: /upload is idempotent on upload_id and a retry returns
-        // the existing record — which is the only way to recover file_id
-        // and persist the E2E passphrase.
+        // A damaged or incomplete response may hide a successful commit.
+        // Reuse the same upload ID and token to recover the original link.
         const err = new Error('Server returned an unreadable response; retrying to recover the upload');
         err.retryable = true;
         settle(reject, err);
@@ -1018,18 +869,18 @@ function _onUploadBodyProgress(e, prog, state, uploadFileId) {
     document.getElementById('progressSpeed').textContent = '–';
     const etaEl = document.getElementById('progressEta');
     if (etaEl) etaEl.textContent = '';
-    _startUploadProgressPolling(uploadFileId, prog);
+    _startUploadProgressPolling(uploadFileId, prog, state.uploadToken);
   }
 }
 
 // The next poll is scheduled once the previous reply is in, so slow replies
 // never pile up; pollToken stops a reply that lands after the stop.
-function _startUploadProgressPolling(uploadFileId, prog) {
+function _startUploadProgressPolling(uploadFileId, prog, uploadToken) {
   const token = {};
   prog.pollToken = token;
   const poll = async () => {
     try {
-      const resp = await fetch(`/upload/progress/${uploadFileId}`);
+      const resp = await fetch(`/upload/progress/${uploadFileId}`, { headers: { 'X-Upload-Token': uploadToken }, redirect: 'error' });
       if (resp.ok) {
         const data = await resp.json();
         if (prog.pollToken === token) _renderUploadPhase(data, prog);
@@ -1131,8 +982,11 @@ async function _selectionId(item) {
 }
 
 async function _uploadSource(item) {
-  const kind = !item.zip ? 'file' : _hasFolderStructure(item.files) ? 'folder' : 'files';
-  return { ...(await _selectionId(item)), kind, blob: item.zip ? await createZip(item.files) : item.files[0] };
+  const files = item.files;
+  const kind = !item.zip ? 'file' : _hasFolderStructure(files) ? 'folder' : 'files';
+  let dataToEncrypt = files[0];
+  if (item.zip) dataToEncrypt = await createZip(files);
+  return { ...(await _selectionId(item)), kind, blob: dataToEncrypt };
 }
 
 function _renderPartsProgress(p) {
@@ -1335,6 +1189,7 @@ async function _finishPendingUpload(entry, note, side) {
     const { result, passphrase } = await job.done;
     if (passphrase && !(await _storePassphraseVerified(result.file_id, passphrase))) {
       note.textContent = 'Uploaded, but this browser could not store its link';
+      side.appendChild(_uploadListButton('Copy link', () => _offerShareLinkCopy(_shareUrl(result, passphrase))));
       return;
     }
     await job.forget();
@@ -1364,17 +1219,12 @@ async function _onUploadSuccess(result, opts) {
   if (opts.thumbDataUrl && result.response.file_id) {
     _getMemThumbStore().set(result.response.file_id, opts.thumbDataUrl);
   }
-  if (!result.response.management_token) {
-    if (opts.onSaved) await opts.onSaved();
-    opts.ui.restore();
-    return;
-  }
   // E2EE guest upload: persist passphrase to the per-file keychain only
   if (opts.e2e && opts.e2e.passphrase) {
     const goOn = await _finishE2EGuestUpload(result.response, opts.e2e.passphrase, opts.ui);
-    if (opts.onSaved) await opts.onSaved();
     if (!goOn) return;
-  } else if (opts.onSaved) await opts.onSaved();
+  }
+  if (opts.onSaved) await opts.onSaved();
   // The landing page has no manage-modal markup. Once its upload secret
   // is safely persisted, continue on the dedicated quick-share page.
   if (window.location.pathname !== '/share') {
@@ -1422,13 +1272,15 @@ async function _finishE2EGuestUpload(response, passphrase, ui) {
     console.error(`[UPLOAD] Passphrase could not be persisted for ${response.file_id} — forcing manual save`);
     await _showUnsavedShareLinkPanel(fullShareUrl, copied);
     ui.restore();
-    showToast('Upload complete. The link you saved is the only way to decrypt it', 'success');
+    showToast('Upload complete. Keep the saved link to decrypt it', 'success');
     return false;
   }
 
   if (!persisted) {
     // No share link could even be built — say so plainly.
     showToast('Uploaded, but the decryption secret could not be saved. This file may not be recoverable', 'error');
+    ui.restore();
+    return false;
   } else if (!copied) {
     showToast('Share link ready in the manage panel', 'success');
   }
@@ -1454,11 +1306,6 @@ async function _offerShareLinkCopy(fullShareUrl) {
     return false;
   }
 }
-
-// encryptFiles() — removed, now handled inline via OneGyCrypto module
-// See uploadFiles() E2E section above which uses:
-//   OneGyCrypto.encryptFileForUpload() for registered users (master key wrapping)
-//   OneGyCrypto.encryptFileForGuestUpload() for guests (passphrase wrapping)
 
 async function createZip(files) {
   const zipParts = [];

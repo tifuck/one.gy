@@ -359,6 +359,55 @@ func TestGuestUpload(t *testing.T) {
 	}
 }
 
+func TestGuestRetryBeforeCookies(t *testing.T) {
+	g, u := newGuestServer(t)
+	p := filepath.Join(t.TempDir(), "guest.txt")
+	if err := os.WriteFile(p, []byte("same upload"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var first []byte
+	var token, id string
+	var responseLost bool
+	g.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/upload" {
+			g.handle(w, r)
+			return
+		}
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer f.Close()
+		data, err := io.ReadAll(f)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if first == nil {
+			first, token, id = data, r.Header.Get("X-Upload-Token"), r.FormValue("upload_id")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if len(token) < 43 || token != r.Header.Get("X-Upload-Token") || id == "" || id != r.FormValue("upload_id") || !bytes.Equal(first, data) {
+			t.Error("guest retry did not preserve owner, upload ID and encrypted payload")
+		}
+		if !responseLost {
+			responseLost = true
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		json.NewEncoder(w).Encode(g.result("one-1"))
+	})
+	if _, err := quiet(t, func() error { return u.upload(context.Background(), []string{p}) }); err == nil {
+		t.Fatal("reported success without a link")
+	}
+	restarted := &guestUploader{http: g.Client(), api: u.api, stateDir: u.stateDir}
+	if _, err := quiet(t, func() error { return restarted.upload(context.Background(), []string{p}) }); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGuestResume(t *testing.T) {
 	oldWait, oldFor := api.PatientWait, api.PatientFor
 	api.PatientWait, api.PatientFor = time.Millisecond, 0

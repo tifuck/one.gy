@@ -563,6 +563,9 @@ def apiv1_sync_tree_keys():
             return _sync_error(404, 'not_found', f'Folder {item["id"]} not found')
         if not _tree_scope_allows(folder.id):
             return _sync_error(403, 'locked', 'ONE.GY Desktop is locked; unlock it to reach files outside your synced folders')
+        error = _sync_check_if_seq(folder, item)
+        if error:
+            return error
         if 'tree_key_wrap' in item:
             parent = parent_ref(item, 'tree_key_parent_id')
             if parent is None or not _tree_wrap_field_ok(item.get('tree_key_wrap'), item.get('tree_key_nonce')):
@@ -571,6 +574,8 @@ def apiv1_sync_tree_keys():
                 conflicts.append(folder.id)
                 out_folders.append(folder)
                 continue
+            if parent != (folder.parent_id or 0):
+                return _sync_error(409, 'conflict', 'The folder moved; refresh its parent')
             folder.tree_key_wrap, folder.tree_key_nonce, folder.tree_key_parent_id = item['tree_key_wrap'], item['tree_key_nonce'], parent
         if 'tree_name_key_wrap' in item:
             if not _tree_wrap_field_ok(item.get('tree_name_key_wrap'), item.get('tree_name_key_nonce')):
@@ -580,14 +585,19 @@ def apiv1_sync_tree_keys():
     for item in files:
         if not isinstance(item, dict) or not isinstance(item.get('id'), str):
             return _sync_error(400, 'bad_request', 'file items need an id')
-        file = _sync_owned_files_query(uid).filter(File.id == item['id']).first()
+        file = _sync_load_owned_file(item['id'], for_update=True)
         if file is None or not file.is_e2e_encrypted:
             return _sync_error(404, 'not_found', f'File {item["id"]} not found')
         if not _tree_scope_allows(file.folder_id):
             return _sync_error(403, 'locked', 'ONE.GY Desktop is locked; unlock it to reach files outside your synced folders')
+        error = _sync_check_if_seq(file, item)
+        if error:
+            return error
         parent = parent_ref(item, 'tree_key_folder_id')
         if parent is None or not _tree_wrap_field_ok(item.get('tree_file_key_wrap'), item.get('tree_file_key_nonce')):
             return _sync_error(400, 'bad_request', 'tree_file_key_wrap, tree_file_key_nonce and tree_key_folder_id are required', field='tree_file_key_wrap')
+        if parent != (file.folder_id or 0):
+            return _sync_error(409, 'conflict', 'The file moved; refresh its parent')
         file.tree_file_key_wrap, file.tree_file_key_nonce, file.tree_key_folder_id = item['tree_file_key_wrap'], item['tree_file_key_nonce'], parent
         out_files.append(file)
     db.session.commit()

@@ -236,7 +236,7 @@ def _cleanup_failed_upload_artifacts(encrypted_filename, file_id, payload_writte
 
 
 def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
-                       thumbnail_part=None, thumbnail_nonce=None, log_prefix='UPLOAD'):
+                       thumbnail_part=None, thumbnail_nonce=None, log_prefix='UPLOAD', folder_wrap=None):
     """Publish a staged payload and commit its new File row. Shared by /upload
     and the desktop sync uploads (376_apiv1_sync_uploads.py).
 
@@ -276,7 +276,8 @@ def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
             # back the flock + GET_LOCK locks. Losing that race is an idempotent
             # retry: serve the winner's row (or release trashed duplicates and
             # retry once) instead of failing.
-            if not upload_key or 'upload_idempotency_key' not in str(getattr(_key_err, 'orig', _key_err)).lower():
+            cause = str(getattr(_key_err, 'orig', _key_err)).lower()
+            if not upload_key or ('upload_idempotency_key' not in cause and 'uq_file_upload_key_' not in cause):
                 raise
             db.session.rollback()
             existing_upload, conflict_action = _resolve_upload_key_unique_conflict(upload_key, **key_scope)
@@ -330,12 +331,15 @@ def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
             except Exception as e:
                 print(f'[{log_prefix}] E2E thumbnail save failed (non-critical): {e}')
 
-        if owner_id and not _lock_live_folder_for_placement(folder_id, owner_id):
+        if owner_id and not _lock_upload_destination(folder_id, owner_id, is_e2e):
             db.session.rollback()
             _cleanup_failed_upload_artifacts(encrypted_filename, file_id, payload_written, thumbnail_written)
             payload_written = thumbnail_written = False
             return 'folder_missing', None
 
+        if folder_wrap and _locked_link_target_matches(
+                folder_id, owner_id, folder_wrap['folder_link_share_token'], {}):
+            _sync_apply_folder_link_wrap(file_record, folder_wrap)
         if has_app_context() and not _upload_db_lock_still_held(g.get('upload_key_db_lock')):
             print(f'[ERROR] [{log_prefix}] Upload idempotency database lock lost before commit of {file_id}; '
                   'failing closed with 503')
@@ -588,32 +592,28 @@ def _reserve_zip_download_slot(file_obj):
     print(f'[ZIP DOWNLOAD] Skipping unavailable file: {file_obj.orig_name} ({error})')
     return None, 'FILE UNAVAILABLE'
 
-def _finalize_zip_download_slots(file_ids, completed):
-    """finalize_reserved_download() for every streamed member, batched: limited
-    members go one by one (burn check); unlimited ones count as a batch on
-    completion and need one decrement UPDATE per batch on an incomplete stream."""
-    for start in range(0, len(file_ids), _ZIP_RESERVE_BATCH):
-        batch = file_ids[start:start + _ZIP_RESERVE_BATCH]
+def _finish_zip_reservations(reservations, completed):
+    action = 'complete' if completed else 'release'
+    for start in range(0, len(reservations), _ZIP_RESERVE_BATCH):
+        batch = reservations[start:start + _ZIP_RESERVE_BATCH]
         try:
-            one_by_one = {fid for (fid,) in db.session.query(File.id).filter(
-                File.id.in_(batch), File.max_downloads > 0).all()}
-            unlimited = [fid for fid in batch if fid not in one_by_one]
-            if completed and unlimited:
-                _record_completed_downloads(len(unlimited))
-            if not completed and unlimited and db.session.query(File).filter(
-                    File.id.in_(unlimited),
-                    db.func.coalesce(File.download_count, 0) > 0,
-            ).update({"download_count": db.func.coalesce(File.download_count, 0) - 1},
-                     synchronize_session=False):
-                db.session.commit()
-                print(f'[DOWNLOAD] Rolled back incomplete download count for {len(unlimited)} ZIP member(s)')
+            _settle_download_slots(batch, action)
         except Exception as e:
-            db.session.rollback()
             print(f'[DOWNLOAD] Batched ZIP member finalize failed, finalizing one by one: {e}')
-            one_by_one = set(batch)
-        for fid in batch:
-            if fid in one_by_one:
-                finalize_reserved_download(fid, completed)
+            for reservation in batch:
+                try:
+                    _settle_download_slots([reservation], action)
+                except Exception as err:
+                    print(f'[DOWNLOAD] Failed to finalize ZIP member: {err}')
+
+
+def _finalize_zip_download_slots(file_ids, completed):
+    """Stream callbacks carry tokens; same-context callers can also pass ids."""
+    reservations = [r if isinstance(r, dict) else _take_download_reservation(r) for r in file_ids]
+    _finish_zip_reservations(reservations, completed)
+    if completed and reservations:
+        _record_completed_downloads(len(reservations))
+
 
 def _zip_skip_entry(name, reason):
     """Format one line of the in-archive skip manifest."""
@@ -655,13 +655,20 @@ def _zip_stream_deadline_seconds(zip_size):
     return max(_ZIP_STREAM_MIN_SECONDS, int(zip_size or 0) / _ZIP_STREAM_MIN_BYTES_PER_SECOND)
 
 
-def _iter_zip_chunks_with_deadline(chunks, zip_size, log_prefix):
+def _iter_zip_chunks_with_deadline(chunks, zip_size, log_prefix, state):
     deadline = time.monotonic() + _zip_stream_deadline_seconds(zip_size)
     for chunk in chunks:
         if time.monotonic() > deadline:
             print(f'{log_prefix} ZIP stream too slow (below {_ZIP_STREAM_MIN_BYTES_PER_SECOND} B/s); '
                   'aborting to free its slot')
             raise TimeoutError('ZIP stream deadline exceeded')
+        # Only now can the member's first bytes reach WSGI: zipfile, the
+        # decrypt iterator and the deadline may all fail before this point.
+        fid = state.pop('starting', None)
+        if fid is not None:
+            with app.app_context():
+                _settle_download_slots([state['pending'][fid]], 'start')
+            state['delivered'].append(state['pending'].pop(fid))
         yield chunk
 
 
@@ -670,56 +677,56 @@ _ZIP_RESERVE_BATCH = 500
 
 
 def _reserve_unlimited_zip_members(file_ids):
-    """One transaction per batch for members without a download limit: lock the
-    rows still unlimited, increment them, read back the positions taken.
-    Returns {file_id: reservation}; ids missing from it (a limit appeared, the
-    row vanished, the batch failed) go through the per-row reservation."""
+    """One transaction per batch, including all durable member tokens."""
     reservations = {}
     for start in range(0, len(file_ids), _ZIP_RESERVE_BATCH):
         batch = file_ids[start:start + _ZIP_RESERVE_BATCH]
         try:
-            locked = [fid for (fid,) in db.session.query(File.id).filter(
-                File.id.in_(batch), File.max_downloads.is_(None)).with_for_update().all()]
-            counts = {}
-            if locked:
-                db.session.query(File).filter(File.id.in_(locked)).update(
-                    {"download_count": db.func.coalesce(File.download_count, 0) + 1},
-                    synchronize_session=False)
-                counts = dict(db.session.query(File.id, File.download_count).filter(File.id.in_(locked)).all())
+            rows = db.session.query(File.id, File.download_count, File.content_version,
+                                    File.payload_checksum, File.size, File.disk_size).filter(
+                File.id.in_(batch), File.max_downloads.is_(None)).order_by(File.id).with_for_update().all()
+            if rows:
+                _occupy_download_slots(File.query.filter(File.id.in_([row.id for row in rows])))
+            held = {row.id: _hold_download_slot(row.id, (row.download_count or 0) + 1,
+                                                _download_generation(row)) for row in rows}
             db.session.commit()
+            reservations.update(held)
         except Exception as e:
             db.session.rollback()
             print(f'[ZIP DOWNLOAD] Batched download reservation failed, reserving one by one: {type(e).__name__}: {e}')
-            continue
-        for fid in locked:
-            reservations[fid] = {'file_id': fid, 'count': int(counts.get(fid) or 0)}
     return reservations
 
 
 def _reserve_zip_members(files_to_zip, skipped_names):
-    """Reserve a download slot for every ZIP member before the stream starts.
-    Returns [(zip_path, member, reservation)] with member a plain snapshot of the
-    File fields the stream needs (the reservation commits expire the ORM rows,
-    and the stream runs after the request's session is gone). Members that could
-    not be reserved are recorded in skipped_names (AUDIT FIX P5)."""
-    snapshots = [(zip_path, {
-        'id': f.id, 'filename': f.filename, 'size': f.size, 'disk_size': f.disk_size,
-        'payload_checksum': f.payload_checksum, 'max_downloads': f.max_downloads,
-    }, f) for zip_path, f in files_to_zip]
-    batched = _reserve_unlimited_zip_members(
-        [snap['id'] for _p, snap, _f in snapshots if not snap['max_downloads']])
+    """Snapshot before commits expire ORM state; never reserve one file twice."""
+    snapshots = {}
+    for zip_path, file in files_to_zip:
+        if file.id not in snapshots:
+            snapshots[file.id] = (zip_path, {'id': file.id, 'filename': file.filename,
+                                            'max_downloads': file.max_downloads,
+                                            **_download_generation(file)}, file)
+    held = _reserve_unlimited_zip_members(
+        [fid for fid, (_, snap, _) in snapshots.items() if not snap['max_downloads']])
     reserved = []
-    for zip_path, snap, file_obj in snapshots:
-        reservation = batched.get(snap['id'])
-        if reservation is None:
-            # Limited members (and any the batch missed) keep the atomic per-row
-            # reservation against the DB-authoritative limit.
-            reservation, skip_reason = _reserve_zip_download_slot(file_obj)
-            if not reservation:
-                skipped_names.append(_zip_skip_entry(zip_path, skip_reason))
+    try:
+        for fid, (zip_path, snap, file) in snapshots.items():
+            reservation = held.get(fid)
+            if reservation is None:
+                reservation, skip_reason = _reserve_zip_download_slot(file)
+                if not reservation:
+                    skipped_names.append(_zip_skip_entry(zip_path, skip_reason))
+                    continue
+                held[fid] = reservation
+            if any(reservation[k] != snap[k] for k in ('content_version', 'payload_checksum', 'size', 'disk_size')):
+                rollback_reserved_download(fid, reservation)
+                skipped_names.append(_zip_skip_entry(zip_path, 'FILE CHANGED'))
                 continue
-        reserved.append((zip_path, snap, reservation))
-    return reserved
+            reserved.append((zip_path, snap, reservation))
+        g.setdefault('_download_slots', {}).update({r['file_id']: r for _, _, r in reserved})
+        return reserved
+    except Exception:
+        _finish_zip_reservations(list(held.values()), False)
+        raise
 
 
 class _ZipStreamSink:
@@ -746,7 +753,7 @@ class _ZipStreamSink:
 def _zip_stream_chunks(members, skipped_names, state, log_prefix):
     """Generate a ZIP_STORED archive of server-encrypted members, decrypting each
     straight into its entry. state['pending'] holds reservations not yet started
-    and state['delivered'] the ids whose bytes have begun to stream.
+    and state['delivered'] the tokens whose bytes have begun to stream.
 
     A member that fails BEFORE its first byte (payload missing or unreadable, or
     an integrity failure the decrypt generator detects before its first chunk,
@@ -759,7 +766,6 @@ def _zip_stream_chunks(members, skipped_names, state, log_prefix):
     with zipfile.ZipFile(sink, 'w', zipfile.ZIP_STORED) as zf:
         for zip_path, member, reservation in members:
             fid = member['id']
-            state['pending'].pop(fid, None)
             try:
                 with app.app_context():
                     # decrypt_file_chunked re-verifies the payload checksum, so a
@@ -778,6 +784,8 @@ def _zip_stream_chunks(members, skipped_names, state, log_prefix):
                         file_id=fid,
                     )
                     first_chunk = next(chunks, None)
+                    if not first_chunk and member['size']:
+                        raise ValueError('Missing first ZIP member chunk')
                     skip_reason = None
             except OSError as e:
                 print(f'[ZIP] Payload unreadable for file {fid}: {e}')
@@ -787,7 +795,7 @@ def _zip_stream_chunks(members, skipped_names, state, log_prefix):
                 skip_reason = 'DECRYPTION OR INTEGRITY FAILURE'
             if skip_reason:
                 with app.app_context():
-                    rollback_reserved_download(fid, reservation)
+                    rollback_reserved_download(fid, state['pending'].pop(fid))
                 skipped_names.append(_zip_skip_entry(zip_path, skip_reason))
                 continue
 
@@ -796,7 +804,7 @@ def _zip_stream_chunks(members, skipped_names, state, log_prefix):
             zinfo.compress_type = zipfile.ZIP_STORED
             zinfo.external_attr = 0o644 << 16
             zinfo.file_size = int(member['size'] or 0)
-            state['delivered'].append(fid)
+            state['starting'] = fid
             try:
                 with zf.open(zinfo, 'w') as dest:
                     if first_chunk is not None:
@@ -854,8 +862,7 @@ def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zi
             # ended, and even when the slot bookkeeping fails.
             try:
                 # Reserved but never started: nothing of them was sent (AUDIT FIX H3).
-                for fid, reservation in list(state['pending'].items()):
-                    rollback_reserved_download(fid, reservation)
+                _finish_zip_reservations(list(state['pending'].values()), False)
                 file_ids = state['delivered']
                 _finalize_zip_download_slots(file_ids, completed)
             finally:
@@ -870,7 +877,7 @@ def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zi
 
         response = _build_streaming_response(
             lambda: _iter_zip_chunks_with_deadline(
-                _zip_stream_chunks(members, skipped_names, state, log_prefix), zip_size, log_prefix),
+                _zip_stream_chunks(members, skipped_names, state, log_prefix), zip_size, log_prefix, state),
             'application/zip',
             disposition='attachment',
             filename=zip_filename,
@@ -881,8 +888,7 @@ def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zi
         return response
     finally:
         if not handed_off:
-            for fid, reservation in state['pending'].items():
-                rollback_reserved_download(fid, reservation)
+            _finish_zip_reservations(list(state['pending'].values()), False)
             _release_zip_slot(zip_reservation)
 
 def _finalize_download_with_temp_cleanup(file_id, cleanup_fn):
@@ -977,8 +983,11 @@ def _payload_disk_size_matches(encrypted_path, expected_disk_size):
 
 def _build_streaming_response(chunk_iter_factory, mimetype, disposition=None, filename=None,
                               content_length=None, headers=None, on_success=None,
-                              on_finalize=None):
-    """Build a streaming response that can run success/finalizer callbacks."""
+                              on_finalize=None, reservation=None):
+    """Own the slot through close, including a never-iterated response.
+
+    With reservation=, on_finalize is for resource cleanup only, not counting.
+    """
     from flask import Response
 
     finalized = False
@@ -988,6 +997,12 @@ def _build_streaming_response(chunk_iter_factory, mimetype, disposition=None, fi
         if finalized:
             return
         finalized = True
+        if reservation:
+            try:
+                with app.app_context():
+                    finalize_reserved_download(reservation['file_id'], stream_completed, reservation)
+            except Exception as e:
+                print(f'[ERROR] Download slot finalization failed: {e}')
         if stream_completed and on_success:
             try:
                 with app.app_context():
@@ -1003,23 +1018,35 @@ def _build_streaming_response(chunk_iter_factory, mimetype, disposition=None, fi
 
     def generate():
         stream_completed = False
+        started = False
         try:
             for chunk in chunk_iter_factory():
+                if reservation and chunk and not started:
+                    with app.app_context():
+                        _settle_download_slots([reservation], 'start')
+                    started = True
                 yield chunk
+            if reservation and not started and content_length:
+                raise OSError('Download ended without delivering payload bytes')
             stream_completed = True
         finally:
             finalize(stream_completed)
 
-    from werkzeug.wsgi import ClosingIterator
-    response = Response(ClosingIterator(generate(), finalize), mimetype=mimetype,
-                        direct_passthrough=True)
-    response.call_on_close(finalize)
-    if disposition and filename:
-        response.headers['Content-Disposition'] = safe_content_disposition(disposition, filename)
-    if content_length is not None:
-        response.headers['Content-Length'] = content_length
-    if headers:
-        for key, value in headers.items():
-            response.headers[key] = value
-    return response
+    try:
+        from werkzeug.wsgi import ClosingIterator
+        response = Response(ClosingIterator(generate(), finalize), mimetype=mimetype,
+                            direct_passthrough=True)
+        response.call_on_close(finalize)
+        if disposition and filename:
+            response.headers['Content-Disposition'] = safe_content_disposition(disposition, filename)
+        if content_length is not None:
+            response.headers['Content-Length'] = content_length
+        if headers:
+            for key, value in headers.items():
+                response.headers[key] = value
+        return response
+    except Exception:
+        if reservation:
+            rollback_reserved_download(reservation['file_id'], reservation)
+        raise
 

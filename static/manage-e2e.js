@@ -158,10 +158,16 @@ window.ManageModalE2E = function(m) {
     return formData
   }
 
-  function _postForm(url, formData) {
+  function _postForm(url, formData, sourceResponse) {
+    const headers = { 'X-Requested-With': 'XMLHttpRequest' }
+    if (sourceResponse) {
+      const version = sourceResponse.headers.get('X-Content-Version')
+      if (!version) throw new Error('MISSING FILE VERSION. NOTHING WAS CHANGED')
+      headers['X-Expected-Content-Version'] = version
+    }
     return fetch(url, {
       method: 'POST',
-      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      headers,
       body: formData
     })
   }
@@ -271,7 +277,7 @@ window.ManageModalE2E = function(m) {
     updateReencryptToast(t, 'UPLOADING ENCRYPTED FILE...', 60)
 
     const formData = _makePrivateForm(encryptedData, wrappedKey, encThumb, encNameData, target.name)
-    const makeResp = await _postForm(`/f/${target.id}/make-private`, formData)
+    const makeResp = await _postForm(`/f/${target.id}/make-private`, formData, dlResp)
     if (!makeResp.ok) {
       const err = await makeResp.json().catch(() => ({}))
       throw new Error(err.error || `FAILED TO ENCRYPT FILE (HTTP ${makeResp.status})`)
@@ -339,7 +345,7 @@ window.ManageModalE2E = function(m) {
 
     updateReencryptToast(t, 'DOWNLOADING ENCRYPTED FILE...', 20, realName)
 
-    const encResp = await fetch(`/f/${target.id}/encrypted`)
+    const encResp = await fetch(`/f/${target.id}/encrypted?preview=1`)
     if (!encResp.ok) throw new Error('FAILED TO DOWNLOAD ENCRYPTED FILE')
 
     // Each chunk decrypts as soon as it has downloaded.
@@ -351,7 +357,7 @@ window.ManageModalE2E = function(m) {
 
     updateReencryptToast(t, 'RE-ENCRYPTING ON SERVER...', 60)
 
-    const makeResp = await _postForm(`/f/${target.id}/make-public`, _makePublicForm(decrypted, realName))
+    const makeResp = await _postForm(`/f/${target.id}/make-public`, _makePublicForm(decrypted, realName), encResp)
     if (!makeResp.ok) {
       const err = await makeResp.json().catch(() => ({}))
       throw new Error(err.error || 'FAILED TO DECRYPT FILE')
@@ -673,7 +679,7 @@ window.ManageModalE2E = function(m) {
 
     const nameRes = await OneGyCrypto.encryptFileName(fileInfo.name, fileKey)
     const formData = _makePrivateForm(encryptedData, wrappedKey, encThumb, nameRes, fileInfo.name)
-    const makeResp = await _postForm(`/f/${fileInfo.id}/make-private`, formData)
+    const makeResp = await _postForm(`/f/${fileInfo.id}/make-private`, formData, dlResp)
 
     if (!makeResp.ok) {
       console.error(`[MANAGE MODAL] make-private failed for ${fileInfo.name}`)
@@ -799,7 +805,7 @@ window.ManageModalE2E = function(m) {
   // One file of a folder batch; true when the server accepted the plaintext.
   // The wrapped file key is the listing's (_decryptFolderFileNames checked it).
   async function _decryptFolderFile(fileInfo, masterKey) {
-    const encResp = await fetch(`/f/${fileInfo.id}/encrypted`)
+    const encResp = await fetch(`/f/${fileInfo.id}/encrypted?preview=1`)
     if (!encResp.ok) {
       console.error(`[MANAGE MODAL] Failed to download ${fileInfo.name}`)
       return false
@@ -807,7 +813,7 @@ window.ManageModalE2E = function(m) {
     const fileKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(fileInfo.encrypted_file_key, fileInfo.file_key_nonce, masterKey)
     const decrypted = await OneGyCrypto.decryptResponse(encResp, fileKey)
 
-    const makeResp = await _postForm(`/f/${fileInfo.id}/make-public`, _makePublicForm(decrypted, fileInfo.name))
+    const makeResp = await _postForm(`/f/${fileInfo.id}/make-public`, _makePublicForm(decrypted, fileInfo.name), encResp)
     if (!makeResp.ok) {
       console.error(`[MANAGE MODAL] make-public failed for ${fileInfo.name}`)
       return false

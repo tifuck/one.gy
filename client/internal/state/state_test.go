@@ -7,6 +7,39 @@ import (
 	"time"
 )
 
+func TestSyncControlAndRunnerDoNotOverwriteEachOther(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "engine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := &SyncRow{ID: "s", Name: "A", LocalRoot: "/x", Type: "two_way", Encryption: "e2ee", Config: "{}", State: "paused", Paused: true}
+	if err := db.PutSync(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSyncPaused(ctx, r.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.SetSyncStatus(ctx, r.ID, "up_to_date", "now"); !ok || err != nil {
+		t.Fatalf("status: %v %v", ok, err)
+	}
+	r.Name = "renamed"
+	if err := db.SetSyncConfig(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetSync(ctx, r.ID)
+	if err != nil || got == nil || got.Paused || got.LastSyncedAt != "now" || got.Name != r.Name {
+		t.Fatalf("lost concurrent update: %+v %v", got, err)
+	}
+	if err := db.DeleteSync(ctx, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.SetSyncStatus(ctx, r.ID, "paused", ""); ok || err != nil {
+		t.Fatalf("removed sync: %v %v", ok, err)
+	}
+}
+
 func TestMigrateReopenAndSyncUpsertKeepsChildren(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "engine.db")

@@ -13,7 +13,7 @@ import (
 
 // Version is the client release (CLI, engine and ONE.GY Desktop); builds set it
 // with -ldflags "-X github.com/tifuck/one.gy/client/internal/config.Version=<client/VERSION>".
-var Version = "0.1.0"
+var Version = "0.10.1"
 
 // ErrLockHeld: another process holds the lock file (TryLock).
 var ErrLockHeld = errors.New("lock held by another process")

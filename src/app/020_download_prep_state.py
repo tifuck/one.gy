@@ -795,10 +795,12 @@ def _claim_prepared_download(prep_id, session_id):
         info['delivery_pid'] = delivery_pid
         info['delivery_identity'] = _prep_process_identity(delivery_pid)
         info['delivery_claimed_at'] = time.time()
-        if not info['delivery_identity'] or not _write_prep_state(prep_id, info):
-            return None, 'not_ready'
+        # Persist unrelated reaping first: a failed ledger write must not
+        # leave a live delivery claim that never reached its caller.
         if changed:
             _write_prep_reservations_locked(reservations)
+        if not info['delivery_identity'] or not _write_prep_state(prep_id, info):
+            return None, 'not_ready'
         return info, None
     finally:
         _release_scoped_lock(prep_lock)

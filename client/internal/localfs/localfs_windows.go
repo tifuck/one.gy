@@ -80,6 +80,14 @@ func fillHandle(in *Info, h windows.Handle) error {
 	in.Dev = uint64(d.VolumeSerialNumber)
 	in.Size = int64(d.FileSizeHigh)<<32 | int64(d.FileSizeLow)
 	in.MtimeNs = d.LastWriteTime.Nanoseconds()
+	// FILE_BASIC_INFO.ChangeTime tracks writes even when LastWriteTime is restored.
+	var basic struct {
+		Creation, Access, Write, Change windows.Filetime
+		Attributes, Padding             uint32
+	}
+	if windows.GetFileInformationByHandleEx(h, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic))) == nil && basic.Change != (windows.Filetime{}) {
+		in.CtimeNs = basic.Change.Nanoseconds()
+	}
 	in.Hidden = d.FileAttributes&(windows.FILE_ATTRIBUTE_HIDDEN|windows.FILE_ATTRIBUTE_SYSTEM) != 0
 	return nil
 }

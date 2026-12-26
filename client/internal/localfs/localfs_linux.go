@@ -70,8 +70,7 @@ func IsLocked(error) bool { return false }
 
 // RenameNoReplace renames src to dst, failing with fs.ErrExist when dst
 // exists, then fsyncs the parent directories. Uses renameat2(RENAME_NOREPLACE)
-// and falls back to link+unlink (files) or a checked rename (directories, and
-// files where hard links fail too) on file systems without it. A rename
+// and falls back to link+unlink for files. A rename
 // failure is an *os.LinkError; any other error comes from the fsync after it.
 func RenameNoReplace(src, dst string) error {
 	err := unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, dst, unix.RENAME_NOREPLACE)
@@ -89,26 +88,15 @@ func renameNoReplaceFallback(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if !fi.IsDir() {
-		err := unix.Link(src, dst)
-		if err == nil {
-			if err := unix.Unlink(src); err != nil {
-				unix.Unlink(dst) // one name only: src stays as it was
-				return err
-			}
-			return nil
-		}
-		if errors.Is(err, unix.EEXIST) {
-			return err
-		}
-		// No hard links here (FAT, exFAT, NTFS or SMB mounts): checked rename.
+	if fi.IsDir() {
+		// Directories require atomic no-replace support. Never check then rename.
+		return unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, dst, unix.RENAME_NOREPLACE)
 	}
-	// ponytail: check-then-rename races with a concurrent creator of dst;
-	// only reached on file systems without RENAME_NOREPLACE.
-	if _, err := os.Lstat(dst); err == nil {
-		return unix.EEXIST
+	if err := unix.Link(src, dst); err != nil {
+		return err
 	}
-	return unix.Rename(src, dst)
+	// Don't unlink dst on failure: it could already be someone else's file.
+	return unix.Unlink(src)
 }
 
 // Replace atomically renames src over dst (dst may exist) and fsyncs the

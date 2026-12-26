@@ -80,7 +80,7 @@ func (x *Executor) downloadSteps(ctx context.Context, j *job, t *Transfer) error
 		}
 	}
 	if j.row.State == state.OpStaged {
-		if err := x.place(ctx, j); err != nil {
+		if err := x.place(ctx, j, !fresh); err != nil {
 			return err
 		}
 		if err := j.set(ctx, state.OpLocalDone); err != nil {
@@ -142,13 +142,27 @@ func (x *Executor) dropStaleStashes() {
 }
 
 // place moves the verified temp file to the target, the old target to debris.
-func (x *Executor) place(ctx context.Context, j *job) error {
+func (x *Executor) place(ctx context.Context, j *job, recovering bool) error {
 	o := j.rec.Op
 	plain := x.tmpPath(j.row.ID, ".plain")
-	if _, err := os.Lstat(plain); errors.Is(err, os.ErrNotExist) {
+	info, err := localfs.Lstat(plain)
+	if errors.Is(err, os.ErrNotExist) {
 		// Renamed before a crash?
 		if sum, err := HashFile(x.abs(o.Path)); err == nil && sum == j.rec.SHA256 {
 			return nil
+		}
+	} else if err == nil && info.Kind == localfs.KindFile && recovering {
+		var sum string
+		sum, err = HashFile(plain)
+		if err == nil && sum != j.rec.SHA256 {
+			err = ErrSuperseded
+		}
+	}
+	if err != nil || info.Kind != localfs.KindFile {
+		if j.rec.Debris != "" {
+			if undoErr := x.undoDebris(ctx, j); undoErr != nil {
+				return undoErr
+			}
 		}
 		return ErrSuperseded
 	}
