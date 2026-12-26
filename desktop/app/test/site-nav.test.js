@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { isSitePath, cleanInset, isLockFreePath } = require('../src/main/site-nav');
+const { isSitePath, cleanInset, isLockFreePath, resumeSitePath } = require('../src/main/site-nav');
 
 test('site paths are same-origin paths only', () => {
   assert.equal(isSitePath('/account/devices'), true);
@@ -12,6 +12,15 @@ test('site paths are same-origin paths only', () => {
   assert.equal(isSitePath('javascript:alert(1)'), false);
   assert.equal(isSitePath('/a b'), false);
   assert.equal(isSitePath('/a\\b'), false);
+});
+
+test('an update resumes the protected page, never the lock placeholder', () => {
+  assert.equal(resumeSitePath('/music?album=1'), '/music?album=1');
+  assert.equal(resumeSitePath('/desktop/locked?next=%2Fnotes%3Fid%3D12'), '/notes?id=12');
+  for (const path of [null, '//other', '/desktop/locked', '/desktop/locked?next=//other',
+    '/desktop/locked?next=%2Fdesktop%2Flocked%3Fnext%3D%2Ffiles']) {
+    assert.equal(resumeSitePath(path), undefined);
+  }
 });
 
 test('only music stays open while the app is locked', () => {

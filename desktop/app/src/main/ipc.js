@@ -20,7 +20,7 @@ const { cleanInset, isSitePath } = require('./site-nav');
 const {
   UI_METHODS, POPOVER_METHODS, SLOW_METHODS, SLOW_TIMEOUT_MS, HWND_METHODS, pickedFiles, mayUsePaths,
 } = require('./ui-methods');
-const { mayUnlock } = require('./sync-status');
+const { appLocked, mayUnlock } = require('./sync-status');
 
 const MAX_PARAMS_BYTES = 1024 * 1024;
 const PROBE_TIMEOUT_MS = 30 * 1000;
@@ -176,7 +176,7 @@ function registerIpc({
   handle('app:update:check', () => updater.check());
   // Installs (and restarts) in the background; state arrives as app:update events.
   handle('app:update:install', () => {
-    if (window.panelOpen) window.panelScreen = 'updates';
+    if (window.panelOpen) window.panelScreen = appLocked(sync.account) ? 'lock' : 'updates';
     updater.install();
     return updater.state();
   });

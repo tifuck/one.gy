@@ -47,7 +47,7 @@ String codes: `not_signed_in`, `locked` (key not unlocked), `app_locked` (the ap
 lock is on: unlock with the PIN or password first), `invalid_credentials`,
 `totp_required`, `invalid_totp`, `captcha_required`, `device_revoked`,
 `invalid_pin`, `pin_locked`, `pin_expired`, `pin_not_set`, `pin_required`,
-`password_required`, `rate_limited`, `forbidden`,
+`password_required`, `rate_limited`, `forbidden`, `client_too_old`,
 `validation_failed` (`data.errors`), `not_found`, `offline`, `server_error`,
 `internal`.
 Numeric `code`: `-32700` parse error, `-32600` invalid request, `-32601` unknown
@@ -351,6 +351,11 @@ Key states (sync-api.md "Device security", "Key tree"):
   copy with the PIN's master share, or the password); the engine rebuilds
   the key tree, refreshes the sync folder keys and refills the key pool.
   Locking wipes the master key again.
+
+If the server requires an update (HTTP 426), `account.appUnlock` and
+`account.unlock` return `client_too_old`, not a failed credential or an
+`offline` error. The password can still open the local keys, but neither
+method gets a grant. Update ONE.GY Desktop before retrying.
 
 `lock_enabled` is on for every device that has been unlocked with the
 password once by this version.

@@ -255,6 +255,9 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		case status == -1:
 			drop(w)
 			return
+		case status == 426:
+			writeJSON(w, status, map[string]any{"error": "Please update ONE.GY Desktop", "code": "client_too_old", "min_client_version": "1.0.0"})
+			return
 		case status != 0:
 			fail(w, status, "busy")
 			return

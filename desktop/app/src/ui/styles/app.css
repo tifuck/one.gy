@@ -20,6 +20,7 @@ body.rd-app{ background:transparent; }
 .dk-solo .adm-main{ display:flex; flex-direction:column; }
 .dk-solo #admPanel{ width:100%; max-width:760px; margin:auto; }
 .dk-solo #admPanel:has(.dk-signin, .dk-lock){ max-width:400px; }
+.dk-lock .rd-panel-foot .rd-field-text{ flex-basis:10rem; }
 /* Every page has one content width, so switching sections never moves the right edge. */
 #screen{ max-width:880px; }
 .dk-solo #screen, .dk-panel .adm-narrow{ max-width:none; }

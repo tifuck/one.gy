@@ -127,6 +127,35 @@ func start(t *testing.T) (*rpcClient, *fakeserver.Server, string) {
 	return dial(t, sock), srv, stateDir
 }
 
+func TestUnlockRequiresUpdate(t *testing.T) {
+	rc, srv, _ := start(t)
+	rc.ok("account.authorize", map[string]any{"server": srv.URL, "username": "carol", "password": "pw", "device_name": "PC"})
+	rc.ok("account.setPin", map[string]any{"pin": "246810"})
+	rc.ok("account.appLock", nil)
+	srv.Configure(func(s *fakeserver.Server) {
+		s.Fault = func(string, string) (int, bool) { return 426, false }
+	})
+
+	check := func(method string, params map[string]any) {
+		t.Helper()
+		if _, e := rc.call(method, params); errCode(e) != "client_too_old" || e["message"] != "Please update ONE.GY Desktop" {
+			t.Errorf("%s: %v", method, e)
+		}
+		if st := rc.ok("account.status", nil); st["app_locked"] != true || st["pin_attempts_left"] != 5.0 {
+			t.Fatalf("after %s: %v", method, st)
+		}
+	}
+	check("account.appUnlock", map[string]any{"pin": "246810"})
+	check("account.unlock", map[string]any{"password": "pw"})
+
+	// A real outage still permits local key recovery without an app grant.
+	rc.ok("account.appLock", nil)
+	srv.Close()
+	if st := rc.ok("account.unlock", map[string]any{"password": "pw"}); st["full_keys"] != true || st["app_locked"] != true {
+		t.Fatalf("offline password unlock: %v", st)
+	}
+}
+
 func TestEngineFlow(t *testing.T) {
 	rc, srv, stateDir := start(t)
 	rc.ok("engine.subscribe", nil)

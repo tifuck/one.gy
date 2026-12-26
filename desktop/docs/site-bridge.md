@@ -191,9 +191,12 @@ Version 3 adds `openSettings` and `onSyncs`; feature-test them
   and other XHRs get `403 APP_LOCKED`. The app clears the tab's keys
   (`OneGyCrypto.clearSessionKeys()`), moves any page but `/music` to
   `/desktop/locked` (which clears them too), and the panel shows the lock
-  screen over every page but `/music`. On unlock `/music` goes on as is;
-  the lock page signs in with a ticket and opens its `next`. Locked at the
-  start (no signed-in site) there is no site page at all (the view is
+  screen over every page but `/music`. If the site lands on `/desktop/locked`
+  before the engine notices its grant expired, the app locks the engine and
+  shows the same native prompt. The prompt offers updates without granting
+  access to the settings panel. On unlock `/music` goes on as is; the lock
+  page signs in with a ticket and opens its `next`, even after an update restart.
+  When locked at startup, there is no site page at all (the view is
   dropped, its sessionStorage keys with it, and the site's cookies are
   cleared); the panel shows the lock screen. On unlock the app signs the view
   in with a ticket, so a set-up computer never shows the website's login.

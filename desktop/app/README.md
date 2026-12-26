@@ -125,9 +125,10 @@ test/           node --test, plus the env-gated e2e_bridge.py
 ## Notes
 
 - Updates ask before they restart (`updater.js`). The app checks every 30
-  minutes, on resume and on relaunch (App settings > Updates > Check for updates
-  any time); the update toast (`ui/update.html`, a view in the window's bottom
-  right corner) offers Update and restart / Restart now. The restart writes
+  minutes, on resume and on relaunch. Check for updates and install them from
+  the lock screen or App settings > Updates. The update toast (`ui/update.html`,
+  a view in the window's bottom right corner) offers Update and restart /
+  Restart now. The restart writes
   `relaunch-state.json` (window bounds, maximized, hidden, site page, open
   panel screen) and the next start opens there; with the app lock on, the lock
   screen comes first. A ready update restarts by itself only while the window

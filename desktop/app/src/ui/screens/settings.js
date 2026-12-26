@@ -107,19 +107,21 @@ function updateStep(u) {
     case 'installing': return [`Installing ${v ? `version ${v}` : 'the update'}. ONE.GY restarts when it’s done.`, 'Installing…', null];
     case 'ready': return [`${v ? `Version ${v}` : 'A new version'} is ready. Restart to use it, and you’ll be back where you left off.`, 'Restart now', 'installUpdate', true];
     case 'error': return [u.error, u.failed === 'install' ? 'Try again' : 'Check for updates', u.failed === 'install' ? 'installUpdate' : 'checkForUpdates'];
-    case 'current': return [`Up to date. Last checked ${ago(u.checked_at)}.`, 'Check for updates', 'checkForUpdates'];
+    case 'current': return [u.required ? 'Update required, but not available yet.' : `Up to date. Last checked ${ago(u.checked_at)}.`, 'Check for updates', 'checkForUpdates'];
     default: return ['Not checked yet.', 'Check for updates', 'checkForUpdates'];
   }
 }
 
-function updateRow() {
+export function updateRow({ locked = false, signal } = {}) {
   const u0 = store.update || { supported: false };
   const hint = h('p', { class: 'rd-field-hint', 'aria-live': 'polite' });
   const btn = h('button', { type: 'button', class: 'rd-btn rd-btn-ghost', id: nextId('r') });
   let next = null;
   const paint = (u) => {
     const [text, label, step, primary] = u.supported ? updateStep(u) : ['This build doesn’t update itself.', 'Check for updates', null];
-    hint.textContent = text;
+    // Installer errors can contain local paths. Keep the details in Settings.
+    hint.textContent = locked && u.state === 'error'
+      ? (u.failed === 'install' ? 'Could not install the update.' : 'Could not check for updates.') : text;
     btn.textContent = label;
     btn.className = `rd-btn ${primary ? 'rd-btn-primary' : 'rd-btn-ghost'}`;
     btn.disabled = !step;
@@ -136,8 +138,9 @@ function updateRow() {
     paint(store.update || u0);
   });
   const off = on('app:update', (u) => (hint.isConnected ? paint(u) : off()));
+  if (signal) signal.addEventListener('abort', off, { once: true });
   paint(u0);
-  return h('div', { class: 'rd-field-row' },
+  return h('div', { class: locked ? 'rd-panel-foot rd-field-row' : 'rd-field-row' },
     h('div', { class: 'rd-field-text' },
       h('span', { class: 'rd-field-label' }, store.version ? `Version ${store.version.app}` : 'ONE.GY'),
       hint),

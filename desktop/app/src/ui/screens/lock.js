@@ -8,13 +8,15 @@ import { h, icon, clear, append, field, callout } from '../components/dom.js';
 import {
   pinFields, pinUsable, pinRules, pinErasedNote, capsHint, systemUsable, systemError, SYSTEM_LABEL, PIN_TRIES,
 } from '../components/pin.js';
-import { rpc, store, on, loadAccount } from '../store.js';
+import { api, rpc, bridge, store, on, loadAccount } from '../store.js';
+import { updateRow } from './settings.js';
 
 const ERRORS = {
   invalid_credentials: 'Wrong password.',
   offline: 'Could not reach one.gy. Check your connection and try again.',
   rate_limited: 'Too many attempts. Wait a minute, then try again.',
-  app_locked: 'Your keys are unlocked, but one.gy could not be reached to unlock the app. Try again when you are online.',
+  client_too_old: 'Update ONE.GY Desktop to unlock the app.',
+  app_locked: 'Your keys are unlocked, but the app is still locked. Check your connection and try again.',
 };
 
 export function mount(container) {
@@ -33,6 +35,15 @@ export function mount(container) {
           ? 'Syncing waits until you unlock.'
           : 'Syncing keeps going in the background. Unlock to open your files, notes and everything else.'))),
       body)));
+
+  // Only the updater is available here, never the other settings. Keep it
+  // outside the form so switching unlock methods preserves its progress.
+  const updates = new AbortController();
+  if (api.updateState) bridge('updateState').then((u) => {
+    if (updates.signal.aborted || !u.supported) return;
+    store.update = u;
+    body.after(updateRow({ locked: true, signal: updates.signal }));
+  }).catch((err) => console.error(`[UPDATE] reading update state failed: ${err.message}`));
 
   let touched = false; // the user started typing: keep the form
   body.addEventListener('input', () => { touched = true; });
@@ -68,7 +79,7 @@ export function mount(container) {
               render();
               return;
             }
-            error.textContent = (await systemError(err)) || '';
+            error.textContent = ERRORS[err.code] || (await systemError(err)) || '';
           } finally {
             btn.disabled = false;
           }
@@ -158,7 +169,7 @@ export function mount(container) {
   }
   render();
   // The engine may learn the PIN state after this mounted (strict start).
-  return on('account', () => {
+  const off = on('account', () => {
     const want = pinUsable(store.account) ? 'pin' : 'password';
     if (!touched && (want !== mode || systemUsable(store.account) !== shownSystem)) {
       mode = want;
@@ -166,4 +177,5 @@ export function mount(container) {
       render();
     }
   });
+  return () => { off(); updates.abort(); };
 }

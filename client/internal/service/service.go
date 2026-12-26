@@ -552,7 +552,7 @@ func rpcError(err error) error {
 		return ipc.Errorf("offline", "cannot reach the server")
 	case errors.As(err, &apiErr):
 		switch apiErr.Code {
-		case "invalid_credentials", "totp_required", "invalid_totp", "captcha_required", "device_revoked", "not_found",
+		case "invalid_credentials", "totp_required", "invalid_totp", "captcha_required", "device_revoked", "client_too_old", "not_found",
 			"invalid_pin", "pin_locked", "pin_not_set", "pin_required", "pin_expired", "password_required", "credential_required", "rate_limited", "system_unlock_failed", "system_unlock_not_set":
 			return ipc.Errorf(apiErr.Code, apiErr.Message)
 		case "locked", "grant_required":

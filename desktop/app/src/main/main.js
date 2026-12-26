@@ -20,7 +20,7 @@ const { createNotifier } = require('./notify');
 const { startUpdater } = require('./updater');
 const { watchEnvironment } = require('./environment');
 const { SyncStatus, appLocked, throttle } = require('./sync-status');
-const { isSitePath, isLockFreePath, LOCKED_PATH } = require('./site-nav');
+const { isSitePath, resumeSitePath, isLockFreePath, LOCKED_PATH } = require('./site-nav');
 const { applyShellIntegration } = require('./shell-integration');
 const { pickedFiles } = require('./ui-methods');
 
@@ -228,9 +228,9 @@ function start() {
     // Signing in, the engine reports the app locked until its first unlock
     // grant arrives (account.Status: no grant yet): part of the sign-in, not a
     // lock. A lock that stays shows in the panel; the site has no session yet.
-    // Not when plain only stood in for an engine that had not answered: a
-    // computer that then turns out locked gets the lock screen.
-    if (want === 'locked' && siteMode === 'plain' && !blindPlain) return;
+    // Only an open sign-in/setup panel can handle that transition. A late
+    // lock at startup must bring up the prompt even if the site loaded first.
+    if (want === 'locked' && siteMode === 'plain' && !blindPlain && window.panelWanted) return;
     const wasLocked = siteMode === 'locked';
     const signedInSite = siteMode === 'device';
     console.log(`[APP] site mode ${siteMode} -> ${want}`);
@@ -238,11 +238,15 @@ function start() {
     blindPlain = want === 'plain' && !sync.account;
     if (want === 'locked') {
       // A signed-in site stays for music; the lock screen covers the rest.
-      if (signedInSite) {
+      const at = window.sitePlace();
+      if (signedInSite && !window.siteLocked) {
         window.softLockSite();
-        return;
+        if (at && isLockFreePath(at.pathname)) return;
+      } else {
+        if (at && at.pathname === LOCKED_PATH) window.resumePath = resumeSitePath(at.pathname + at.search);
+        await window.lockSite();
+        if (siteMode !== 'locked') return;
       }
-      await window.lockSite();
       // In place: a lock never brings a hidden window up or takes the focus.
       window.openPanel({ username: sync.account.username, screen: 'lock', show: false });
       return;
@@ -253,8 +257,10 @@ function start() {
         // goes on; the lock page opens the page it stood in for.
         const at = wasLocked && !window.siteLocked ? window.sitePlace() : null;
         if (!at || !isLockFreePath(at.pathname)) {
-          const next = at && at.pathname === LOCKED_PATH ? at.searchParams.get('next') : null;
-          window.unlockSite(await engine.call('account.webSession'), isSitePath(next) ? next : undefined);
+          const next = at ? resumeSitePath(at.pathname + at.search) : undefined;
+          const ticket = await engine.call('account.webSession');
+          if (siteMode !== 'device') return;
+          window.unlockSite(ticket, next);
         }
         if (wasLocked) window.closePanel(); // else the setup wizard goes on
         if (resumePanel) openPanel(resumePanel);
@@ -263,6 +269,8 @@ function start() {
         pendingItem = null;
         return;
       } catch (err) {
+        if (siteMode !== 'device') return;
+        if (err.code === 'app_locked' && sync.account.lock_enabled) return lockNow();
         console.error(`[APP] website sign-in with the device failed: ${err.message}`);
       }
     }
@@ -281,17 +289,24 @@ function start() {
     // the lock-free ones (music), and the rail stays usable.
     if (siteMode === 'locked' && !window.siteLocked) {
       if (at && at.origin === settings.get().server_url && isLockFreePath(at.pathname)) window.closePanel();
-      else window.openPanel({ username: sync.account.username, screen: 'lock', show: false });
+      else if (!window.panelWanted || window.panelScreen !== 'lock') window.openPanel({ username: sync.account.username, screen: 'lock', show: false });
       return;
     }
-    if (!at || at.pathname !== '/login' || siteMode !== 'device' || signingOut || Date.now() - lastResign < RESIGN_EVERY_MS) return;
+    if (!at || at.origin !== settings.get().server_url || siteMode !== 'device' || signingOut) return;
+    // The server can expire the grant before the engine's next refresh.
+    // Reconcile through the engine so the native lock covers the placeholder.
+    if (at.pathname === LOCKED_PATH) return lockNow();
+    if (at.pathname !== '/login' || Date.now() - lastResign < RESIGN_EVERY_MS) return;
     lastResign = Date.now();
     const w = parseUrl(wanted);
     const next = w && w.origin === settings.get().server_url && isSitePath(w.pathname + w.search)
       && !['/login', '/desktop/session'].includes(w.pathname) ? w.pathname + w.search : undefined;
     engine.call('account.webSession')
-      .then((ticket) => window.unlockSite(ticket, next))
-      .catch((err) => console.error(`[APP] website sign-in with the device failed: ${err.message}`));
+      .then((ticket) => { if (siteMode === 'device') window.unlockSite(ticket, next); })
+      .catch((err) => {
+        if (err.code === 'app_locked') lockNow();
+        else console.error(`[APP] website sign-in with the device failed: ${err.message}`);
+      });
   };
   // The site's "Sign out" (site preload). Signed in here, that is signing out
   // of the app: confirm, end the site session, revoke this computer (syncs
@@ -491,7 +506,7 @@ function start() {
       onSiteNavigate,
     });
     const startHidden = relaunchHidden || (!resume.bounds && (process.argv.includes('--hidden') || settings.get().start_minimized));
-    if (isSitePath(resume.path)) window.resumePath = resume.path;
+    window.resumePath = resumeSitePath(resume.path);
     // The site loads once the engine says whether the app is locked (applySiteMode).
     const win = window.create({
       show: !startHidden, loadSite: false, bounds: cleanBounds(resume.bounds), maximized: resume.maximized === true,

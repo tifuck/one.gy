@@ -664,6 +664,10 @@ func (m *Manager) Unlock(ctx context.Context, password string) error {
 	}
 	m.persist()
 	m.changed()
+	// Local recovery succeeds offline, but retrying cannot fix a required update.
+	if api.IsCode(err, "client_too_old") {
+		return err
+	}
 	return nil
 }
 

@@ -269,8 +269,8 @@ class MainWindow {
     const wc = this.site.webContents;
     wc.executeJavaScript('window.OneGyCrypto && OneGyCrypto.clearSessionKeys && OneGyCrypto.clearSessionKeys()').catch(() => {});
     const at = this.sitePlace();
-    if (at && isLockFreePath(at.pathname)) return;
-    const next = at && at.pathname !== LOCKED_PATH ? at.pathname + at.search : START_PATH;
+    if (at && (isLockFreePath(at.pathname) || at.pathname === LOCKED_PATH)) return;
+    const next = at ? at.pathname + at.search : START_PATH;
     wc.loadURL(`${this.opts.serverOrigin()}${LOCKED_PATH}?${new URLSearchParams({ next })}`);
   }
 

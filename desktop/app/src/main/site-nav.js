@@ -14,6 +14,15 @@ const isLockFreePath = (p) => LOCK_FREE_PATHS.has(p);
 // A path on the configured server: "/x...", never "//host" or with spaces/backslashes.
 const isSitePath = (v) => typeof v === 'string' && v.length <= 2048 && /^\/(?!\/)[^\s\\]*$/.test(v);
 
+// A restart can find the lock placeholder in the saved window instead of the
+// page it covered. Its next parameter is untrusted, just like the saved path.
+function resumeSitePath(path) {
+  if (!isSitePath(path)) return undefined;
+  if (path.split(/[?#]/, 1)[0] !== LOCKED_PATH) return path;
+  const next = new URLSearchParams(path.slice(LOCKED_PATH.length)).get('next');
+  return isSitePath(next) && next.split(/[?#]/, 1)[0] !== LOCKED_PATH ? next : undefined;
+}
+
 // The rail's right edge (or the music bar's height) in CSS px as
 // site-preload.js measured it, or null.
 function cleanInset(v) {
@@ -21,5 +30,5 @@ function cleanInset(v) {
 }
 
 module.exports = {
-  isSitePath, cleanInset, isLockFreePath, LOCKED_PATH,
+  isSitePath, resumeSitePath, cleanInset, isLockFreePath, LOCKED_PATH,
 };
