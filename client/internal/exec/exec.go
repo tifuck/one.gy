@@ -20,6 +20,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"syscall"
 	"time"
@@ -181,6 +182,18 @@ func uuid4() string {
 // ErrSuperseded, an *IssueError, or another error. Offline and cancelled
 // ops stay in the journal; Recover continues them.
 func (x *Executor) Execute(ctx context.Context, op reconcile.Op) error {
+	if op.Kind == reconcile.TrashRemote && len(op.RemoteDeletes) != 0 {
+		// Each child has its own CAS and journal. Reverse path order puts
+		// descendants first; a failure leaves the parent for a fresh plan.
+		children := op.RemoteDeletes
+		sort.Slice(children, func(i, j int) bool { return children[i].Path > children[j].Path })
+		for _, child := range children {
+			if err := x.Execute(ctx, child); err != nil {
+				return err
+			}
+		}
+		op.RemoteDeletes = nil
+	}
 	rec := &record{Op: op}
 	switch op.Kind {
 	case reconcile.Upload:
@@ -531,6 +544,14 @@ func (x *Executor) node(ctx context.Context, kind localfs.Kind, id string) (*sta
 func storeNode(tx *sql.Tx, n *api.Node) error {
 	if n == nil {
 		return nil
+	}
+	// After a tombstone or snapshot there is no row for the upsert's seq
+	// check. Never resurrect a missing node from an older journal response.
+	var gone bool
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM account WHERE id = 1 AND remote_cursor >= ?)
+		AND NOT EXISTS(SELECT 1 FROM remote_node WHERE kind = ? AND id = ?)`, n.Seq, n.Type, n.IDString()).Scan(&gone)
+	if err != nil || gone {
+		return orSuperseded(err)
 	}
 	return state.UpsertNode(tx, "remote_node", remote.ToState(n))
 }

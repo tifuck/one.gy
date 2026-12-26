@@ -403,7 +403,7 @@ func (r *Runner) rounds(ctx context.Context, row *state.SyncRow, cfg Config, x *
 		if err := r.applyActions(ctx, x, in, row, cfg); err != nil {
 			return err
 		}
-		plan := reconcile.Reconcile(in)
+		plan := reviewedPlan(in)
 		issues := plan.Issues
 		for _, is := range in.Local.Issues {
 			issues = append(issues, scanIssue(is))

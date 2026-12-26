@@ -489,6 +489,13 @@ def _music_excluded_contexts(user_id, items):
 def _music_store_listens(user_id, items, meta, excluded, now):
     """Upsert the plays and apply their taste deltas (the caller commits).
     True when a row was written."""
+    # Serialize even the first listen with a clear, and re-read the cutoff on
+    # every retry. A cached preference or a snapshot read can predate the clear.
+    cutoff = db.session.query(User.music_history_cleared_ms).filter(User.id == user_id).with_for_update().scalar()
+    if cutoff is not None:
+        items = [item for item in items if round(item['started_at'].timestamp() * 1000) > cutoff]
+        if not items:
+            return False
     away_ms = max(0, get_numeric_setting('music_away_idle_minutes')) * 60000
     since = min(item['started_at'] for item in items) - _MUSIC_DAMPING_WINDOW - timedelta(milliseconds=_MUSIC_LISTEN_SLACK_MS)
     # One locking read serves re-reports, damping, browsing and replay checks.
@@ -690,6 +697,8 @@ def music_api_taste_clear():
     """Delete the user's listening history, taste profile and spotlight state
     (hides and prefs stay). 204."""
     user_id = session['logged_in_user_id']
+    user = User.query.filter_by(id=user_id).with_for_update().populate_existing().one()
+    user.music_history_cleared_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     plays = MusicListen.query.filter(MusicListen.user_id == user_id).delete(synchronize_session=False)
     MusicAffinity.query.filter(MusicAffinity.user_id == user_id).delete(synchronize_session=False)
     MusicSpotlightSeen.query.filter(MusicSpotlightSeen.user_id == user_id).delete(synchronize_session=False)

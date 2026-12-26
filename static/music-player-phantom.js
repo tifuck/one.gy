@@ -110,6 +110,7 @@
 
     // Store the remote playlist/index FIRST so _setTitle() can read artist info
     mp.playlist = remoteTracks
+    mp._listenContext = typeof state.listenContext === 'string' ? state.listenContext.slice(0, 100) : 'queue'
     mp.currentIndex = state.currentIndex
 
     // Update track display from remote state (detect track change)

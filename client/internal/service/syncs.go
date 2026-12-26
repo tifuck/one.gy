@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -71,16 +72,17 @@ type Limits struct {
 // syncInput accepts a full Sync object: the read-only fields are ignored.
 type syncInput struct {
 	SyncConfig
-	IgnoreRules *string         `json:"ignore_rules"` // .onegyignore text; written to the root, not stored
-	ID          json.RawMessage `json:"id"`
-	RemotePath  json.RawMessage `json:"remote_path"`
-	State       json.RawMessage `json:"state"`
-	Paused      json.RawMessage `json:"paused"`
-	Detail      json.RawMessage `json:"detail"`
-	Waiting     json.RawMessage `json:"waiting"`
-	RetryAt     json.RawMessage `json:"retry_at"`
-	Stats       json.RawMessage `json:"stats"`
-	CreatedAt   json.RawMessage `json:"created_at"`
+	IgnoreRules   *string         `json:"ignore_rules"`          // .onegyignore text; written to the root, not stored
+	OriginalRules *string         `json:"original_ignore_rules"` // reject edits based on stale rules
+	ID            json.RawMessage `json:"id"`
+	RemotePath    json.RawMessage `json:"remote_path"`
+	State         json.RawMessage `json:"state"`
+	Paused        json.RawMessage `json:"paused"`
+	Detail        json.RawMessage `json:"detail"`
+	Waiting       json.RawMessage `json:"waiting"`
+	RetryAt       json.RawMessage `json:"retry_at"`
+	Stats         json.RawMessage `json:"stats"`
+	CreatedAt     json.RawMessage `json:"created_at"`
 }
 
 // Sync is the IPC Sync object.
@@ -210,6 +212,7 @@ func (s *Service) syncsValidate(ctx context.Context, params json.RawMessage) (an
 		RemoteFolderID json.RawMessage `json:"remote_folder_id"` // omitted = local checks only; null = drive root
 		Type           string          `json:"type"`
 		Initial        string          `json:"initial"`
+		IncludeRules   bool            `json:"include_ignore_rules"`
 	}
 	if err := ipc.Params(params, &in); err != nil {
 		return nil, err
@@ -223,7 +226,18 @@ func (s *Service) syncsValidate(ctx context.Context, params json.RawMessage) (an
 			return nil, validationFailed([]problem{{Code: "invalid", Field: "remote_folder_id", Message: "remote_folder_id must be a folder id or null"}})
 		}
 	}
-	return s.validateSync(ctx, in.LocalPath, zeroIsRoot(remoteID), in.Type, in.Initial, "", in.RemoteFolderID != nil)
+	res, err := s.validateSync(ctx, in.LocalPath, zeroIsRoot(remoteID), in.Type, in.Initial, "", in.RemoteFolderID != nil)
+	if err != nil || !res.OK || !in.IncludeRules {
+		return res, err
+	}
+	rules, err := readSetupFile(filepath.Join(res.localRoot, ignore.FileName))
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		*validateResult
+		Rules string `json:"ignore_rules"`
+	}{res, rules.textOrDefault()}, nil
 }
 
 func (s *Service) syncsCreate(ctx context.Context, params json.RawMessage) (any, error) {
@@ -261,6 +275,8 @@ func (s *Service) syncsCreate(ctx context.Context, params json.RawMessage) (any,
 		id := t["folder_id"].(int64)
 		c.RemoteFolderID = &id
 	}
+	s.createMu.Lock()
+	defer s.createMu.Unlock()
 	res, err := s.validateSync(ctx, c.LocalPath, c.RemoteFolderID, c.Type, in.Initial, "", true)
 	if err != nil {
 		return nil, err
@@ -285,24 +301,40 @@ func (s *Service) syncsCreate(ctx context.Context, params json.RawMessage) (any,
 		State: "scanning", CreatedAt: now}
 	b, _ := json.Marshal(storedConfig{SyncConfig: c, Initial: in.Initial})
 	row.Config = string(b)
-	if err := writeMarker(row, a.UserID, a.ServerURL); err != nil {
+	rules, err := readSetupFile(filepath.Join(row.LocalRoot, ignore.FileName))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.OriginalRules != nil && *cfg.OriginalRules != rules.textOrDefault() {
+		return nil, fmt.Errorf("%s changed; go back and check the local folder again", ignore.FileName)
+	}
+	marker, err := readSetupFile(filepath.Join(row.LocalRoot, ".onegy", "sync.json"))
+	if err != nil {
+		return nil, err
+	}
+	if err := writeMarker(&marker, row, a.UserID, a.ServerURL); err != nil {
 		return nil, fmt.Errorf("could not write the sync marker: %w", err)
 	}
-	if err := writeRules(row.LocalRoot, cfg.IgnoreRules); err != nil {
-		return nil, fmt.Errorf("could not write %s: %w", ignore.FileName, err)
+	rollback := func(err error) error {
+		return errors.Join(err, rules.restore(), marker.restore())
+	}
+	if cfg.IgnoreRules != nil || rules.before == nil {
+		text := ignore.DefaultRules()
+		if cfg.IgnoreRules != nil {
+			text = *cfg.IgnoreRules
+		}
+		if err := rules.writeRules(text); err != nil {
+			return nil, rollback(fmt.Errorf("could not write %s: %w", ignore.FileName, err))
+		}
 	}
 	if err := s.db.PutSync(ctx, row); err != nil {
-		return nil, err
+		return nil, rollback(err)
 	}
 	// AUDIT FIX: one.gy marks the backup only once the sync is stored; a failed
 	// mark undoes the sync.
 	if c.Type == "backup" {
 		if err := s.setBackup(ctx, *c.RemoteFolderID, true); err != nil {
-			if derr := s.db.DeleteSync(ctx, row.ID); derr != nil {
-				return nil, errors.Join(err, derr)
-			}
-			os.Remove(filepath.Join(row.LocalRoot, ".onegy", "sync.json"))
-			return nil, err
+			return nil, rollback(errors.Join(err, s.db.DeleteSync(context.WithoutCancel(ctx), row.ID)))
 		}
 	}
 	s.mgr.Add(row.ID)
@@ -324,21 +356,96 @@ func checkRules(text string) []problem {
 	return out
 }
 
-// writeRules writes the root .onegyignore: the given text, or the defaults
-// when the folder has none yet (an existing file is the user's and stays).
-func writeRules(root string, text *string) error {
-	if text == nil {
-		if _, err := os.Lstat(filepath.Join(root, ignore.FileName)); !errors.Is(err, fs.ErrNotExist) {
+// Two copies of the rules, JSON-escaped, must fit one IPC frame.
+const setupFileLimit = 1 << 20
+
+// Keep the prior setup files until both the DB and the backup mark succeed.
+type setupFile struct {
+	path    string
+	before  []byte // nil if absent; an empty rules file is not the defaults
+	mode    fs.FileMode
+	written *string
+}
+
+func readSetupFile(path string) (setupFile, error) {
+	out := setupFile{path: path}
+	f, err := localfs.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return out, nil
+	}
+	if err != nil {
+		return out, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return out, err
+	}
+	if !st.Mode().IsRegular() {
+		return out, fmt.Errorf("%s must be a regular file", path)
+	}
+	out.mode = st.Mode().Perm()
+	out.before, err = io.ReadAll(io.LimitReader(f, setupFileLimit+1))
+	if len(out.before) > setupFileLimit {
+		return out, fmt.Errorf("%s exceeds 1 MiB", path)
+	}
+	return out, err
+}
+
+func (s setupFile) textOrDefault() string {
+	if s.before == nil {
+		return ignore.DefaultRules()
+	}
+	return string(s.before)
+}
+
+func (s *setupFile) writeRules(text string) error {
+	if len(text) > setupFileLimit {
+		return fmt.Errorf("%s exceeds 1 MiB", s.path)
+	}
+	if s.before != nil {
+		if err := config.WriteFileAtomic(s.path, []byte(text), s.mode); err != nil {
 			return err
 		}
-		d := ignore.DefaultRules()
-		text = &d
+		s.written = &text
+		return nil
 	}
-	return syncer.WriteIgnoreRules(root, *text)
+	// Install defaults without replacing a file created since validation.
+	f, err := os.CreateTemp(filepath.Join(filepath.Dir(s.path), ".onegy"), "onegyignore-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.WriteString(text)
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	err = localfs.RenameNoReplace(f.Name(), s.path)
+	if !errors.As(err, new(*os.LinkError)) { // a parent fsync can fail after the rename
+		s.written = &text
+	}
+	return err
+}
+
+func (s setupFile) restore() error {
+	if s.written == nil {
+		return nil
+	}
+	current, err := readSetupFile(s.path)
+	if err != nil {
+		return err
+	}
+	if current.before == nil || string(current.before) != *s.written {
+		return fmt.Errorf("%s changed during setup; left it untouched", s.path)
+	}
+	if s.before == nil {
+		return os.Remove(s.path)
+	}
+	return config.WriteFileAtomic(s.path, s.before, s.mode)
 }
 
 // writeMarker creates <root>/.onegy/sync.json (plan 6.4).
-func writeMarker(r *state.SyncRow, userID int64, server string) error {
+func writeMarker(marker *setupFile, r *state.SyncRow, userID int64, server string) error {
 	dir := filepath.Join(r.LocalRoot, ".onegy")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -348,7 +455,12 @@ func writeMarker(r *state.SyncRow, userID int64, server string) error {
 	}
 	b, _ := json.MarshalIndent(map[string]any{"sync_id": r.ID, "account_id": userID, "server": server,
 		"remote_root_id": r.RemoteRootID, "created_at": r.CreatedAt}, "", "  ")
-	return config.WriteFileAtomic(filepath.Join(dir, "sync.json"), b, 0o600)
+	if err := config.WriteFileAtomic(marker.path, b, 0o600); err != nil {
+		return err
+	}
+	text := string(b)
+	marker.written = &text
+	return nil
 }
 
 func (s *Service) syncsUpdate(ctx context.Context, params json.RawMessage) (any, error) {

@@ -130,10 +130,15 @@ def _apply(updates, skips):
     """Write score updates [{'id', ...columns}] and skips {job id: code} (ready jobs only)."""
     with app.app_context():
         if updates:
-            db.session.bulk_update_mappings(MusicJob, updates)
+            # The scan snapshot can predate a user's promotion. Re-check under
+            # row locks and hold them until the batched writes commit.
+            eligible = {row.id for row in db.session.query(MusicJob.id).filter(
+                MusicJob.id.in_([u['id'] for u in updates]), MusicJob.state.in_(OPEN_STATES),
+                MusicJob.bucket > 0).with_for_update()}
+            db.session.bulk_update_mappings(MusicJob, [u for u in updates if u['id'] in eligible])
         for code in set(skips.values()):
             ids = [i for i, c in skips.items() if c == code]
-            MusicJob.query.filter(MusicJob.id.in_(ids), MusicJob.state == 'ready').update(
+            MusicJob.query.filter(MusicJob.id.in_(ids), MusicJob.state == 'ready', MusicJob.bucket > 0).update(
                 {MusicJob.state: 'skipped', MusicJob.error_code: code}, synchronize_session=False)
         db.session.commit()
 

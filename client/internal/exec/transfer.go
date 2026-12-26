@@ -269,6 +269,7 @@ func (t *Transfer) Wait(ctx context.Context, n int) error {
 			p.mu.Unlock()
 			p.emit(t, true)
 			p.mu.Lock()
+			continue // resume may have arrived during the notification
 		}
 		p.cond.Wait()
 	}
@@ -596,8 +597,17 @@ func iso(tm time.Time) *string {
 	return &s
 }
 
+// An individually paused waiter can be resumed, but still needs a slot.
+// Direction-wide pauses keep the queue visible with a note instead.
+func (t *Transfer) visibleState() string {
+	if t.state == TQueued && t.paused {
+		return TPaused
+	}
+	return t.state
+}
+
 func (t *Transfer) viewLocked() TransferView {
-	v := TransferView{ID: t.id, Direction: t.dir, Path: t.path, Size: t.size, Done: max(min(t.done, t.size), 0), Bps: t.bps, State: t.state,
+	v := TransferView{ID: t.id, Direction: t.dir, Path: t.path, Size: t.size, Done: max(min(t.done, t.size), 0), Bps: t.bps, State: t.visibleState(),
 		Phase: t.phase, Stalled: t.stalled, StartedAt: iso(t.started), FinishedAt: iso(t.finished), Manual: t.manual, Result: t.result}
 	if t.note != "" {
 		n := t.note
@@ -638,7 +648,8 @@ func (p *Pool) List(state string) []TransferView {
 	defer p.mu.Unlock()
 	out := []TransferView{}
 	for _, t := range p.all {
-		if state == "" || t.state == state || (state == TActive && t.state == TPaused) {
+		visible := t.visibleState()
+		if state == "" || visible == state || (state == TActive && visible == TPaused) {
 			out = append(out, t.viewLocked())
 		}
 	}

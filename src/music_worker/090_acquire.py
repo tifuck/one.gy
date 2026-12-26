@@ -30,16 +30,16 @@ def build_card(payload):
         if int(contributor['id']) != int(main['id']):
             role = 'primary' if contributor.get('role') == 'Main' else 'featured'
             artists.append((int(contributor['id']), contributor['name'], role))
-    card = dict(track)
+    card = dict(track, title=recording_title(track))
     card['isrc'] = track['isrc'].upper()
     card['version'] = classify(track['title'], track.get('title_version', ''), album.get('title', ''))
-    card['norm_key'] = song_norm_key(main['id'], track['title'], card['version'])
+    card['norm_key'] = song_norm_key(main['id'], card['title'], card['version'])
     card['artists'] = artists
     return card, album
 
 
 def _matches_track(title, card):
-    return classify(title) == card['version'] and identity_tags(title) == identity_tags(card['title'])
+    return classify(title) == card['version'] and identity_tags(title) == identity_tags(recording_title(card))
 
 
 def _score_album(hit, full, album):
@@ -296,6 +296,28 @@ def _finish_published(job_id, song_id):
 
 
 def acquire(job):
+    """Keep the lease alive even during a single long download or decode."""
+    finished = threading.Event()
+
+    def renew():
+        while not finished.wait(LEASE_SECONDS / 3):
+            try:
+                if not job_renew(job['id']):
+                    return
+            except Exception as e:
+                log(f'job {job["id"]}: renewal failed: {e}')
+
+    if not job_renew(job['id']):
+        return
+    heartbeat_thread = threading.Thread(target=renew, daemon=True)
+    heartbeat_thread.start()
+    try:
+        _acquire_leased(job)
+    finally:
+        finished.set()
+
+
+def _acquire_leased(job):
     """Run one leased acquire job to an end state, a retry or a park."""
     payload = job['payload']
     deny = set(payload.get('deny') or [])
@@ -332,8 +354,8 @@ def acquire(job):
                       'genres': [g['name'] for g in (album.get('genres') or {}).get('data') or []]}
         else:
             extras = gather_extras(card, album)
-            if not job_renew(job['id']):
-                return
+        if not job_renew(job['id']):
+            return
         song_id = lib_publish(card, album, audio, extras)
         _finish_published(job['id'], song_id)
         ber = f'{audio["fp_ber"]:.3f}' if audio['fp_ber'] is not None else 'n/a'

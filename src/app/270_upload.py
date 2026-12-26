@@ -33,7 +33,7 @@ def upload():
     from werkzeug.exceptions import RequestEntityTooLarge
     upload_start_time = time.time()
     temp_dir = None
-    quota_lock = None
+    quota_lock = publication_lock = disk_claim = None
     guest_temp_cap_lock = None
     guest_temp_reserved = None  # AUDIT FIX H4: cross-process in-flight reservation token
     upload_idempotency_lock = None
@@ -69,6 +69,10 @@ def upload():
         if _admit_error is not None:
             return _admit_error
         _set_request_upload_cap(_upload_cap)
+        if registered_user:
+            disk_claim, error = _reserve_account_oneshot_disk(_upload_cap)
+            if error is not None:
+                return error
 
         # AUDIT FIX M4: /upload is @csrf.exempt to support anonymous curl/CLI
         # temp uploads, but a session-authenticated upload mutates the user's
@@ -102,16 +106,9 @@ def upload():
                 return jsonify({'error': 'X-Upload-Token must be 43-128 URL-safe characters'}), 400
             upload_idempotency_key = _upload_fingerprint('guest-oneshot', guest_token, client_upload_id)
 
-        # Handle both 'files' (multiple) and 'file' (single, e.g., E2E encrypted blob)
-        if 'files' in request.files:
-            files = request.files.getlist('files')
-        elif 'file' in request.files:
-            files = [request.files['file']]
-        else:
-            return jsonify({'error': 'No files'}), 400
-        
-        if not files or not any(f.filename for f in files):
-            return jsonify({'error': 'No files selected'}), 400
+        files, error = _multipart_upload_files()
+        if error:
+            return error
 
         _e2e_error, _e2e_fields = _upload_e2e_fields()
         if _e2e_error is not None:
@@ -272,9 +269,12 @@ def upload():
                 if (existing.upload_receipt or not registered_user_id or existing.content_version != 1
                         or existing.folder_id != folder_id or bool(existing.is_temp_upload) != is_temp
                         or bool(existing.is_e2e_encrypted) != is_e2e or total_files != 1
-                        or existing.size != total_size or (not existing.content_hash and (is_e2e or existing.payload_checksum))
-                        or (existing.content_hash and (
-                            existing.content_hash != manifest[0][1] or existing.orig_name != manifest[0][0]))):
+                        or existing.size != total_size or existing.content_hash != manifest[0][1]
+                        or bool(existing.short_code) != (request.form.get('short_url') == 'true')
+                        or (not e2e_encrypted_name and existing.orig_name != sanitize_plaintext_name(manifest[0][0]))
+                        or (existing.e2e_salt, existing.e2e_iv, existing.encrypted_file_key, existing.file_key_nonce,
+                            existing.file_key_salt, existing.encrypted_name, existing.name_nonce, existing.stored_extension)
+                        != _e2e_fields[1:-1]):
                     return _upload_retry_conflict()
             if guest_token and existing.user_id != user_id and existing.manager_cookie_id != manager_cookie:
                 # A lost Set-Cookie must not return the old cookie: that could
@@ -362,6 +362,9 @@ def upload():
         # while the authoritative has_storage_available() check below and the
         # db.session.commit() that follows it remain serialized. Released in the
         # finally block.
+        publication_lock = _acquire_file_rewrite_lock(file_id, timeout=0)
+        if publication_lock is None:
+            return _sync_busy()
         if registered_user:
             quota_lock = _acquire_finalize_quota_lock(registered_user.id)
             if quota_lock is None:
@@ -374,7 +377,8 @@ def upload():
             if _cap_error is not None:
                 return _cap_error
 
-        if registered_user and not registered_user.has_storage_available(upload_disk_size):
+        if registered_user and not registered_user.has_storage_available(
+                upload_disk_size + _upload_in_flight_bytes(registered_user.id)):
             clear_upload_progress(progress_id)
             return jsonify({
                 'error': f'Storage limit exceeded. You have {registered_user.get_storage_remaining_gb():.2f}GB remaining.'
@@ -572,6 +576,8 @@ def upload():
         _release_upload_idempotency_lock(upload_idempotency_lock)
         _release_upload_idempotency_lock(guest_temp_cap_lock)
         _release_user_quota_lock(quota_lock)
+        _release_file_rewrite_lock(publication_lock)
+        _release_oneshot_claim(disk_claim)
         # AUDIT FIX H4: release any in-flight guest-temp reservation held for this
         # request so the budget is freed once the body is committed or aborted.
         _release_guest_temp_inflight(guest_temp_reserved)
@@ -621,7 +627,8 @@ def _upload_admit_before_body():
         _header_upload_id = _bounded_upload_key((request.headers.get('X-Upload-Id') or '').strip() or None)
         _existing_upload = _find_existing_upload_by_key(
             _header_upload_id, registered_user_id=registered_user.id)
-        remaining_bytes = max(int(registered_user.storage_limit_gb * 1024 * 1024 * 1024) - registered_user.get_storage_used(), 0)
+        remaining_bytes = max(int(registered_user.storage_limit_gb * 1024 * 1024 * 1024) - registered_user.get_storage_used()
+                              - _upload_in_flight_bytes(registered_user.id), 0)
         if _existing_upload:
             print(f'[UPLOAD] Admitting retry of committed upload for idempotency key: {_header_upload_id}')
             remaining_bytes += max(_existing_upload.size or 0, _existing_upload.disk_size or 0)
@@ -630,7 +637,7 @@ def _upload_admit_before_body():
             return (jsonify({'error': f'File too large. The limit is {account_limit / 1024 ** 3:.1f} GB.'}), 413), registered_user, guest_temp_reserved, None
         if _multipart_body_exceeds(remaining_bytes):
             return (jsonify({'error': f'Storage limit exceeded. You have {registered_user.get_storage_remaining_gb():.2f}GB remaining.'}), 413), registered_user, guest_temp_reserved, None
-        upload_cap_bytes = remaining_bytes
+        upload_cap_bytes = min(account_limit, remaining_bytes)
     else:
         temp_limit_gb = _guest_oneshot_max_gb()
         temp_limit_bytes = int(temp_limit_gb * 1024 * 1024 * 1024)
@@ -772,6 +779,18 @@ def _upload_e2e_fields():
                   e2e_encrypted_name, e2e_name_nonce, e2e_stored_extension, modern_e2e_complete)
 
 
+def _multipart_upload_files():
+    """A single 'file' or a batch of 'files'; never acknowledge a subset."""
+    single = request.files.getlist('file')
+    batch = request.files.getlist('files')
+    if len(single) > 1 or (single and batch):
+        return None, (jsonify({'error': 'Use one file field or multiple files fields, not both.'}), 400)
+    files = single or batch
+    if not files or not all(f.filename for f in files):
+        return None, (jsonify({'error': 'No files selected or missing filename'}), 400)
+    return files, None
+
+
 def _save_upload_parts(files, temp_dir, is_e2e, manifest=None):
     """Save every multipart file to temp_dir. Returns (saved_file_paths, individual_file_sizes, total_files,
     total_size, e2e_sha256); e2e_sha256 is the SHA-256 of the last saved part for E2EE uploads (which have
@@ -797,7 +816,7 @@ def _save_upload_parts(files, temp_dir, is_e2e, manifest=None):
             if not safe_name:
                 safe_name = f'file_{total_files + 1}'
                 print(f'[UPLOAD] Filename sanitized away to empty; using generated name {safe_name}')
-            temp_file_path = os.path.join(temp_dir, f'raw_{total_files}_{safe_name}')
+            temp_file_path = os.path.join(temp_dir, f'raw_{total_files}')
             # Same copy as file.save(), hashed on the way so the payload is not read again.
             hasher = hashlib.sha256()
             with open(temp_file_path, 'wb') as out:
@@ -845,12 +864,12 @@ def _upload_zip_and_encrypt(saved_file_paths, total_files, temp_dir, temp_encryp
         # Use ZIP_STORED (no compression) - compression is pointless since the zip gets
         # Fernet-encrypted afterward, and it saves significant CPU time on large uploads
         # AUDIT FIX (upload/download integrity): the on-disk staging path
-        # was uniquified with `raw_{total_files}_` but the ZIP arcname was
+        # was uniquified with `raw_{total_files}` but the ZIP arcname was
         # the BARE safe_name, so two inputs normalising to the same string
         # produced duplicate ZIP entries and most extractors keep only the
         # last one -- silent data loss inside a "successful" upload.
         # De-duplicate arcnames so no member can be shadowed.
-        # secure_filename() only names the on-disk staging files: it
+        # secure_filename() is only a fallback: it
         # strips non-ASCII ('日本.txt' -> 'txt'), so archive members keep
         # the Unicode-preserving sanitized name instead.
         used_arcnames = set()

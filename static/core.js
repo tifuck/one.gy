@@ -532,7 +532,7 @@
     function reload () {
       fetchBuild().then(function (d) {
         if (!d || !d.build) return
-        if (d.build !== meta.content) { keepPlace(); (shell ? window.top : window).location.reload(); return }
+        if (d.build !== meta.content) { if (busy()) return; keepPlace(); (shell ? window.top : window).location.reload(); return }
         clearInterval(tick)
         if (toast) toast.remove()
         ready = seen = toast = null
@@ -636,11 +636,11 @@
       setInterval(function () { check() }, CHECK_MS)
     }
 
-    return { init: init, busy: busy, resume: resume, note: showBuildNote, keepPlace: keepPlace }
+    return { init: init, busy: busy, hold: hold, resume: resume, note: showBuildNote, keepPlace: keepPlace }
   })()
   // ONE.GY Desktop asks before an update restart (desktop/docs/site-bridge.md).
   // keepPlace: the player shell saves the page's place before it reloads (player-shell.js)
-  window.OneGyUpdate = { busy: Update.busy, resume: Update.resume, keepPlace: Update.keepPlace }
+  window.OneGyUpdate = { busy: Update.busy, hold: Update.hold, resume: Update.resume, keepPlace: Update.keepPlace }
 
   // ---- Remote backup status of a file (backup_status in the file APIs) ---
   // label for lists, text for details, tone as in .rd-pill, icon as SVG. An

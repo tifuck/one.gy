@@ -37,16 +37,34 @@ def delete_user_file(file_id):
 @app.route('/file/<file_id>/rename', methods=['POST'])
 @login_required
 def rename_file(file_id):
-    """Rename a file"""
+    """Rename under the same locks as a content rewrite, after parsing the form."""
     user = _current_session_user()
-    
-    file = File.query.filter_by(id=file_id, registered_user_id=user.id, is_trashed=False).first()
+    uid = user.id
+    file = File.query.filter_by(id=file_id, registered_user_id=uid, is_trashed=False).first()
     if not file:
         return jsonify({'error': 'File not found'}), 404
-    if _backup_read_only(file.folder_id):
-        return _backup_read_only_error()
-    
+    source = _rewrite_source(file)
     new_name = request.form.get('name')
+    rewrite_lock = _acquire_file_rewrite_lock(file.id)
+    lifecycle_lock = None
+    try:
+        lifecycle_lock = _acquire_user_lifecycle_lock(uid)
+        db.session.rollback()
+        _sync_lock_user_row(uid)
+        file = File.query.filter_by(id=file_id, registered_user_id=uid, is_trashed=False).with_for_update().first()
+        if not file:
+            return jsonify({'error': 'File not found'}), 404
+        if _backup_read_only(file.folder_id):
+            return _backup_read_only_error()
+        if _rewrite_source(file) != source or _staged_rewrite_pending(file):
+            return jsonify({'error': 'FILE CHANGED. RELOAD BEFORE RENAMING.'}), 409
+        return _rename_locked_file(file, user, new_name)
+    finally:
+        _release_lifecycle_lock(lifecycle_lock)
+        _release_file_rewrite_lock(rewrite_lock)
+
+
+def _rename_locked_file(file, user, new_name):
     if not new_name:
         return jsonify({'error': 'File name required'}), 400
     
@@ -71,12 +89,22 @@ def rename_file(file_id):
         ))
         if _wrap_err:
             return _wrap_err
+        if not file.encrypted_file_key or not request.form.get('expected_encrypted_file_key'):
+            return jsonify({'error': 'FILE KEY REQUIRED. RELOAD BEFORE RENAMING.'}), 428
+        if (request.form['expected_encrypted_file_key'] != file.encrypted_file_key
+                or request.form.get('expected_name_nonce', '') != (file.name_nonce or '')):
+            return jsonify({'error': 'FILE CHANGED. RELOAD BEFORE RENAMING.'}), 409
         file.encrypted_name = enc_name
         file.name_nonce = enc_nonce
         file.stored_extension = stored_ext
         ext_part = stored_ext or ''
         file.orig_name = f'encrypted_{file.id[:8]}{ext_part}'
     else:
+        expected_name = request.form.get('expected_name')
+        if expected_name is None and any(h in request.headers for h in ('Origin', 'Sec-Fetch-Site', 'Sec-Fetch-Mode')):
+            return jsonify({'error': 'CURRENT FILE NAME REQUIRED. RELOAD BEFORE RENAMING.'}), 428
+        if enc_name or enc_nonce or (expected_name is not None and expected_name != old_name):
+            return jsonify({'error': 'FILE CHANGED. RELOAD BEFORE RENAMING.'}), 409
         file.orig_name = new_name
     db.session.commit()
     
@@ -388,11 +416,13 @@ def file_create_blank():
     # check -> store -> commit window. The request body is already capped and
     # bounded by MAX_BLANK_FILE_BYTES, so holding it here cannot stall a worker
     # the way holding it across a multi-GB transfer would.
-    # Lock order note: this route never takes the per-file rewrite lock.
-    quota_lock = None
+    quota_lock = publication_lock = None
     lifecycle_lock = None
     committed = False
     try:
+        publication_lock = _acquire_file_rewrite_lock(file_id, timeout=0)
+        if publication_lock is None:
+            return _sync_busy()
         quota_lock = _acquire_user_quota_lock(user.id, timeout=_UPLOAD_QUOTA_FLOCK_WAIT_SECONDS)
         if quota_lock is None:
             return _quota_lock_busy()
@@ -573,13 +603,16 @@ def file_create_blank():
             shutil.rmtree(temp_dir, ignore_errors=True)
         _release_lifecycle_lock(lifecycle_lock)
         _release_user_quota_lock(quota_lock)
+        _release_file_rewrite_lock(publication_lock)
 
 
 MAX_EDIT_SIZE = 5 * 1024 * 1024  # 5 MB limit for text editing
 
 
 def _rewrite_source(file):
-    return file.is_e2e_encrypted, file.content_version, file.payload_checksum
+    return (file.is_e2e_encrypted, file.content_version, file.payload_checksum, file.orig_name,
+            file.encrypted_name, file.name_nonce, file.encrypted_file_key, file.file_key_nonce,
+            file.folder_id, file.is_link_shared, file.link_encrypted_file_key, file.folder_link_encrypted_file_key)
 
 
 def _file_generation_closed(file):
@@ -772,6 +805,8 @@ def file_save_content(file_id):
         registered_owner = (
             db.session.get(User, _m4_owner_id, populate_existing=True)
             if _m4_owner_id is not None else None)
+        if registered_owner:
+            _sync_lock_user_row(_m4_owner_id)
         file = db.session.get(File, _m4_file_pk, populate_existing=True, with_for_update=True)
         if file is None:
             return jsonify({'error': 'FILE NOT FOUND'}), 404
@@ -844,15 +879,21 @@ def _save_content_e2e(file, file_id, registered_owner, _m4_staged_name, work_dir
     new_folder_link_nonce = request.form.get('folder_link_file_key_nonce')
     existing_file_link = bool(file.link_encrypted_file_key)
     existing_folder_link = bool(file.folder_link_encrypted_file_key)
-    needs_folder_wrap = existing_folder_link
-    if not needs_folder_wrap and file.folder_id:
-        needs_folder_wrap = bool(get_shared_ancestor_info(file.folder_id))
+    ancestor = _effective_folder_share_info(file.folder_id)
+    needs_folder_wrap = existing_folder_link or bool(ancestor)
 
     if original_size is None or original_size < 0 or not encrypted_file_key or not file_key_nonce:
         return jsonify({'error': 'MISSING E2E METADATA'}), 400
 
     if file.encrypted_name and not (new_enc_name and new_name_nonce):
         return jsonify({'error': 'ENCRYPTED FILENAME METADATA REQUIRED'}), 400
+
+    if request.form.get('expected_name_nonce', '') != (file.name_nonce or ''):
+        return jsonify({'error': 'FILE RENAMED. REOPEN IT BEFORE SAVING.'}), 409
+    if new_folder_link_key and (not ancestor or request.form.get('folder_link_share_token') != ancestor['share_token']):
+        return jsonify({'error': 'FOLDER SHARE CHANGED. REOPEN THE FILE.'}), 409
+    if new_link_key and not (existing_file_link or (file.is_link_shared and not needs_folder_wrap)):
+        return jsonify({'error': 'FILE SHARE CHANGED. REOPEN THE FILE.'}), 409
 
     if existing_file_link and not (new_link_key and new_link_nonce):
         return jsonify({'error': 'LINK KEY METADATA REQUIRED'}), 400

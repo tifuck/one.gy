@@ -68,12 +68,13 @@ _MUSIC_DZ_POOL = ThreadPoolExecutor(max_workers=_MUSIC_DZ_WORKERS, thread_name_p
 _MUSIC_PROXY_LOCK = threading.Lock()
 _MUSIC_COVER_PROXY_CACHE = OrderedDict()  # url -> (bytes, mimetype)
 _MUSIC_PREVIEW_CACHE = OrderedDict()  # deezer track id -> (monotonic expiry, bytes)
-# deezer track id -> (identity key, duration s) of tracks seen in catalog answers,
+# deezer track id -> (identity key, duration s, ISRC) of tracks seen in catalog answers,
 # so reads that only have the id (status) still find held copies.
 _MUSIC_TRACK_KEYS = OrderedDict()
 _MUSIC_TRACK_KEYS_MAX = 20000
 # user id -> when a status poll last promoted that user's catalog rows (monotonic).
 _MUSIC_PROMOTE_POLL_AT = {}
+_MUSIC_PROMOTE_CURSORS = OrderedDict()  # user id (None for cleanup) -> last like and playlist row ids
 
 
 class _MusicCatalogDown(Exception):
@@ -255,7 +256,7 @@ def _music_request_level(user_id):
     return level if level in _MUSIC_REQUEST_LEVELS else 'off'
 
 
-def _music_over_daily_limit(user_id, kind):
+def _music_over_daily_limit(user_id, kind, lock=False):
     """True when a non-admin user already made today's (UTC) limit of new requests of this kind."""
     user = db.session.get(User, user_id)
     if user is not None and user.is_admin:
@@ -264,8 +265,12 @@ def _music_over_daily_limit(user_id, kind):
     if limit <= 0:
         return False
     day = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    return MusicRequest.query.filter(MusicRequest.user_id == user_id, MusicRequest.kind == kind,
-                                     MusicRequest.created_at >= day).count() >= limit
+    requests_today = db.session.query(MusicRequest.id).filter(
+        MusicRequest.user_id == user_id, MusicRequest.kind == kind, MusicRequest.created_at >= day)
+    if lock:
+        # Current read, not MariaDB's snapshot from before waiting for the user lock.
+        return len(requests_today.with_for_update().limit(limit).all()) >= limit
+    return requests_today.count() >= limit
 
 
 def _music_blocked_artists(artist_ids):
@@ -293,19 +298,21 @@ def _music_track_key(track):
     if not artist_dz or not track.get('title'):
         return None
     version = classify(track['title'], track.get('title_version') or '', (track.get('album') or {}).get('title') or '')
-    key = song_norm_key(artist_dz, track['title'], version)
+    key = song_norm_key(artist_dz, recording_title(track), version)
     with _MUSIC_DZ_LOCK:
-        _MUSIC_TRACK_KEYS[track['id']] = (key, track.get('duration') or 0)
+        _MUSIC_TRACK_KEYS[track['id']] = (key, track.get('duration') or 0, track.get('isrc'))
         _MUSIC_TRACK_KEYS.move_to_end(track['id'])
         while len(_MUSIC_TRACK_KEYS) > _MUSIC_TRACK_KEYS_MAX:
             _MUSIC_TRACK_KEYS.popitem(last=False)
     return key
 
 
-def _music_held(tracks):
+def _music_held(tracks, strict=False):
     """{deezer track id: library song id} of the tracks the library plays: same
     Deezer id or ISRC, or the same identity key (artist, base title, version)
-    and length. Tracks without artist or ISRC are matched on the id only."""
+    and length. Never override an unmatched ISRC with a title guess. For a
+    permanent selection, allow only an exact, unambiguous legacy match when
+    neither side has an ISRC."""
     available = _AVAILABLE_SONG_IDS
     tracks = [t for t in tracks if isinstance(t.get('id'), int)]
     if not tracks or not available or not _music_library_available():
@@ -320,36 +327,45 @@ def _music_held(tracks):
                                         f"({','.join('?' for _ in chunk)})", chunk):
                     if row['song_id'] in available:
                         held[by_value[row['value']]] = row['song_id']
-        isrcs = {t['isrc'].upper(): t['id'] for t in tracks
-                 if t['id'] not in held and isinstance(t.get('isrc'), str) and t['isrc']}
+        isrcs = {}
+        for t in tracks:
+            if t['id'] not in held and isinstance(t.get('isrc'), str) and t['isrc']:
+                isrcs.setdefault(t['isrc'].upper(), []).append(t['id'])
         if isrcs and _music_lib_columns(conn, 'song_isrcs'):
             for chunk in _music_chunks(list(isrcs)):
                 for row in conn.execute(f"SELECT isrc, song_id FROM song_isrcs WHERE isrc IN "
                                         f"({','.join('?' for _ in chunk)})", chunk):
                     if row['song_id'] in available:
-                        held.setdefault(isrcs[row['isrc']], row['song_id'])
+                        for track_id in isrcs[row['isrc']]:
+                            held[track_id] = row['song_id']
         keys = {}
         for t in tracks:
             key = _music_track_key(t)
-            if key and t['id'] not in held:
+            if key and t['id'] not in held and not t.get('isrc') and t.get('duration'):
                 keys.setdefault(key, []).append(t)
-        if keys and 'norm_key' in _music_lib_columns(conn, 'songs'):
+        columns = _music_lib_columns(conn, 'songs')
+        if keys and 'norm_key' in columns:
+            candidates = {}
+            isrc = 'isrc' if 'isrc' in columns else 'NULL'
             for chunk in _music_chunks(list(keys)):
-                for row in conn.execute(f"SELECT id, norm_key, duration_ms FROM songs WHERE norm_key IN "
+                for row in conn.execute(f"SELECT id, norm_key, duration_ms, {isrc} AS isrc FROM songs WHERE norm_key IN "
                                         f"({','.join('?' for _ in chunk)})", chunk):
-                    if row['id'] not in available:
+                    if row['id'] not in available or not row['duration_ms'] or row['isrc']:
                         continue
                     for t in keys[row['norm_key']]:
-                        if t['id'] not in held and same_length(t.get('duration') or 0, (row['duration_ms'] or 0) / 1000):
-                            held[t['id']] = row['id']
+                        delta = abs(t['duration'] * 1000 - row['duration_ms'])
+                        if delta <= (0 if strict else 3000):
+                            candidates.setdefault(t['id'], []).append(row['id'])
+            held.update({tid: ids[0] for tid, ids in candidates.items() if len(ids) == 1})
     finally:
         conn.close()
     return held
 
 
-def _music_library_dz(album_ids, artist_ids):
-    """(Deezer album ids with playable songs in the library, {Deezer artist id:
-    library artist id} of artists with playable songs)."""
+def _music_library_dz(catalog_albums, artist_ids):
+    """Complete albums and artists with at least one playable song."""
+    totals = {a['id']: a.get('nb_tracks') for a in catalog_albums}
+    album_ids = list(totals)
     albums, artists = set(), {}
     available = _AVAILABLE_SONG_IDS
     if not (album_ids or artist_ids) or not available or not _music_library_available():
@@ -360,10 +376,14 @@ def _music_library_dz(album_ids, artist_ids):
     try:
         if album_ids and 'deezer_id' in _music_lib_columns(conn, 'albums'):
             for chunk in _music_chunks(sorted(set(album_ids))):
-                albums.update(row[0] for row in conn.execute(f'''
+                counts = {}
+                for dz_id, song_id in conn.execute(f'''
                     SELECT a.deezer_id, s.id FROM albums a JOIN songs s ON s.album_id = a.id
                     WHERE a.deezer_id IN ({','.join('?' for _ in chunk)})
-                ''', chunk) if row[1] in available)
+                ''', chunk):
+                    if song_id in available:
+                        counts[dz_id] = counts.get(dz_id, 0) + 1
+                albums.update(dz_id for dz_id, count in counts.items() if totals[dz_id] == count)
         if artist_ids and 'deezer_id' in _music_lib_columns(conn, 'artists'):
             for chunk in _music_chunks(sorted(set(artist_ids))):
                 for row in conn.execute(f'''
@@ -388,7 +408,7 @@ def _music_jobs(track_ids):
     return jobs
 
 
-def _music_resolved(track_ids, jobs=None):
+def _music_resolved(track_ids, jobs=None, strict=False):
     """{deezer track id: library song id} by the track's finished job, else its Deezer id alias."""
     ids = list(dict.fromkeys(int(t) for t in track_ids))
     jobs = _music_jobs(ids) if jobs is None else jobs
@@ -396,7 +416,7 @@ def _music_resolved(track_ids, jobs=None):
              if t in jobs and jobs[t].state in ('done', 'duplicate') and jobs[t].song_id}
     rest = [t for t in ids if t not in found]
     if rest:
-        found.update(_music_held(_music_known_tracks(rest, jobs)))
+        found.update(_music_held(_music_known_tracks(rest, jobs), strict=strict))
     return found
 
 
@@ -409,7 +429,7 @@ def _music_known_tracks(track_ids, jobs):
         for row in db.session.query(MusicRequest.dz_id, MusicRequest.title, MusicRequest.artist_dz,
                                     MusicRequest.duration_ms, MusicRequest.norm_key, MusicRequest.state).filter(
                 MusicRequest.kind == 'song', MusicRequest.dz_id.in_(chunk)):
-            if row.norm_key or row.dz_id not in reqs:
+            if row.dz_id not in reqs or (row.norm_key and not (reqs[row.dz_id].norm_key or '').startswith('isrc:')):
                 reqs[row.dz_id] = row
     tracks = []
     for track_id in track_ids:
@@ -417,16 +437,19 @@ def _music_known_tracks(track_ids, jobs):
         row = reqs.get(track_id)
         with _MUSIC_DZ_LOCK:
             seen = _MUSIC_TRACK_KEYS.get(track_id)
-        if job is not None and job.norm_key:
+        if row and (row.norm_key or '').startswith('isrc:'):
+            tracks.append({'id': track_id, 'isrc': row.norm_key[5:]})
+        elif job is not None and job.norm_key:
             try:
-                duration = json.loads(job.payload).get('duration') or 0
+                payload = json.loads(job.payload)
             except ValueError:
-                duration = 0
-            tracks.append({'id': track_id, '_key': job.norm_key, 'duration': duration})
+                payload = {}
+            tracks.append({'id': track_id, '_key': job.norm_key, 'duration': None,
+                           'isrc': payload.get('isrc')})
         elif row and row.norm_key:
             tracks.append({'id': track_id, '_key': row.norm_key, 'duration': (row.duration_ms or 0) // 1000})
         elif seen:
-            tracks.append({'id': track_id, '_key': seen[0], 'duration': seen[1]})
+            tracks.append({'id': track_id, '_key': seen[0], 'duration': seen[1], 'isrc': seen[2]})
         # Legacy requests lack album and title_version. Keep explicit approved
         # copies (e.g. remasters), but never infer 'original' from a bare title.
         elif row and row.state == 'approved' and any(tag_version(t) for t in split_title(row.title)[1]):
@@ -446,7 +469,10 @@ def _music_collapse(tracks, held):
     groups, by_key = [], {}
     for track in tracks:
         key = _music_track_key(track)
-        group = next((g for g in by_key.get(key, ()) if same_length(g[0].get('duration') or 0, track.get('duration') or 0)),
+        if key:
+            key = (key, (track.get('isrc') or '').upper())
+        group = next((g for g in by_key.get(key, ()) if track.get('duration') and g[0].get('duration')
+                      and same_length(g[0]['duration'], track['duration'])),
                      None) if key else None
         if group is None:
             group = [track]
@@ -554,7 +580,7 @@ def _music_song_object(track, state, song_id, library):
     album = track.get('album') or {}
     artist = track.get('artist') or {}
     return {
-        'id': f"dz:{track['id']}", 'dz_id': track['id'], 'title': track.get('title') or '',
+        'id': f"dz:{track['id']}", 'dz_id': track['id'], 'title': recording_title(track),
         'duration_ms': int(track.get('duration') or 0) * 1000, 'explicit': bool(track.get('explicit_lyrics')),
         'album': {'id': f"dz:{album['id']}", 'name': album.get('title') or ''} if album.get('id') else None,
         'cover_url': _music_cover_proxy_url(album.get('cover_medium')),
@@ -662,7 +688,7 @@ def music_api_catalog_search():
     artists = [a for a in artists if a['id'] not in blocked]
     tracks, held = _music_collapse(tracks, _music_held(tracks))
     tracks = [t for t in tracks if t['id'] not in held][:_MUSIC_CATALOG_SONGS]
-    held_albums, library_artists = _music_library_dz([a['id'] for a in albums], [a['id'] for a in artists])
+    held_albums, library_artists = _music_library_dz(albums, [a['id'] for a in artists])
     albums = [a for a in albums if a['id'] not in held_albums][:_MUSIC_CATALOG_ALBUMS]
     artists = [a for a in artists if a['id'] not in library_artists][:_MUSIC_CATALOG_ARTISTS]
     return jsonify({
@@ -696,7 +722,7 @@ def music_api_catalog_artist(dz_id):
     tracks, held = _music_collapse([t for t in tracks if t['artist']['id'] not in blocked], _music_held(tracks))
     tracks = tracks[:_MUSIC_CATALOG_TOP]
     albums = _music_dz_items(albums, _music_album_ok)
-    held_albums, library_artists = _music_library_dz([a['id'] for a in albums], [dz_id])
+    held_albums, library_artists = _music_library_dz(albums, [dz_id])
     return jsonify({
         'level': level,
         'artist': _music_artist_objects(user_id, [artist], library_artists)[0],
@@ -723,12 +749,13 @@ def music_api_catalog_album(dz_id):
         return jsonify({'error': 'ALBUM NOT FOUND'}), 404
     tracks = album['tracks']['data']
     blocked = _music_blocked_artists(t['artist']['id'] for t in tracks)
-    held_albums, _ = _music_library_dz([dz_id], [])
-    return jsonify({
-        'level': level,
-        'album': _music_album_objects(user_id, [album], held_albums)[0],
-        'tracks': _music_song_objects(user_id, [t for t in tracks if t['artist']['id'] not in blocked]),
-    })
+    songs = _music_song_objects(user_id, [t for t in tracks if t['artist']['id'] not in blocked])
+    item = _music_album_objects(user_id, [album])[0]
+    if songs and all(t['state'] == 'ready' for t in songs):
+        item['state'] = 'ready'
+    elif item['state'] == 'ready':
+        item['state'] = 'new'
+    return jsonify({'level': level, 'album': item, 'tracks': songs})
 
 
 # ─── Adding ─────────────────────────────────────────────────────────────────
@@ -743,7 +770,7 @@ def _music_request_resolve(kind, dz_id, wait=0.0):
         if not _music_track_ok(track):
             return None
         artist, album = track['artist'], track.get('album') or {}
-        fields = {'title': track.get('title'), 'subtitle': artist.get('name'), 'cover_url': album.get('cover_medium'),
+        fields = {'title': recording_title(track), 'subtitle': artist.get('name'), 'cover_url': album.get('cover_medium'),
                   'artist_dz': artist['id'], 'duration_ms': int(track.get('duration') or 0) * 1000}
         return fields, [track]
     if kind == 'album':
@@ -771,6 +798,10 @@ def _music_request_fields(req, fields, tracks):
     req.artist_dz = fields['artist_dz']
     req.duration_ms = fields['duration_ms']
     req.norm_key = _music_track_key(tracks[0]) if req.kind == 'song' else None
+    if req.kind == 'song' and tracks[0].get('isrc'):
+        # Pending requests have no job payload. Keep their strongest evidence
+        # through cache eviction instead of falling back to a title match.
+        req.norm_key = 'isrc:' + tracks[0]['isrc'].upper()[:180]
     req.tracks_json = json.dumps([t['id'] for t in tracks])
 
 
@@ -800,12 +831,14 @@ def _music_insert_job(track, score, now, held_song=None):
     finished duplicate of it, so later reads by id find it."""
     from sqlalchemy.exc import IntegrityError as _IntegrityError
     artist, album = track['artist'], track.get('album') or {}
-    title = track.get('title') or ''
+    title = recording_title(track)
     version = classify(title, track.get('title_version') or '', album.get('title') or '')
     payload = {'track_id': track['id'], 'title': title, 'artist': artist.get('name'), 'artist_dz': artist['id'],
                'album_id': album.get('id'), 'album_title': album.get('title'), 'duration': track.get('duration') or 0,
                'explicit': bool(track.get('explicit_lyrics')), 'version': version, 'rank': track.get('rank') or 0,
                'reason': 0, 'req': True}
+    if track.get('isrc'):
+        payload['isrc'] = track['isrc'].upper()
     key = f"dz:{track['id']}"
     savepoint = db.session.begin_nested()
     try:
@@ -849,7 +882,7 @@ def _music_queue_tracks(user_id, tracks, base):
     if not tracks:
         return {}
     ids = [t['id'] for t in tracks]
-    held = _music_held(tracks)
+    held = _music_held(tracks, strict=True)
     blocked = _music_blocked_artists(t['artist']['id'] for t in tracks)
     jobs = _music_jobs(ids)
     others = dict(db.session.query(MusicRequest.dz_id, db.func.count(db.distinct(MusicRequest.user_id))).filter(
@@ -932,7 +965,7 @@ def _music_request_submit(user_id, kind, dz_id, source, level):
             return _music_request_reply(req, req.state), 200
         if req.state == 'approved':
             progress = _music_requests_progress([req])[req.id]
-            if progress['complete']:
+            if progress['complete'] and not (kind == 'album' and level == 'add' and progress['state'] == 'ready'):
                 return _music_request_reply(req, progress['state'], progress['song_id']), 200
     elif _music_over_daily_limit(user_id, kind):
         return {'error': 'DAILY LIMIT REACHED. TRY AGAIN TOMORROW.'}, 429
@@ -944,6 +977,19 @@ def _music_request_submit(user_id, kind, dz_id, source, level):
     if _music_blocked_artists([fields['artist_dz']]) or \
             (blocked_job and blocked_job.state == 'skipped' and blocked_job.error_code == 'blocked'):
         return {'error': 'NOT AVAILABLE'}, 409
+    if req is None:
+        # Serialize new requests only after catalog I/O; the user row exists
+        # even for the first request of the UTC day. Repeats remain free.
+        owner = User.query.filter_by(id=user_id)
+        if db.engine.dialect.name == 'sqlite':
+            owner.update({User.id: User.id}, synchronize_session=False)
+        else:
+            owner.with_for_update().one()
+        concurrent = MusicRequest.query.filter_by(user_id=user_id, kind=kind, dz_id=dz_id).with_for_update().first()
+        if concurrent is not None:
+            return _music_request_reply(concurrent, concurrent.state), 200
+        if _music_over_daily_limit(user_id, kind, lock=True):
+            return {'error': 'DAILY LIMIT REACHED. TRY AGAIN TOMORROW.'}, 429
     now = datetime.now(timezone.utc)
     if req is None:
         savepoint = db.session.begin_nested()
@@ -1182,10 +1228,21 @@ def _music_promote_dz_rows(user_id=None):
     if user_id is not None:
         likes = likes.filter(MusicLike.user_id == user_id)
         entries = entries.filter(MusicPlaylist.user_id == user_id)
-    likes, entries = likes.limit(_MUSIC_PROMOTE_BATCH).all(), entries.limit(_MUSIC_PROMOTE_BATCH).all()
+    # Independent keyset cursors: a full page of unresolved placeholders
+    # must not starve later rows. Wrap each list at its own end.
+    with _MUSIC_DZ_LOCK:
+        like_id, entry_id = _MUSIC_PROMOTE_CURSORS.get(user_id, (0, 0))
+    likes = likes.filter(MusicLike.id > like_id).order_by(MusicLike.id).limit(_MUSIC_PROMOTE_BATCH).all()
+    entries = entries.filter(MusicPlaylistSong.id > entry_id).order_by(MusicPlaylistSong.id).limit(_MUSIC_PROMOTE_BATCH).all()
+    with _MUSIC_DZ_LOCK:
+        _MUSIC_PROMOTE_CURSORS[user_id] = (likes[-1].id if len(likes) == _MUSIC_PROMOTE_BATCH else 0,
+                                           entries[-1][0].id if len(entries) == _MUSIC_PROMOTE_BATCH else 0)
+        _MUSIC_PROMOTE_CURSORS.move_to_end(user_id)
+        if len(_MUSIC_PROMOTE_CURSORS) > _MUSIC_TRACK_KEYS_MAX:
+            _MUSIC_PROMOTE_CURSORS.popitem(last=False)
     dz_ids = {_music_dz_id(row.song_id) for row in likes} | {_music_dz_id(e[0].song_id) for e in entries}
     dz_ids.discard(None)
-    resolved = _music_resolved(dz_ids) if dz_ids else {}
+    resolved = _music_resolved(dz_ids, strict=True) if dz_ids else {}
     if not resolved:
         return 0
     targets = sorted(set(resolved.values()))

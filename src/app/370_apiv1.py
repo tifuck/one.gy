@@ -210,7 +210,7 @@ def apiv1_upload():
     from werkzeug.exceptions import RequestEntityTooLarge
     user = g.api_user
     temp_dir = None
-    quota_lock = None
+    quota_lock = publication_lock = disk_claim = None
     upload_idempotency_lock = None
     upload_idempotency_database_lock = None
     file_id = str(uuid.uuid4())
@@ -239,7 +239,8 @@ def apiv1_upload():
         # even when the commit used up the remaining quota. Only a header key can
         # be resolved before the body is parsed against that quota.
         _header_upload_id = (request.headers.get('X-Upload-Id') or '').strip()
-        remaining_bytes = max(int(user.storage_limit_gb * 1024 * 1024 * 1024) - user.get_storage_used(), 0)
+        remaining_bytes = max(int(user.storage_limit_gb * 1024 * 1024 * 1024) - user.get_storage_used()
+                              - _upload_in_flight_bytes(user.id), 0)
         if _header_upload_id:
             _header_key = _bounded_upload_key(_header_upload_id)
             _existing_upload = _find_existing_upload_by_key(_header_key, registered_user_id=user.id)
@@ -254,17 +255,15 @@ def apiv1_upload():
         # AUDIT FIX S2: bound the multipart parser to the user's remaining quota
         # BEFORE reading request.files, so a chunked upload (no Content-Length)
         # cannot spool up to the global 10 GB cap for a user with little quota.
+        remaining_bytes = min(account_limit, remaining_bytes)
         _set_request_upload_cap(remaining_bytes)
+        disk_claim, error = _reserve_account_oneshot_disk(remaining_bytes)
+        if error is not None:
+            return error
 
-        if 'file' in request.files:
-            files = [request.files['file']]
-        elif 'files' in request.files:
-            files = request.files.getlist('files')
-        else:
-            return jsonify({'error': 'No file provided. Use multipart field name "file" or "files".'}), 400
-
-        if not files or not any(f.filename for f in files):
-            return jsonify({'error': 'No files selected'}), 400
+        files, error = _multipart_upload_files()
+        if error:
+            return error
 
         client_upload_id = (request.form.get('upload_id') or request.headers.get('X-Upload-Id') or '').strip() or None
         if _header_upload_id and client_upload_id != _header_upload_id:
@@ -385,11 +384,14 @@ def apiv1_upload():
         # FileReplica rows store_file records commit with it (a later snapshot
         # refresh used to roll them back). It takes the lifecycle lock itself;
         # quota_lock is released by the outer finally.
+        publication_lock = _acquire_file_rewrite_lock(file_id, timeout=0)
+        if publication_lock is None:
+            return _sync_busy()
         quota_lock = _acquire_finalize_quota_lock(user.id)
         if quota_lock is None:
             return _api_upload_busy()
         user = db.session.get(User, user.id)
-        if not user.has_storage_available(api_disk_size):
+        if not user.has_storage_available(api_disk_size + _upload_in_flight_bytes(user.id)):
             return jsonify({'error': f'Storage limit exceeded. You have {user.get_storage_remaining_gb():.2f}GB remaining.'}), 413
 
         file_record = File(
@@ -478,6 +480,8 @@ def apiv1_upload():
             except Exception as e:
                 print(f'[API] Warning: Failed to cleanup temp directory: {e}')
         _release_user_quota_lock(quota_lock)
+        _release_file_rewrite_lock(publication_lock)
+        _release_oneshot_claim(disk_claim)
         _release_upload_idempotency_database_lock(upload_idempotency_database_lock)
         _release_upload_idempotency_lock(upload_idempotency_lock)
 
@@ -815,6 +819,8 @@ def apiv1_create_folder():
     except RuntimeError as e:
         print(f'[API] Folder creation lock unavailable for user {user.id}: {e}')
         return jsonify({'error': 'Folder creation is busy. Please try again.'}), 503
+    if create_error == 'folder_conflict':
+        return jsonify({'error': 'Folder already exists with different metadata.'}), 409
     if create_error == 'parent_not_found':
         return jsonify({'error': 'Parent folder not found'}), 404
 

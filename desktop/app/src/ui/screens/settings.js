@@ -156,7 +156,7 @@ function general() {
       row('Keep running when the window is closed', 'Syncing continues in the tray. Quit from the tray menu.', switchInput(a.close_to_tray, (v) => saveApp({ close_to_tray: v }))),
       row('File manager integration', 'Shows sync status on the files in your sync folders and adds “Open on one.gy” to their right-click menu. On Linux, open file manager windows pick it up after a restart of the file manager.',
         switchInput(a.file_manager_integration, (v) => saveApp({ file_manager_integration: v }))),
-      store.version && store.version.platform === 'win32'
+      store.version && store.version.platform === 'win32' && store.settings
         ? row('Show sync status in File Explorer (experimental)', 'Marks the synced files in your sync folders on NTFS drives as cloud files of ONE.GY, so File Explorer shows their status. Their content is not changed; turning this off makes them normal files again.',
           switchInput(Boolean(store.settings && store.settings.windows_explorer_status), (v) => saveEngine({ windows_explorer_status: v })))
         : null,
@@ -277,7 +277,7 @@ function account() {
 function defaults() {
   const s = store.settings;
   const d = s.defaults || {};
-  const setDefault = (k) => (v) => saveEngine({ defaults: { ...d, [k]: v } }).then((ok) => { if (ok) Object.assign(d, { [k]: v }); });
+  const setDefault = (k) => (v) => saveEngine({ defaults: { [k]: v } });
   return [
     panel('Defaults for new syncs', 'New syncs start with these. Each sync can change them later in its own settings.',
       row('Sync type', 'Preselected when you add a sync.', select(['two_way', 'backup', 'mirror'].map((k) => [k, SYNC_TYPES[k].label]), d.type, setDefault('type'))),
@@ -472,6 +472,7 @@ const NEEDS_ENGINE = new Set(['defaults', 'network', 'advanced', 'security']);
 // tabList: [[id, label]] for a tab bar, or null for a single section.
 function settingsPage(container, title, sub, tabList, first) {
   let tab = first;
+  const explorer = () => tab === 'general' && store.version && store.version.platform === 'win32';
   const tabs = tabList ? h('div', { class: 'rd-tabs', role: 'tablist', 'aria-label': 'Settings sections' }) : null;
   const body = h('div', { class: 'dk-settings-body', role: tabs ? 'tabpanel' : null });
 
@@ -486,7 +487,9 @@ function settingsPage(container, title, sub, tabList, first) {
         }, label));
       }
     }
-    if (NEEDS_ENGINE.has(tab)) {
+    if (explorer()) {
+      store.settings = await rpc('settings.get').catch(() => null);
+    } else if (NEEDS_ENGINE.has(tab)) {
       try {
         store.settings = await rpc('settings.get');
       } catch (err) {
@@ -504,7 +507,7 @@ function settingsPage(container, title, sub, tabList, first) {
 
   append(container, h('div', { class: 'dk-settings' }, pageHead(title, sub), tabs, body));
   render();
-  return on('engine', (state) => { if (state === 'connected' && (NEEDS_ENGINE.has(tab) || tab === 'about' || tab === 'account')) render(); });
+  return on('engine', (state) => { if (state === 'connected' && (NEEDS_ENGINE.has(tab) || explorer() || tab === 'about' || tab === 'account')) render(); });
 }
 
 // The sync panel's Settings.

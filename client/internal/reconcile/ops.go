@@ -17,7 +17,7 @@
 // Target is the expected state at Path for moves and new local items.
 // Expect{Absent: true} means nothing may exist there; otherwise kind, size,
 // mtime (at the file system's precision), ctime if available and non-empty file id
-// must match. Remote checks: RemoteSeq > 0 is sent as if_seq; ContentVersion
+// must match. Remote checks: RemoteSeq (including zero) is sent as if_seq; ContentVersion
 // is base_content_version for a replace and the expected version for a
 // download (with PayloadChecksum as If-Match). Base is the synced row the op
 // was planned against (nil = none); look it up by Base.RemoteID, because
@@ -130,9 +130,11 @@ type Op struct {
 	Local           *Expect
 	Children        map[string]*Expect `json:",omitempty"` // DeleteLocal: planned descendants of a folder without a base
 	Target          *Expect
+	RemoteDeletes   []Op `json:",omitempty"` // conditional child deletes before trashing the empty folder
 	RemoteSeq       int64
 	AfterUpload     bool // TrashRemote: only after a successful replacement upload at Path
-	RequireEmpty    bool // TrashRemote of a merged duplicate folder only
+	RequireEmpty    bool // TrashRemote of an empty folder
+	RequireSnapshot bool // Upload must preserve the replaced remote content
 	ContentVersion  int64
 	PayloadChecksum string
 	RemoteSize      int64 // Conflict: size of the one.gy version (preview)

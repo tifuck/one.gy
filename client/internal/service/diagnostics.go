@@ -36,11 +36,11 @@ func (s *Service) diagnosticsExport(ctx context.Context, params json.RawMessage)
 	if err != nil {
 		return nil, err
 	}
-	tmp := in.Path + ".part"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(in.Path), ".onegy-diagnostics-*")
 	if err != nil {
 		return nil, err
 	}
+	tmp := f.Name()
 	zw := zip.NewWriter(f)
 	w, _ := zw.Create("summary.json")
 	enc := json.NewEncoder(w)

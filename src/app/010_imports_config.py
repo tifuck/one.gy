@@ -191,7 +191,7 @@ UI_BUILD_AT = time.time()
 # Bump when pages of the previous build break against the new backend (an API
 # contract change): open pages then reload as soon as nothing is in progress,
 # even while someone is looking at them.
-UI_BREAKING = 2
+UI_BREAKING = 3
 app.jinja_env.globals.update(ui_build=UI_BUILD, ui_breaking=UI_BREAKING)
 
 _secret_key = os.environ.get('SECRET_KEY', '')

@@ -1,7 +1,7 @@
 # Builds ONE.GY Desktop (Windows NSIS, Linux deb + rpm installers and the
 # portable AppImage) and publishes a
 # GitHub release desktop-v<version> when client/VERSION names a version that
-# has no release tag yet. The app bundles the onegy binary from client/ (the
+# has no complete release yet. The app bundles the onegy binary from client/ (the
 # same CLI + sync engine one.gy serves at /static/cli/). Builds are unsigned for now.
 name: Desktop release
 
@@ -36,16 +36,11 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - id: tag
-        name: Skip if the release tag exists
+        name: Skip only a published release with all assets
         env:
           TAG: desktop-v${{ steps.version.outputs.version }}
-        run: |
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
-            echo "$TAG already exists; nothing to build."
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node desktop/app/scripts/release-assets.js
 
   build:
     needs: check
@@ -176,12 +171,13 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: source
+          persist-credentials: false
       - name: Check the files
         run: |
-          ls -la artifacts
-          for f in ONE.GY-Desktop-Setup.exe ONE.GY-Desktop-x86_64.AppImage onegy-desktop_amd64.deb onegy-desktop.x86_64.rpm latest.yml latest-linux.yml; do
-            test -s "artifacts/$f" || { echo "::error::missing $f"; exit 1; }
-          done
+          node source/desktop/app/scripts/release-assets.js artifacts
           # electron-updater picks its file by extension: each Linux format must be listed.
           for f in ONE.GY-Desktop-x86_64.AppImage onegy-desktop_amd64.deb onegy-desktop.x86_64.rpm; do
             grep -q "url: $f" artifacts/latest-linux.yml || { echo "::error::$f missing from latest-linux.yml"; exit 1; }
@@ -211,6 +207,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: ONE.GY Desktop ${{ env.VERSION }}
           body_path: notes.md
+          draft: false
           fail_on_unmatched_files: true
           files: |
             artifacts/ONE.GY-Desktop-Setup.exe

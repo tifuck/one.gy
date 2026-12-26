@@ -937,6 +937,10 @@
     }
   }
 
+  window.addEventListener('beforeunload', function(e) {
+    if (_activeEditor && _activeEditor.isModified()) { e.preventDefault(); e.returnValue = '' }
+  })
+
   // Handle back button closing preview — with the same unsaved-edits guard as
   // the close button (re-push the entry if the user keeps editing).
   window.addEventListener('popstate', function(e) {
@@ -1040,24 +1044,24 @@
   // converts the file's encoding.
   function decodeTextBytes(bytes) {
     const u8 = new Uint8Array(bytes)
-    if (u8.length >= 2 && u8[0] === 0xFF && u8[1] === 0xFE) return { text: new TextDecoder('utf-16le').decode(u8.subarray(2)), enc: 'utf-16le', bom: true }
-    if (u8.length >= 2 && u8[0] === 0xFE && u8[1] === 0xFF) return { text: new TextDecoder('utf-16be').decode(u8.subarray(2)), enc: 'utf-16be', bom: true }
-    if (u8.length >= 3 && u8[0] === 0xEF && u8[1] === 0xBB && u8[2] === 0xBF) return decodeUtf8(u8, true)
+    if (u8.length >= 2 && u8[0] === 0xFF && u8[1] === 0xFE) return decodeText(u8, 'utf-16le', true)
+    if (u8.length >= 2 && u8[0] === 0xFE && u8[1] === 0xFF) return decodeText(u8, 'utf-16be', true)
+    if (u8.length >= 3 && u8[0] === 0xEF && u8[1] === 0xBB && u8[2] === 0xBF) return decodeText(u8, 'utf-8', true)
     if (u8.length >= 4) {
       const n = Math.min(u8.length - (u8.length % 2), 1024)
       let even = 0, odd = 0
       for (let i = 0; i + 1 < n; i += 2) { if (u8[i] === 0) even++; if (u8[i + 1] === 0) odd++ }
       const pairs = n / 2
-      if (pairs > 0 && odd / pairs > 0.7 && even / pairs < 0.1) return { text: new TextDecoder('utf-16le').decode(u8), enc: 'utf-16le', bom: false }
-      if (pairs > 0 && even / pairs > 0.7 && odd / pairs < 0.1) return { text: new TextDecoder('utf-16be').decode(u8), enc: 'utf-16be', bom: false }
+      if (pairs > 0 && odd / pairs > 0.7 && even / pairs < 0.1) return decodeText(u8, 'utf-16le', false)
+      if (pairs > 0 && even / pairs > 0.7 && odd / pairs < 0.1) return decodeText(u8, 'utf-16be', false)
     }
-    return decodeUtf8(u8, false)
+    return decodeText(u8, 'utf-8', false)
   }
-  // Invalid UTF-8 still displays, but `lossy` keeps it out of the editor: a
+  // Invalid text still displays, but `lossy` keeps it out of the editor: a
   // save would write U+FFFD over the original bytes.
-  function decodeUtf8(u8, bom) {
-    try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(u8), enc: 'utf-8', bom } } catch (e) {}
-    return { text: new TextDecoder('utf-8').decode(u8), enc: 'utf-8', bom, lossy: true }
+  function decodeText(u8, enc, bom) {
+    try { return { text: new TextDecoder(enc, { fatal: true }).decode(u8), enc: enc, bom } } catch (e) {}
+    return { text: new TextDecoder(enc).decode(u8), enc: enc, bom, lossy: true }
   }
   // Save writes one EOL style, so pick the majority (ties -> LF).
   function detectEol(text) {
@@ -1106,7 +1110,9 @@
       },
       body: encoded
     })
-    return await response.json()
+    const reply = await response.json()
+    if (response.ok === false) return { success: false, error: reply.error || 'Save failed' }
+    return reply
   }
 
   // ─── Save E2E File Content (re-encryption, master-key OR passphrase) ──
@@ -1125,10 +1131,13 @@
       return { success: false, error: (e && e.message) || 'ENCRYPTION KEYS NOT AVAILABLE' }
     }
     var keyInfo = unlocked.keyInfo
+    // The freshly unlocked key may already describe a rename, not the name in the editor.
+    if ((keyInfo.name_nonce || '') !== encInfo.nameNonce) return { success: false, error: 'FILE RENAMED. RELOAD BEFORE SAVING.' }
     var masterKey = unlocked.masterKey
 
     var plainBytes = encodeTextBytes(content, encInfo)
     var formData = new FormData()
+    formData.append('expected_name_nonce', encInfo.nameNonce)
     var fileKey = null
 
     if (keyInfo.file_key_salt) {
@@ -1186,6 +1195,7 @@
           var folderLinkInfo = await OneGyCrypto.deriveLinkSecret(masterKey, 'folder', manageData.ancestor_share_token)
           if (!folderLinkInfo || !folderLinkInfo.linkKey) return { success: false, error: 'COULD NOT DERIVE THE FOLDER SHARE-LINK KEY. NOT SAVING' }
           var folderWrap = await OneGyCrypto.wrapFileKeyForLink(fileKey, folderLinkInfo.linkKey)
+          formData.append('folder_link_share_token', manageData.ancestor_share_token)
           formData.append('folder_link_encrypted_file_key', folderWrap.encryptedFileKey)
           formData.append('folder_link_file_key_nonce', folderWrap.nonce)
         }
@@ -1206,7 +1216,23 @@
       },
       body: formData
     })
-    return await response.json()
+    const reply = await response.json()
+    if (!response.ok) return { success: false, error: reply.error || 'Save failed' }
+    if (reply.success === true && reply.content_version === Number(encInfo.contentVersion) + 1) {
+      if (nameResult) encInfo.nameNonce = nameResult.nameNonce
+      const row = document.querySelector(`.temp-browser-row[data-file-id="${fileId}"]`)
+      if (row) {
+        row.dataset.encryptedFileKey = result.encryptedFileKey
+        row.dataset.fileKeyNonce = result.fileKeyNonce
+        if (result.fileKeySalt) row.dataset.fileKeySalt = result.fileKeySalt
+        if (nameResult) {
+          row.dataset.fileName = realName
+          row.dataset.encryptedName = nameResult.encryptedName
+          row.dataset.nameNonce = nameResult.nameNonce
+        }
+      }
+    }
+    return reply
   }
 
   // ─── Text Editor ──────────────────────────────────────────────────
@@ -1235,7 +1261,7 @@
       container: els.container,
       codeEl: els.codeEl,
       getEditorText: () => _editorText(els.codeEl),
-      isModified: () => ed.editRevision !== ed.savedRevision,
+      isModified: () => ed.saving || ed.editRevision !== ed.savedRevision,
       _originalText: text
     }
     ed.editor = editor
@@ -1581,7 +1607,7 @@
         response = await saveFileContent(ed.fileId, currentText, ed.encInfo)
       }
 
-      if (response.success === true) {
+      if (response.success === true && response.content_version === Number(ed.encInfo.contentVersion) + 1) {
         ed.encInfo.contentVersion = response.content_version
         ed.savedRevision = submittedRevision
         ed.editor._originalText = currentText
@@ -1640,7 +1666,7 @@
   }
 
   // ─── E2E Preview (passphrase-based decryption) ────────────────────
-  async function showE2EPreview(fileId, fileName, extension, fileSize) {
+  async function showE2EPreview(fileId, fileName, extension, fileSize, nameNonce) {
     // Route audio to music player (only loaded on some pages; else the modal plays it)
     if (AUDIO_EXTS.includes(extension) && typeof window.MusicPlayer !== 'undefined') {
       window.MusicPlayer.open(fileId, fileName, extension, true)
@@ -1730,6 +1756,7 @@
         if (!_isPreviewCurrent(generation)) return
         const decodedText = decodeTextBytes(textBytes)
         decodedText.contentVersion = encResp.headers.get('X-Content-Version')
+        decodedText.nameNonce = nameNonce || ''
         decodedText.eol = detectEol(decodedText.text)
         const text = decodedText.text
         const blob = new Blob([decrypted], { type: 'text/plain' })
@@ -1745,7 +1772,7 @@
         if (tooBig || decodedText.lossy) {
           const notice = document.createElement('div')
           notice.className = 'preview-editor-readonly-notice'
-          notice.textContent = tooBig ? 'FILE TOO LARGE TO EDIT (READ-ONLY PREVIEW)' : 'NOT VALID UTF-8 TEXT (READ-ONLY PREVIEW)'
+          notice.textContent = tooBig ? 'FILE TOO LARGE TO EDIT (READ-ONLY PREVIEW)' : 'INVALID TEXT ENCODING (READ-ONLY PREVIEW)'
           previewBody.appendChild(notice)
           const pre = document.createElement('pre')
           pre.className = 'preview-text'
@@ -1933,7 +1960,7 @@
           if (tooBig || decodedText.lossy) {
             const notice = document.createElement('div')
             notice.className = 'preview-editor-readonly-notice'
-            notice.textContent = tooBig ? 'FILE TOO LARGE TO EDIT (READ-ONLY PREVIEW)' : 'NOT VALID UTF-8 TEXT (READ-ONLY PREVIEW)'
+            notice.textContent = tooBig ? 'FILE TOO LARGE TO EDIT (READ-ONLY PREVIEW)' : 'INVALID TEXT ENCODING (READ-ONLY PREVIEW)'
             previewBody.appendChild(notice)
             const pre = document.createElement('pre')
             pre.className = 'preview-text'
@@ -1994,7 +2021,7 @@
     const fileSize = Number(row.dataset.size) || 0
 
     if (isE2E) {
-      showE2EPreview(fileId, fileName, extension, fileSize)
+      showE2EPreview(fileId, fileName, extension, fileSize, row.dataset.nameNonce)
     } else {
       showFilePreview(fileId, fileName, extension, fileSize)
     }

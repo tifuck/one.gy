@@ -39,7 +39,6 @@ type run struct {
 	taken         map[string]bool // keys of local names in use (conflict copy names)
 	localDests    map[string]bool // keys of planned local destinations
 	vacated       map[string]bool // keys of local paths planned to be moved away
-	trashedNew    []string        // new remote folders trashed by local_source
 	newDeletes    map[int]bool    // indexes of remote deletes without a base row (local_source)
 
 	localMoves, remoteMoves []move
@@ -153,7 +152,7 @@ func Reconcile(in *Input) *Plan {
 	case len(in.Local.Entries) == 0 && len(in.Local.Stalled) == 0 && len(in.Base) > cfg.MassDeleteCount:
 		return &Plan{Issues: []Issue{{Kind: "root_missing", Message: "The local folder is empty although it was synced. Is the drive connected?", Actions: []string{"retry", "remove_sync"}}}}
 	}
-	r := &run{cfg: &cfg, k: capsOf(&cfg), names: localfs.NamesFor(cfg.FSKind), local: in.Local, first: !cfg.Initialized && len(in.Base) == 0,
+	r := &run{cfg: &cfg, k: capsOf(&cfg), names: localfs.NamesFor(cfg.FSKind), local: in.Local, first: !cfg.Initialized,
 		trashed: in.Remote.Trashed, goneLocal: map[string]bool{}, base: in.Base, baseByID: map[string]*state.SyncedRow{}, baseByPath: map[string]*state.SyncedRow{},
 		kids: map[string][]*RemoteNode{}, remote: map[string]*rnode{}, remoteStalled: map[string]bool{}, roPaths: map[string]bool{},
 		localKeys: map[string][]string{}, claimedLocal: map[string]bool{}, claimedRemote: map[string]bool{},

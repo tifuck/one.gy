@@ -403,10 +403,12 @@ def _music_set_sync_state(sync, state_json, state):
     sync.state_playing = (state.get('isPlaying') is True) if state_json else None
 
 
-def _music_state_fresh_seconds(state_playing, playing_seconds):
-    """How long a pushed state counts as current. A paused one does not move,
-    so its device only heartbeats under the online window; unknown counts as playing."""
-    return _MUSIC_ONLINE_WINDOW.total_seconds() if state_playing is False else playing_seconds
+def _music_state_fresh_seconds(state_playing, playing_seconds, transfer_to=None):
+    """Paused devices only heartbeat, and an idle handoff target can take 15 s
+    to poll. Keep both snapshots available for the whole online window."""
+    if transfer_to or state_playing is False:
+        return _MUSIC_ONLINE_WINDOW.total_seconds()
+    return playing_seconds
 
 
 def _music_mailbox_lock(user_id):
@@ -428,6 +430,8 @@ def _music_clear_stale_active_device(user_id, online_cutoff):
         db.session.flush()
         sync = MusicSyncState.query.filter_by(user_id=user_id).with_for_update().populate_existing().first()
         stale_id = sync.active_device_id if sync else None
+        if sync and sync.transfer_to and sync.updated_at and _utc_aware(sync.updated_at) >= online_cutoff:
+            return sync  # the source can go offline just after requesting a handoff
         if stale_id and not MusicDevice.query.filter(
                 MusicDevice.user_id == user_id,
                 MusicDevice.device_id == stale_id,
@@ -604,7 +608,7 @@ def _music_claim_next_command(user_id, target_device_id, now):
 
 
 def _music_store_command_result(user_id, target_device_id, result, now):
-    """Persist a target device's result idempotently and return its command id."""
+    """Acknowledge a result once stored, or when its command is permanently gone."""
     if not isinstance(result, dict):
         return None
     command_id = _music_json_str(result.get('command_id'))
@@ -614,11 +618,17 @@ def _music_store_command_result(user_id, target_device_id, result, now):
         user_id=user_id,
         command_id=command_id,
         target_device_id=target_device_id,
-    ).first()
-    if not command or command.status not in ('claimed', 'completed', 'acknowledged'):
+    ).with_for_update().populate_existing().first()
+    # An idle target sends claim_only instead of polling until acknowledged.
+    # Neither an expired claim nor a pruned row can ever accept a retry.
+    if not command or command.status in ('expired', 'completed', 'acknowledged'):
+        return command_id
+    if command.status != 'claimed':
         return None
-    if command.status in ('completed', 'acknowledged'):
-        return command.command_id
+    if command.expires_at and _utc_aware(command.expires_at) < now:
+        command.status = 'expired'
+        command.consumed_at = now
+        return command_id
 
     stored_result = dict(result)
     stored_result['command_id'] = command.command_id

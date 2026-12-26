@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	"github.com/tifuck/one.gy/client/e2ee"
@@ -232,16 +234,45 @@ func fetchKeyInfo(client *http.Client, baseReqURL string) (keyInfoResponse, erro
 	return keyInfo, nil
 }
 
+// Bound each network wait, not the lifetime of a large, progressing download.
+type downloadBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	idle   time.Duration
+}
+
+func (b *downloadBody) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(b.idle, b.cancel)
+	n, err := b.ReadCloser.Read(p)
+	timer.Stop()
+	return n, err
+}
+
+func (b *downloadBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
 // openEncryptedDownload starts the ciphertext download and returns the open
 // response (the caller closes its body) plus the output name, falling back to
 // Content-Disposition and then "downloaded_file" when origName is empty.
 func openEncryptedDownload(client *http.Client, baseReqURL, origName string) (*http.Response, string, error) {
 	fmt.Fprintf(os.Stderr, "Downloading encrypted file... ")
 	encURL := baseReqURL + "/encrypted"
-	encResp, err := client.Get(encURL)
+	stream := *client
+	stream.Timeout = 0
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, encURL, nil)
 	if err != nil {
+		cancel()
+		return nil, "", err
+	}
+	encResp, err := stream.Do(req)
+	if err != nil {
+		cancel()
 		return nil, "", fmt.Errorf("could not download encrypted file: %w", err)
 	}
+	encResp.Body = &downloadBody{encResp.Body, cancel, 2 * time.Minute}
 
 	if encResp.StatusCode == 404 {
 		encResp.Body.Close()

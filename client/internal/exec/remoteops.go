@@ -80,6 +80,15 @@ func (x *Executor) moveRemote(ctx context.Context, j *job) error {
 	o := j.rec.Op
 	if j.row.State == state.OpPlanned {
 		j.rec.Seq = o.RemoteSeq
+		// Direct moves without a synced row have only the cached source as
+		// evidence. Planner moves have a base, or no From (merge cleanup).
+		if o.Base == nil && o.From != "" && o.RemoteSeq == 0 {
+			n, err := x.node(ctx, o.EntryKind, o.RemoteID)
+			if err != nil || n == nil {
+				return orSuperseded(err)
+			}
+			j.rec.Seq = n.Seq
+		}
 		if err := j.set(ctx, state.OpStaged); err != nil {
 			return err
 		}
@@ -143,9 +152,6 @@ func (x *Executor) moveSteps(ctx context.Context, j *job, parent *int64) error {
 		}
 		var res *api.Node
 		seq := &j.rec.Seq
-		if j.rec.Seq == 0 {
-			seq = nil
-		}
 		switch {
 		case !sameParent(n.ParentID, parent):
 			if o.EntryKind == localfs.KindDir {
@@ -307,24 +313,18 @@ func (x *Executor) trashRemote(ctx context.Context, j *job) error {
 			return err
 		}
 		seq := &o.RemoteSeq
-		if o.RemoteSeq == 0 {
-			seq = nil
-		}
 		var n *api.Node
 		if o.EntryKind == localfs.KindDir {
 			id, ierr := folderID(o.RemoteID)
 			if ierr != nil {
 				return ierr
 			}
-			if o.RequireEmpty { // a staged merge cleanup may be resuming after a crash
-				children, readErr := x.env.DB.Children(ctx, &id)
-				if readErr != nil || len(children) != 0 {
-					return orSuperseded(readErr)
-				}
-				n, err = c.TrashEmptyFolder(ctx, id, seq)
-			} else {
-				n, err = c.TrashFolder(ctx, id, seq)
+			// Also guard earlier journal entries that requested a recursive trash.
+			children, readErr := x.env.DB.Children(ctx, &id)
+			if readErr != nil || len(children) != 0 {
+				return orSuperseded(readErr)
 			}
+			n, err = c.TrashEmptyFolder(ctx, id, seq)
 		} else {
 			if o.RemoteID == "" {
 				return errors.New("no one.gy file id")

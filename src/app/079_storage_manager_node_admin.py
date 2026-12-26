@@ -209,8 +209,8 @@ class _StorageManagerNodeAdmin:
                     raise ValueError(
                         'Could not finish live re-verification of the surviving copies (node '
                         'unreachable, or too many stale replica rows to check within the time '
-                        'budget). Refusing a destructive removal on unverified evidence. Run the '
-                        'integrity scrub first, or force removal to proceed.'
+                        'budget). Refusing a destructive removal on unverified evidence. Retry '
+                        'to resume; unchanged file checks are retained for one hour.'
                     )
 
             # Publish the drain fence atomically before waiting. New reservations
@@ -276,6 +276,13 @@ class _StorageManagerNodeAdmin:
                         f'Another storage node is being removed ({", ".join(_other_draining)}): '
                         'refusing a concurrent removal whose redundancy verdict could count that '
                         'node as a surviving copy. Retry once it finishes.')
+                # Revalidate the exact survivor proofs under the final drain
+                # fence, including files added or rewritten between requests.
+                _, local, local_id, _ = self._backend_state_snapshot()
+                files, valid, _ = self._removal_file_snapshot(
+                    node_id, local, local_id, self._read_backends_version(), exclusive['_file_proofs'])
+                if len(files) != len(valid):
+                    raise ValueError('File redundancy changed during removal. Retry live verification.')
                 _recheck = self.check_node_exclusive_data(node_id)
                 if (_recheck.get('exclusive_files') or _recheck.get('exclusive_notes')
                         or _recheck.get('exclusive_thumbnails')):

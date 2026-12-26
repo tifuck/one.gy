@@ -87,6 +87,7 @@
   async function _loadTrack(index, reason) {
     if (!Number.isInteger(index) || index < 0 || index >= mp.playlist.length) return
     const loadSeq = ++mp._loadSeq
+    let playback
     if (mp._abortE2ELoad) mp._abortE2ELoad()  // a skipped encrypted track stops downloading
 
     mp._syncResetForLocalPlayback()
@@ -147,10 +148,12 @@
       }
       audio.src = track.sourceUrl
       if (oldBlobUrl) URL.revokeObjectURL(oldBlobUrl)
-      audio.play().then(function() {
+      playback = audio.play().then(function() {
         console.log('[MUSIC PLAYER] Play started OK for:', track.name)
+        return loadSeq === mp._loadSeq && !audio.paused ? 'playing' : 'interrupted'
       }).catch(function(err) {
         console.warn('[MUSIC PLAYER] Play failed:', err.name, err.message)
+        return err.name === 'NotAllowedError' ? 'autoplay_blocked' : 'execution_failed'
       })
     }
 
@@ -166,6 +169,7 @@
     try {
       document.dispatchEvent(new CustomEvent('musicplayer:trackchange', { detail: { id: track.id, name: track.name } }))
     } catch(e) {}
+    return playback
   }
   function _seekToProgress() {
     var dur = mp._syncPhantomMode ? mp._syncPhantomDuration : audio.duration

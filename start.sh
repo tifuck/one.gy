@@ -8,6 +8,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+if [[ -e instance/restore.hold ]]; then
+    echo 'Recovery incomplete. Reconcile the database and payloads per RESTORE.md before starting.' >&2
+    exit 1
+fi
+
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/venv/bin/activate"
 

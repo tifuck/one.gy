@@ -71,7 +71,7 @@ func (r *Runner) due(now time.Time, cfg Config, lastPass time.Time) (run bool, n
 	}
 	switch cfg.Schedule.Mode {
 	case "manual":
-		return false, time.Hour
+		return !nextRun.IsZero() && !now.Before(nextRun), next
 	case "interval":
 		iv := time.Duration(max(cfg.Schedule.IntervalMinutes, 1)) * time.Minute
 		if lastPass.IsZero() || now.Sub(lastPass) >= iv || (!nextRun.IsZero() && !now.Before(nextRun)) {
@@ -141,6 +141,7 @@ func (r *Runner) Run(ctx context.Context) {
 		if run {
 			r.mu.Lock()
 			r.forced, r.dirty = false, false
+			r.nextRun = time.Time{} // consume the deadline even if the pass stops before planning
 			r.mu.Unlock()
 			err := r.safePass(ctx)
 			lastPass = time.Now()

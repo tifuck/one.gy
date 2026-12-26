@@ -143,6 +143,8 @@ func (x *Executor) uploadSteps(ctx context.Context, j *job, t *Transfer) error {
 
 func (x *Executor) uploadError(err error, p string) error {
 	switch {
+	case api.IsCode(err, "snapshot_unavailable"):
+		return issuef("sync_error", p, "one.gy could not keep the previous version. The file was not replaced.", "retry")
 	case api.IsCode(err, "conflict"), api.IsCode(err, "not_found"):
 		return ErrSuperseded // changed on one.gy (409 replace) or target gone: re-plan
 	}
@@ -184,7 +186,12 @@ func (x *Executor) prepareUpload(ctx context.Context, rec *record, src sourceFil
 			}
 		}
 		up.Fields["replace_file_id"] = o.RemoteID
-		up.Fields["base_content_version"] = strconv.FormatInt(o.ContentVersion, 10)
+		field := "base_content_version"
+		if o.RequireSnapshot {
+			// Older servers require base_content_version and will reject this request.
+			field = "snapshot_base_content_version"
+		}
+		up.Fields[field] = strconv.FormatInt(o.ContentVersion, 10)
 	} else {
 		parent, err := x.remoteParent(ctx, o.ParentPath, o.ParentRemoteID)
 		if err != nil {

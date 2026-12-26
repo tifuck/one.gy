@@ -34,6 +34,9 @@ const (
 	slowAnswer = 30 * time.Minute
 )
 
+// ErrResponseTooLarge distinguishes a page over the decode budget from a broken connection.
+var ErrResponseTooLarge = errors.New("JSON response exceeds the size limit")
+
 var errStalled = errors.New("the server stopped responding")
 
 // localError is a failure before anything was sent (building or signing the
@@ -557,7 +560,14 @@ func (c *Client) jsonCall(ctx context.Context, r request, in, out any) (int, err
 	}
 	defer resp.Body.Close()
 	if out != nil && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
-		if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody)).Decode(out); err != nil {
+		if resp.ContentLength > maxJSONBody {
+			return resp.StatusCode, ErrResponseTooLarge
+		}
+		body := &io.LimitedReader{R: resp.Body, N: maxJSONBody}
+		if err := json.NewDecoder(body).Decode(out); err != nil {
+			if body.N == 0 {
+				err = ErrResponseTooLarge
+			}
 			return resp.StatusCode, fmt.Errorf("bad response from %s: %w", r.path, err)
 		}
 	}

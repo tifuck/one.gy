@@ -121,7 +121,7 @@ def _monitor_schema_state():
     return cached
 
 
-def _build_monitor_state():
+def _build_monitor_state(record_at=None):
     now = datetime.now(timezone.utc)
     state = {'at': int(now.timestamp())}
     all_nodes = StorageNode.query.order_by(StorageNode.id).all()
@@ -161,7 +161,10 @@ def _build_monitor_state():
 
     # Fresh, not the storage manager's 5-minute cache: this state is itself
     # cached for MONITOR_STATE_TTL_SECONDS and the admin page polls it live.
-    snap = storage._single_copy_snapshot(force=True)
+    snap = (storage._compute_single_copy_snapshot(record_at=record_at) if record_at is not None
+            else storage._single_copy_snapshot(force=True))
+    if snap.get('status_unavailable'):
+        raise RuntimeError('Replica counts unavailable')
     state['multi_node'] = bool(snap.get('multi_node'))
     state['payloads'] = {'file': File.query.count(), 'note': Note.query.count()}
     state['single_copy'] = {k: int(snap.get(f'single_copy_{k}s', 0) or 0) for k in _MONITOR_KINDS}
@@ -187,7 +190,8 @@ def _build_monitor_state():
                          'interval': int(get_numeric_setting('health_check_interval') or 0)},
         'integrity_scrub': {'last': int(_load_job_timestamp('last_integrity_scrub_at')),
                             'interval': int(get_numeric_setting('integrity_scrub_interval') or 0)},
-        'cleanup': {'last': int(_load_job_timestamp('last_cleanup_at')), 'interval': 300},
+        'cleanup': {'last': int(_load_job_timestamp('last_cleanup_at')), 'interval': 300,
+                    'failed': int(_load_job_timestamp('last_cleanup_failure_at'))},
     }
     state['backups'] = _collect_backup_state()
     schema = _monitor_schema_state()
@@ -206,7 +210,7 @@ def _build_monitor_state():
     return state
 
 
-def _monitor_state(max_age=MONITOR_STATE_TTL_SECONDS):
+def _monitor_state(max_age=MONITOR_STATE_TTL_SECONDS, record_at=None):
     """Cached state; one rebuild at a time per worker. While it runs, other
     callers get the previous state at once; only a caller with nothing cached,
     or one that asks for a fresh state (max_age=0), waits."""
@@ -219,7 +223,7 @@ def _monitor_state(max_age=MONITOR_STATE_TTL_SECONDS):
     elif not _monitor_cache_lock.acquire(timeout=MONITOR_STATE_LOCK_TIMEOUT):
         # AUDIT FIX E9: a rebuild wedged in the DB must not pin every caller;
         # past the timeout serve the cached state, or raise into the caller's 503.
-        if _monitor_cache['state'] is None:
+        if _monitor_cache['state'] is None or record_at is not None:
             raise RuntimeError('MONITORING STATE REBUILD TIMED OUT')
         print('[METRICS] Monitoring state rebuild lock timed out; serving the cached state')
         return _monitor_cache['state']
@@ -227,7 +231,7 @@ def _monitor_state(max_age=MONITOR_STATE_TTL_SECONDS):
         cached = _monitor_cache['state']
         if cached is not None and time.monotonic() - _monitor_cache['at'] < max_age:
             return cached
-        state = _build_monitor_state()
+        state = _build_monitor_state(record_at=record_at)
         _monitor_cache['state'] = state
         _monitor_cache['at'] = time.monotonic()
         return state
@@ -293,6 +297,8 @@ def _monitor_issues(state):
         if j['interval'] > 0 and (not j['last'] or now - j['last'] > 3 * j['interval'] + 120):
             add('warning', 'job_overdue', f'{label} has not run for {(now - j["last"]) // 60 if j["last"] else "?"} min', job)
     cleanup = state['jobs'].get('cleanup')
+    if cleanup and cleanup.get('failed', 0) > cleanup['last']:
+        add('warning', 'cleanup_failed', 'One or more cleanup tasks failed; see the cleanup log')
     if cleanup is not None and now - cleanup['last'] > MONITOR_CLEANUP_OVERDUE_SECONDS:
         add('warning', 'job_overdue', 'Cleanup has not completed a cycle for '
             f'{(now - cleanup["last"]) // 60 if cleanup["last"] else "?"} min', 'cleanup')
@@ -462,7 +468,7 @@ def prometheus_metrics():
 def _add_monitor_snapshot_rows(snapshot, now):
     """Fill the monitoring columns of a SystemMetricSnapshot being captured and
     add one StorageNodeMetricSnapshot per enabled node (same transaction)."""
-    state = _monitor_state(max_age=0)
+    state = _monitor_state(max_age=0, record_at=now)
     snapshot.single_copy_files = state['single_copy']['file']
     snapshot.single_copy_notes = state['single_copy']['note']
     snapshot.single_copy_thumbnails = state['single_copy']['thumbnail']

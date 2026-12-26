@@ -25,6 +25,8 @@
   let _syncTicker = null            // Worker timer for hidden pages (null: not tried, false: unavailable)
   let _syncLeaseAt = 0              // when this tab last renewed the device id lease
   let _syncClaimInFlight = false
+  let _syncStartingSeq = null       // remote start waiting for audio.play(), not yet an active session
+  let _syncTransferEpoch = null     // first push after a successful handoff must still own the request
   let _syncLastPushSig = null       // state signature, time and position of the last accepted push
   let _syncLastPushAt = 0
   let _syncLastPushSentAt = 0       // when the last push went out (heartbeats count from it)
@@ -162,6 +164,7 @@
   try { if (typeof BroadcastChannel === 'function') _syncChannel = new BroadcastChannel('onegy-music-sync') } catch (e) {}
   if (_syncChannel) _syncChannel.onmessage = function(e) {
     var m = e.data
+    if (_syncStartingSeq === mp._loadSeq) return
     if (_syncRunning && m && typeof m === 'object' && m.poll && typeof m.poll === 'object') {
       _syncFollowLeader(m)
       return
@@ -579,7 +582,7 @@
   }
 
   function _syncPoll() {
-    if (!mp._syncLoggedIn || !mp._syncEnabled || !mp._syncDeviceId) return
+    if (!mp._syncLoggedIn || !mp._syncEnabled || !mp._syncDeviceId || _syncStartingSeq === mp._loadSeq) return
 
     _syncRenewLease()
     _syncRenewTab()
@@ -661,16 +664,14 @@
     }
 
     // Check if we were requested to transfer to ourselves
-    if (data.transfer_to === mp._syncDeviceId) {
-      if (_syncPushing()) _syncClearTransfer()  // already playing here
-      else _syncAcceptTransfer(data)
+    if (data.transfer_to === mp._syncDeviceId && !_syncPushing()) {
+      _syncAcceptTransfer(data)
       return
     }
 
     if (_syncPushing()) {
-      if (data.transfer_to) _syncYieldToDevice(data.transfer_to)
-      // Another device claimed the session: the push response hands this one over
-      else if (data.active && data.active_device_id && data.active_device_id !== mp._syncDeviceId) _syncPushState(_syncBuildState())
+      // Keep playing until the target has actually claimed the session.
+      if (data.active && data.active_device_id && data.active_device_id !== mp._syncDeviceId) _syncPushState(_syncBuildState())
       mp._syncUpdateDevicesButton()
       return
     }
@@ -737,6 +738,7 @@
       .map(function(i) { return i - start })
     var statePayload = {
       currentIndex: mp.currentIndex - start,
+      listenContext: mp._listenContext || 'queue',
       currentTime: audio.currentTime || 0,
       duration: (!isNaN(audio.duration) && isFinite(audio.duration)) ? audio.duration : 0,
       isPlaying: _syncPlaying(),
@@ -746,7 +748,7 @@
       shufflePos: windowOrder.indexOf(mp.currentIndex - start),
       suggestedStartIndex: mp._suggestedStartIndex < 0 ? -1 : Math.min(queue.length, Math.max(0, mp._suggestedStartIndex - start)),
     }
-    var sig = [queueJson, statePayload.currentIndex, statePayload.isPlaying, statePayload.shuffleMode,
+    var sig = [queueJson, statePayload.listenContext, statePayload.currentIndex, statePayload.isPlaying, statePayload.shuffleMode,
       statePayload.repeatMode, statePayload.shufflePos, statePayload.suggestedStartIndex, Math.round(statePayload.duration)].join('|')
     return { queue: queue, queueJson: queueJson, state: statePayload, sig: sig }
   }
@@ -775,6 +777,7 @@
     }
     if (mp._syncForceActive) {
       pushBody.force_active = true
+      if (_syncTransferEpoch === mp._syncEpoch) pushBody.accept_transfer = true
       mp._syncForceActive = false
     }
     var sendsQueue = !!pushBody.force_active || !_syncQueueKey || queueJson !== _syncPushedQueueJson
@@ -804,7 +807,10 @@
         _syncPushedQueueJson = queueJson
         _syncQueueKey = data.queue_key
       }
-      if (data.is_active) _syncBroadcast(statePayload, queue)
+      if (data.is_active) {
+        _syncBroadcast(statePayload, queue)
+        if (pushBody.accept_transfer) _syncKickSiblings()
+      }
 
       // Update devices list from POST response
       if (data.devices) {
@@ -840,22 +846,49 @@
         return
       }
 
-      // Handle transfer request
-      if (data.transfer_to === mp._syncDeviceId) _syncClearTransfer()  // already playing here
-      else if (data.transfer_to) _syncYieldToDevice(data.transfer_to)
-
       // Handle pending remote command
       if (data.pending_command) {
         _syncExecuteCommand(data.pending_command)
       }
     }).catch(function(err) {
       _syncPushPending = false
-      if (pushBody.force_active) mp._syncForceActive = true  // the claim never reached the server
+      if (pushBody.force_active && epoch === mp._syncEpoch) mp._syncForceActive = true  // retry the claim
       _syncOnError(err)
     })
   }
 
-  function _syncExecuteCommand(cmd) {
+  // The play event fires before playback is guaranteed. Do not let a poll,
+  // a sibling broadcast or that event publish a blocked/superseded start.
+  async function _syncAwaitPlayback(playback, transfer) {
+    var seq = _syncStartingSeq = mp._loadSeq
+    var epoch = ++mp._syncEpoch
+    var timer
+    var outcome
+    try {
+      outcome = await Promise.race([playback, new Promise(function(resolve) {
+        timer = setTimeout(function() { resolve('execution_failed') }, 20000)
+      })])
+    } catch (err) {
+      outcome = 'execution_failed'
+    } finally {
+      clearTimeout(timer)
+      if (_syncStartingSeq === seq) _syncStartingSeq = null
+    }
+    if (seq !== mp._loadSeq || epoch !== mp._syncEpoch) return 'interrupted'
+    if (outcome !== 'playing') {
+      mp._loadSeq++  // invalidate delayed error-skips from the failed load
+      audio.pause()
+      mp.isPlaying = false
+      mp._updatePlayButton()
+      return outcome
+    }
+    mp._syncIsActive = true
+    mp._syncForceActive = true
+    _syncTransferEpoch = transfer ? epoch : null
+    return outcome
+  }
+
+  async function _syncExecuteCommand(cmd) {
     if (!cmd || !cmd.action || !cmd.command_id) return
     mp._listenInput()
     // Transport commands need a local session; play_tracks starts one
@@ -866,8 +899,15 @@
         if (!tracks || !Number.isInteger(cmd.index) || cmd.index < 0 || cmd.index >= tracks.length) {
           _syncSetCommandResult(cmd, { error: 'INVALID TRACKS', error_code: 'invalid_command' })
         } else {
-          mp._playLibraryTracks(tracks, cmd.index, 'remote')
-          _syncSetCommandResult(cmd, { ok: true })
+          var playback = mp._playLibraryTracks(tracks, cmd.index, 'remote', cmd.listenContext)
+          var outcome = await _syncAwaitPlayback(playback, false)
+          if (outcome === 'playing') _syncSetCommandResult(cmd, { ok: true })
+          else if (outcome === 'autoplay_blocked') {
+            _syncSetCommandResult(cmd, {
+              error: 'PLAYBACK BLOCKED ON REMOTE DEVICE - TAP PLAY ON THAT DEVICE FIRST',
+              error_code: 'autoplay_blocked'
+            })
+          } else _syncSetCommandResult(cmd, { error: 'REMOTE PLAYBACK FAILED', error_code: 'execution_failed' })
         }
         return
       }
@@ -970,17 +1010,14 @@
       method: 'POST',
       credentials: 'same-origin',
       headers: _jsonHeaders(),
-      body: JSON.stringify({ target_device_id: '' }),
+      body: JSON.stringify({ target_device_id: '', device_id: mp._syncDeviceId }),
     }).catch(function() {})
   }
 
-  function _syncAcceptTransfer(data) {
+  async function _syncAcceptTransfer(data) {
     var state = data.state
     var remoteTracks = _syncTracksFromState(state)
-    // Clear transfer flag on server (also when there is nothing to take over)
-    _syncClearTransfer()
     if (!remoteTracks) return
-    mp._syncEpoch++
     mp._syncRemoteTarget = null
 
     // Exit phantom mode and clean up interpolation
@@ -999,7 +1036,7 @@
 
     // Load the remote playlist and start playing
     mp._context = 'music-library'
-    mp._listenContext = 'queue'
+    mp._listenContext = typeof state.listenContext === 'string' ? state.listenContext.slice(0, 100) : 'queue'
     mp._listenInput()
     mp.playlist = remoteTracks
     mp._suggestedStartIndex = Number.isInteger(state.suggestedStartIndex) ? state.suggestedStartIndex : -1
@@ -1021,9 +1058,7 @@
     if (!Number.isInteger(idx) || idx < 0 || idx >= mp.playlist.length) idx = 0
     var seekTo = _syncNum(state.currentTime)
 
-    mp._syncIsActive = true  // This device is now the active one
-    mp._syncForceActive = true  // Force claim — explicit transfer
-    mp._loadTrack(idx, 'remote')
+    var playback = mp._loadTrack(idx, 'remote')
     var transferSeq = mp._loadSeq
 
     // Seek to the remote position after the track loads (unless another
@@ -1038,24 +1073,16 @@
     }
     audio.addEventListener('canplay', onCanPlay)
 
+    var outcome = await _syncAwaitPlayback(playback, true)
+    audio.removeEventListener('canplay', onCanPlay)
+    if (outcome !== 'playing') {
+      _syncClearTransfer()
+      _syncTransferFailed(new Error('Playback could not start on this device'))
+      return
+    }
     if (mp.devicesBtn) mp.devicesBtn.style.display = ''
     mp._syncUpdateDevicesButton()
-    // Immediately push state so the old active device sees us as active
-    setTimeout(_syncKick, 300)
-    console.log('[MUSIC PLAYER] Accepted playback transfer from remote device')
-  }
-
-  function _syncYieldToDevice(targetDeviceId) {
-    // Another device is taking over
-    mp._listenEnd('handoff')
-    mp._syncIsActive = false
-    mp._syncForceActive = false
-    _syncStopKeepAlive()
-    mp._wasPlayingBeforeBackground = false
-    audio.pause()
-    console.log('[MUSIC PLAYER] Yielding playback to device:', targetDeviceId)
-    // Immediately poll to enter phantom mode instead of waiting for next 3s cycle
-    setTimeout(function() { _syncPoll() }, 200)
+    _syncKick()  // this push acknowledges the transfer atomically
   }
 
   function _syncHandleCommandResult(result) {
@@ -1125,7 +1152,7 @@
 
   // Play a queue on the device this page controls: the one it mirrors, or the
   // one picked in the devices panel. Returns false when there is none.
-  function _syncPlayOnRemote(tracks, startIndex) {
+  function _syncPlayOnRemote(tracks, startIndex, context) {
     if (!mp._syncLoggedIn || !mp._syncEnabled || !tracks.length) return false
     var target = mp._syncPhantomMode ? null : (mp._syncRemoteTarget && mp._syncRemoteTarget.id)
     if (!mp._syncPhantomMode && !target) return false
@@ -1138,7 +1165,7 @@
         albumId: t.albumId || null, suggested: !!t.suggested,
       }
     })
-    _syncSendCommand('play_tracks', { tracks: sent, index: index - from }, target)
+    _syncSendCommand('play_tracks', { tracks: sent, index: index - from, listenContext: context || 'queue' }, target)
     if (mp._syncPhantomMode) {
       mp._syncPhantomUpdateTrack(tracks[index])
     } else {
@@ -1182,6 +1209,7 @@
     }).then(_syncTransferOk).then(function() {
       console.log('[MUSIC PLAYER] Requested playback transfer to this device')
       _syncKickSiblings()
+      _syncKick()
     }).catch(_syncTransferFailed)
   }
 
@@ -1196,8 +1224,7 @@
     }).then(_syncTransferOk).then(function() {
       console.log('[MUSIC PLAYER] Pushed playback to device:', targetDeviceId)
       _syncKickSiblings()
-      // Yield immediately — don't wait for next poll cycle
-      _syncYieldToDevice(targetDeviceId)
+      _syncKick()
     }).catch(_syncTransferFailed)
   }
 
@@ -1216,7 +1243,7 @@
 
   // Hook into the audio play event to mark this device as active
   audio.addEventListener('play', function() {
-    if (mp._syncPhantomMode) return  // silent keepalive — do not claim active
+    if (mp._syncPhantomMode || _syncStartingSeq === mp._loadSeq) return  // not yet a confirmed local play
     if (mp._context === 'music-library' && mp._syncLoggedIn && mp._syncEnabled && !mp._syncPhantomMode) {
       if (!mp._syncIsActive) {
         // Local playback claims the session: drop in-flight responses and

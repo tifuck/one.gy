@@ -34,7 +34,7 @@
       suggested: false,
     }))
     // Controlling another device (mirroring it or picked in Devices): it plays there
-    if (mp._syncPlayOnRemote(list, startIndex || 0)) return
+    if (mp._syncPlayOnRemote(list, startIndex || 0, opts && opts.context)) return
     _playLibraryTracks(list, startIndex, 'pick', opts && opts.context)
   }
 
@@ -64,13 +64,14 @@
       _anchorShuffleAt(startIndex || 0)
     }
     mp._showPlayer()
-    mp._loadTrack(startIndex || 0, reason)
+    var playback = mp._loadTrack(startIndex || 0, reason)
     mp._renderPlaylist()
 
     // Update album art in player
     mp._updatePlayerArt(mp.playlist[startIndex || 0])
 
-    // Mark this device as actively playing for sync (force claim — explicit user action)
+    // A remote command must wait for audio.play() before claiming the session.
+    if (reason === 'remote') return playback
     if (mp._syncLoggedIn && mp._syncEnabled) {
       mp._syncEpoch++
       mp._syncIsActive = true

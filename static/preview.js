@@ -322,25 +322,25 @@
   // saving a UTF-16 file never silently converts it to UTF-8.
   function decodeTextBytes (bytes) {
     var u8 = new Uint8Array(bytes)
-    if (u8.length >= 2 && u8[0] === 0xFF && u8[1] === 0xFE) return { text: new TextDecoder('utf-16le').decode(u8.subarray(2)), enc: 'utf-16le', bom: true }
-    if (u8.length >= 2 && u8[0] === 0xFE && u8[1] === 0xFF) return { text: new TextDecoder('utf-16be').decode(u8.subarray(2)), enc: 'utf-16be', bom: true }
-    if (u8.length >= 3 && u8[0] === 0xEF && u8[1] === 0xBB && u8[2] === 0xBF) return decodeUtf8(u8, true)
+    if (u8.length >= 2 && u8[0] === 0xFF && u8[1] === 0xFE) return decodeText(u8, 'utf-16le', true)
+    if (u8.length >= 2 && u8[0] === 0xFE && u8[1] === 0xFF) return decodeText(u8, 'utf-16be', true)
+    if (u8.length >= 3 && u8[0] === 0xEF && u8[1] === 0xBB && u8[2] === 0xBF) return decodeText(u8, 'utf-8', true)
     // BOM-less UTF-16 heuristic: real text never contains NUL bytes, so a high
     // share of NULs on one side of every byte pair means UTF-16.
     if (u8.length >= 4) {
       var n = Math.min(u8.length - (u8.length % 2), 1024), even = 0, odd = 0
       for (var i = 0; i + 1 < n; i += 2) { if (u8[i] === 0) even++; if (u8[i + 1] === 0) odd++ }
       var pairs = n / 2
-      if (pairs > 0 && odd / pairs > 0.7 && even / pairs < 0.1) return { text: new TextDecoder('utf-16le').decode(u8), enc: 'utf-16le', bom: false }
-      if (pairs > 0 && even / pairs > 0.7 && odd / pairs < 0.1) return { text: new TextDecoder('utf-16be').decode(u8), enc: 'utf-16be', bom: false }
+      if (pairs > 0 && odd / pairs > 0.7 && even / pairs < 0.1) return decodeText(u8, 'utf-16le', false)
+      if (pairs > 0 && even / pairs > 0.7 && odd / pairs < 0.1) return decodeText(u8, 'utf-16be', false)
     }
-    return decodeUtf8(u8, false)
+    return decodeText(u8, 'utf-8', false)
   }
-  // Invalid UTF-8 still displays, but `lossy` keeps it out of the editor: a
+  // Invalid text still displays, but `lossy` keeps it out of the editor: a
   // save would write U+FFFD over the original bytes.
-  function decodeUtf8 (u8, bom) {
-    try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(u8), enc: 'utf-8', bom: bom } } catch (e) {}
-    return { text: new TextDecoder('utf-8').decode(u8), enc: 'utf-8', bom: bom, lossy: true }
+  function decodeText (u8, enc, bom) {
+    try { return { text: new TextDecoder(enc, { fatal: true }).decode(u8), enc: enc, bom: bom } } catch (e) {}
+    return { text: new TextDecoder(enc).decode(u8), enc: enc, bom: bom, lossy: true }
   }
   // Unlisted or extension-less files (Makefile, README, .gitignore, ...) still
   // open in the editor when their bytes are text: UTF-16 with a BOM, or
@@ -507,7 +507,7 @@
           var ro = document.createElement('div'); ro.className = 'preview-ro'
           var pre = document.createElement('pre'); pre.className = 'preview-text'; pre.textContent = tooBig ? text.slice(0, 50000) : text
           var foot = document.createElement('div'); foot.className = 'preview-ed-foot'
-          foot.innerHTML = '<span class="preview-ed-status preview-ro-note">' + (tooBig ? 'Too large to edit. Showing the first 50,000 characters, read-only.' : 'Not valid UTF-8 text. Shown read-only, as saving would corrupt it.') + '</span>'
+          foot.innerHTML = '<span class="preview-ed-status preview-ro-note">' + (tooBig ? 'Too large to edit. Showing the first 50,000 characters, read-only.' : 'Invalid text encoding. Shown read-only, as saving would corrupt it.') + '</span>'
           ro.appendChild(pre); ro.appendChild(foot); body.appendChild(ro)
           highlightInto(pre, pre.textContent, ext, generation)
         } else {
@@ -857,20 +857,21 @@
   // no success key, so the HTTP status is the only trustworthy signal. An
   // unparseable body is treated as a failure too — better a false "save failed"
   // (the text is still in the textarea, still guarded) than a false "Saved".
-  async function saveResult (r) {
+  async function saveResult (r, version) {
     var out = null
     try { out = await r.json() } catch (e) {}
     if (!r.ok) return { success: false, error: (out && out.error) || ('SAVE FAILED (HTTP ' + r.status + ')') }
-    if (!out || out.success !== true) return { success: false, error: (out && out.error) || 'SAVE FAILED: UNEXPECTED SERVER RESPONSE' }
+    if (!out || out.success !== true || out.content_version !== Number(version) + 1) return { success: false, error: (out && out.error) || 'SAVE FAILED: UNEXPECTED SERVER RESPONSE' }
     return out
   }
 
   async function savePlain (item, content, encInfo) {
     var r = await fetch('/file/' + item.id + '/save-content', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrf(), 'X-Expected-Content-Version': encInfo.contentVersion }, body: encodeTextBytes(content, encInfo) })
-    return saveResult(r)
+    return saveResult(r, encInfo.contentVersion)
   }
 
   async function saveE2E (item, content, ext, encInfo) {
+    var name = item.name, nameNonce = item.name_nonce || ''
     if (!haveKeys()) return { success: false, error: 'E2E KEYS NOT AVAILABLE' }
     var masterKey = await OneGyCrypto.getMasterKeyFromSession()
 
@@ -898,6 +899,7 @@
       if (!fileLinkKey) return { success: false, error: 'COULD NOT DERIVE THE SHARE-LINK KEY. NOT SAVING' }
     }
     if (needFolderLink) {
+      if (!md.ancestor_share_token) return { success: false, error: 'COULD NOT DERIVE THE FOLDER SHARE-LINK KEY. NOT SAVING' }
       try {
         var gls = await OneGyCrypto.deriveLinkSecret(masterKey, 'folder', md.ancestor_share_token)
         folderLinkKey = gls && gls.linkKey
@@ -908,7 +910,6 @@
     // Recover the real filename. `encrypted_<id>.<ext>` is the server-side
     // PLACEHOLDER, never the real name — persisting it as the new encrypted_name
     // would destroy the only copy of the real one.
-    var name = item.name
     if (!name || String(name).slice(0, 9) === 'encrypted') {
       name = null
       try {
@@ -918,6 +919,7 @@
           if (ki && ki.encrypted_name && ki.encrypted_file_key) {
             var oldKey = await OneGyCrypto.unwrapFileKeyWithMasterKey(ki.encrypted_file_key, ki.file_key_nonce, masterKey)
             name = await OneGyCrypto.decryptFileName(ki.encrypted_name, ki.name_nonce, oldKey)
+            nameNonce = ki.name_nonce
           } else if (ki && !ki.encrypted_name) {
             // This file has no encrypted filename server-side, so item.name is
             // the real (plaintext) name even though it looks like a placeholder.
@@ -940,6 +942,7 @@
 
     // Re-encrypt the filename with the new key (the file key changed on save).
     var nameRes = await OneGyCrypto.encryptFileName(name, newKey)
+    fd.append('expected_name_nonce', nameNonce)
     fd.append('encrypted_name', nameRes.encryptedName)
     fd.append('name_nonce', nameRes.nameNonce)
 
@@ -953,6 +956,7 @@
     if (folderLinkKey) {
       try {
         var fw = await OneGyCrypto.wrapFileKeyForLink(newKey, folderLinkKey)
+        fd.append('folder_link_share_token', md.ancestor_share_token)
         fd.append('folder_link_encrypted_file_key', fw.encryptedFileKey)
         fd.append('folder_link_file_key_nonce', fw.nonce)
       } catch (e) { return { success: false, error: 'COULD NOT RE-WRAP THE FOLDER SHARE-LINK KEY. NOT SAVING' } }
@@ -975,11 +979,15 @@
     } catch (e) {}
 
     var r = await fetch('/file/' + item.id + '/save-content', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest', 'X-CSRFToken': csrf(), 'X-Expected-Content-Version': encInfo.contentVersion }, body: fd })
-    var out = await saveResult(r)
+    var out = await saveResult(r, encInfo.contentVersion)
     // Rotate the in-memory key ONLY once the server confirms it stored the new
     // ciphertext — otherwise every later preview/download/thumbnail decrypt in
     // this session would use a key nothing was ever encrypted with.
-    if (out.success === true) { item.encrypted_file_key = up.encryptedFileKey; item.file_key_nonce = up.fileKeyNonce; item._fileKey = newKey }
+    if (out.success === true) {
+      item.name = name; item._dec = true
+      item.encrypted_name = nameRes.encryptedName; item.name_nonce = nameRes.nameNonce
+      item.encrypted_file_key = up.encryptedFileKey; item.file_key_nonce = up.fileKeyNonce; item._fileKey = newKey
+    }
     return out
   }
 

@@ -92,6 +92,27 @@ const uploadUsage = `Usage: onegy upload [--guest | --account] [--to /Folder] <f
 // errStopped: the user interrupted the upload; it can be continued.
 var errStopped = errors.New("stopped; run the same command again to continue where it left off")
 
+// On Unix the kernel follows a directory symlink before stepping through ..;
+// filepath.Abs alone would erase both. Keep the final component's own name.
+func uploadPath(arg string) (string, error) {
+	dir, name := filepath.Split(arg)
+	if os.PathSeparator == '/' && slices.Contains(strings.Split(dir, "/"), "..") {
+		if !filepath.IsAbs(dir) {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return "", err
+			}
+			dir = cwd + "/" + dir // Join would clean before resolving symlinks
+		}
+		parent, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(parent, name), nil
+	}
+	return filepath.Abs(arg)
+}
+
 func cmdUpload(args []string, insecure bool) error {
 	a, err := parseArgs(args, []string{"to"}, []string{"guest", "account", "discard"})
 	if err != nil {
@@ -185,7 +206,10 @@ type discardFail struct {
 
 // ─── Guest upload ───────────────────────────────────────────────────────────
 
-const guestSlot = "guest"
+const (
+	guestSlot     = "guest"
+	guestShotSlot = "guest-shot"
+)
 
 // guestUploader makes temporary public links without any account.
 type guestUploader struct {
@@ -237,7 +261,7 @@ func (u *guestUploader) upload(ctx context.Context, args []string) error {
 	}()
 	// Every file is checked before the first one is sent.
 	for i, arg := range args {
-		p, err := filepath.Abs(arg)
+		p, err := uploadPath(arg)
 		if err != nil {
 			return err
 		}
@@ -291,7 +315,9 @@ func (u *guestUploader) upload(ctx context.Context, args []string) error {
 		if len(files) > 1 {
 			fmt.Fprintf(os.Stderr, "%s\n", sanitizeTerminalText(f.name))
 		}
-		fmt.Printf("SHARE URL (EXPIRES IN 24H):\n%s\n\n", link.url)
+		if _, err := fmt.Printf("SHARE URL (EXPIRES IN 24H):\n%s\n\n", link.url); err != nil {
+			return fmt.Errorf("could not print the share link: %w; run the same command again", err)
+		}
 		if link.expires != "" {
 			fmt.Fprintf(os.Stderr, "Expires: %s\n", sanitizeTerminalText(link.expires))
 		}
@@ -393,11 +419,14 @@ func (u *guestUploader) discard(ctx context.Context, args []string) (res discard
 	if u.stateDir == "" {
 		return res
 	}
+	want := make(map[string]bool)
 	for _, arg := range args {
-		p, err := filepath.Abs(arg)
+		p, err := uploadPath(arg)
 		if err != nil {
+			res.Failed = append(res.Failed, discardFail{arg, err.Error()})
 			continue
 		}
+		want[p] = true
 		there, had, err := u.forget(ctx, p)
 		switch {
 		case err != nil:
@@ -407,6 +436,19 @@ func (u *guestUploader) discard(ctx context.Context, args []string) (res discard
 		case had:
 			res.Discarded++
 		}
+	}
+	// One-shot retries have no remote session. Find every saved version of
+	// the requested paths, even after a file was modified or removed.
+	shots, _ := resumable.Find(u.stateDir, guestShotSlot, func(r *resumable.Record) bool {
+		return r.Owner == baseURL() && want[r.Path]
+	})
+	for _, s := range shots {
+		s.Drop()
+		s.Close()
+		res.Discarded++
+	}
+	if len(shots) > 0 {
+		fmt.Fprintln(os.Stderr, "Forgot local guest upload retries; any completed temporary files still expire after 24 hours.")
 	}
 	return res
 }
@@ -631,13 +673,26 @@ func (u *guestUploader) oneShot(ctx context.Context, f *guestFile, bar *progress
 	// Preserve its passphrase, receipt identity and part bindings across restarts.
 	f.slot = resumable.Memory()
 	if u.stateDir != "" {
-		s, err := resumable.Open(u.stateDir, "guest-shot", baseURL(), f.path,
+		s, err := resumable.Open(u.stateDir, guestShotSlot, baseURL(), f.path,
 			strconv.FormatInt(f.info.Size(), 10), strconv.FormatInt(f.info.ModTime().UnixNano(), 10))
 		if err != nil {
 			return nil, err
 		}
 		f.slot = s
 	}
+	if r := f.slot.Rec; r != nil && !r.Fits(baseURL(), f.path, f.info.Size(), f.info.ModTime().UnixNano()) {
+		f.slot.Drop()
+	}
+	link, err := u.tryOneShot(ctx, f, bar)
+	if errors.Is(err, resumable.ErrRestart) {
+		// Same size and mtime, different bytes: restart with fresh keys and ID.
+		f.slot.Drop()
+		return u.tryOneShot(ctx, f, bar)
+	}
+	return link, err
+}
+
+func (u *guestUploader) tryOneShot(ctx context.Context, f *guestFile, bar *progress) (*guestLink, error) {
 	key, err := guestRecord(f)
 	if err != nil {
 		return nil, err

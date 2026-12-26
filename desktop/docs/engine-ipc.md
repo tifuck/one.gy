@@ -107,6 +107,9 @@ application error. Clients branch on `data.code`, not on the number.
  "error": null, "started_at": "…", "finished_at": null, "manual": false}
 ```
 `state`: `queued` | `active` | `paused` | `done` | `failed` | `cancelled`.
+An individually paused queued transfer reports `paused` until resumed; it
+then queues for a slot. A completed manual download's `path` is the actual
+local filename, including any collision suffix.
 `cancelled` also covers sync transfers dropped because the plan changed or the
 sync was paused (they are re-planned); `error` is set only for `failed`.
 `phase` (while `active`, else `""`): `preparing` (the local file is read,
@@ -163,7 +166,8 @@ integration".
 
 `proxy.mode`: `system` | `none` | `manual` (`url` = `http://`, `https://` or
 `socks5://host:port`). `settings.set` takes a JSON merge patch (nested objects
-merge); unknown keys are rejected.
+merge); unknown keys are rejected. Concurrent patches apply serially to the
+latest settings. Send only the fields that changed.
 
 ## Methods
 
@@ -190,7 +194,7 @@ merge); unknown keys are rejected.
 | `remote.list` | `{"folder_id": null}` | `{"folder": node|null, "folders": [...], "files": [...]}`, names decrypted, + `size_plain` |
 | `remote.createFolder` | `{"parent_id", "name", "e2ee": true}` | folder node |
 | `syncs.list` | — | `[Sync]` |
-| `syncs.validate` | `{"local_path", "remote_folder_id"?, "type", "initial"?}`; `remote_folder_id` omitted (not `null`, which is the drive root) = local checks only, no `remote` in the result | `{"ok", "errors": [{"code","message"}], "warnings": [...], "fs": {"kind","case_sensitive","free_bytes"}, "local": {"files","bytes"}, "remote": {"files","bytes"}}` |
+| `syncs.validate` | `{"local_path", "remote_folder_id"?, "type", "initial"?, "include_ignore_rules"?}`; `remote_folder_id` omitted (not `null`, which is the drive root) = local checks only, no `remote` in the result | `{"ok", "errors": [{"code","message"}], "warnings": [...], "fs": {"kind","case_sensitive","free_bytes"}, "local": {"files","bytes"}, "remote": {"files","bytes"}, "ignore_rules"?}` |
 | `syncs.preview` | `{"config": Sync-without-id, "initial": "merge"|"local_source"|"remote_source"}`; `config.ignore_rules` (optional string) = `.onegyignore` text that applies from the first scan; `syncs.create` writes it to the root | `{"uploads": {"count","bytes"}, "downloads": {"count","bytes"}, "conflicts", "deletions", "items": [{"action","path","size"}] (≤200)}` |
 | `syncs.create` | `{"config", "initial"}`; `config.ignore_rules` as for preview (else the defaults, unless the folder already has a `.onegyignore`) | `Sync` |
 | `syncs.update` | `{"id", "patch"}` | `Sync` |
@@ -229,6 +233,12 @@ Notes:
   material (no wrapped keys, ciphertext names or meta); `name` is decrypted,
   `name_error: true` when it cannot be, files add `size_plain`. `folder_id: 0`
   means the drive root.
+- `syncs.validate` with `include_ignore_rules: true` returns `ignore_rules` on
+  success: the existing root `.onegyignore` (even if empty), otherwise the
+  engine defaults. Omit `config.ignore_rules` for preview and creation unless
+  edited. For edits, `config.original_ignore_rules` may accompany the new text;
+  creation rejects a stale original. Setup files are limited to 1 MiB. Failed
+  creation rolls back the marker and rule changes, not later external edits.
 - `syncs.validate` always runs the local checks. Error codes: `invalid_type`,
   `local_invalid`, `local_missing`, `local_not_dir`, `local_not_writable`,
   `system_path`, `state_dir_overlap`, `local_overlap`, `remote_missing`,
@@ -323,7 +333,7 @@ Notifications from the engine: `{"jsonrpc": "2.0", "method": "event", "params": 
 
 | type | data |
 |---|---|
-| `status` | `{"state": "up_to_date|syncing|paused|offline|issues|locked|signed_out", "pending": n, "bps_up", "bps_down", "paused_up", "paused_down"}` (overall, ≤1/s; `paused_*`: that direction is paused by `transfers.pause`, so its queued transfers wait with a `note`) |
+| `status` | `{"state": "up_to_date|syncing|paused|offline|issues|locked|signed_out", "busy", "pending": n, "bps_up", "bps_down", "paused_up", "paused_down"}` (overall, ≤1/s; `busy`: a sync is working or `transfers.list` has active entries, independent of the display state; `paused_*`: that direction is paused by `transfers.pause`, so its queued transfers wait with a `note`) |
 | `sync` | `Sync` (on any change; progress and `detail` ≤1/s) |
 | `transfer` | `Transfer` (throttled ≤4/s per transfer; phase, note and state changes at once) |
 | `issue` | `Issue` (new or resolved; resolved has `"resolved": true`) |

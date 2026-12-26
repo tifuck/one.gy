@@ -42,8 +42,9 @@ class Source:
     pauses the source (Retry-After, else 60 s doubling up to 6 h) and halves
     its rate, down to 1/MAX_SLOW; each hour without errors doubles it back."""
 
-    def __init__(self, name, per_second, jitter=0.0, daily_setting=None):
+    def __init__(self, name, per_second, jitter=0.0, daily_setting=None, budget_key=None):
         self.name = name
+        self.budget_key = budget_key
         self.interval = 1.0 / per_second
         self.jitter = jitter
         self.daily_setting = daily_setting
@@ -104,11 +105,23 @@ class Source:
                     if STOP.is_set() or (delay <= 0 and (priority or not self.priority_waiting)):
                         spacing = self.interval * self.slow * (1 + random.uniform(-self.jitter, self.jitter))
                         self.next_at = max(t, self.next_at) + spacing
-                        self.used += 1
-                        self.dirty = True
-                        return
+                        if cap is None or not self.budget_key:
+                            self.used += 1
+                            self.dirty = True
+                            return
+                        day = self.day
+                        break
                     # Short naps: a stop, a priority caller or a moved next_at is seen quickly.
                     self.turn.wait(min(max(delay, 0.05), 1.0))
+            # Never hold a source lock while waiting for a DB transaction.
+            reserved, used = _reserve_budget(self.budget_key, day, cap)
+            with self.turn:
+                if day == self.day:
+                    self.used = max(self.used, used)
+                    self.dirty = True
+            if not reserved:
+                tomorrow = datetime.combine(day + timedelta(days=1), datetime.min.time(), timezone.utc)
+                raise SourcePaused(self.name, tomorrow.timestamp())
         finally:
             with self.turn:
                 self.priority_waiting -= priority
@@ -177,7 +190,7 @@ class Egress:
         self.key = key
         self.proxy = proxy
         self.label = label
-        self.sources = {name: Source(name, *spec) for name, spec in SOURCE_SPECS.items()}
+        self.sources = {name: Source(name, *spec, budget_key=self.budget_key(name)) for name, spec in SOURCE_SPECS.items()}
         self.session = requests.Session()
         self.session.headers['User-Agent'] = USER_AGENT
         if proxy:
@@ -234,17 +247,15 @@ def egress_refresh():
                 wanted[f'p{row.id}'] = (fernet.decrypt(row.url_enc.encode()).decode(), row.label)
             except Exception:
                 log(f'proxy {row.label}: stored URL cannot be decrypted; skipped')
-    added = []
     with EGRESS_LOCK:
         for key in list(EGRESSES):
             if key not in wanted or EGRESSES[key].proxy != wanted[key][0]:
                 del EGRESSES[key]
         for key, (proxy, label) in wanted.items():
             if key not in EGRESSES:
-                EGRESSES[key] = Egress(key, proxy, label)
-                added.append(EGRESSES[key])
-    for egress in added:
-        load_budgets(egress)
+                egress = Egress(key, proxy, label)
+                load_budgets(egress)
+                EGRESSES[key] = egress
     return len(wanted)
 
 
@@ -272,6 +283,26 @@ def pick(source):
     if best is None:
         raise SourcePaused(source, soonest or t + 60)
     return best
+
+
+def _reserve_budget(key, day, cap):
+    """Commit the slot before network I/O, including the first concurrent use."""
+    with app.app_context():
+        table = MusicSourceBudget.__table__
+        if db.engine.dialect.name == 'sqlite':
+            from sqlalchemy.dialects.sqlite import insert
+            seed = insert(table).values(source=key, day=day).on_conflict_do_nothing()
+        else:
+            from sqlalchemy.dialects.mysql import insert
+            seed = insert(table).values(source=key, day=day).on_duplicate_key_update(used=table.c.used)
+        db.session.execute(seed)
+        budget = MusicSourceBudget.query.filter_by(source=key, day=day)
+        n = budget.filter(MusicSourceBudget.used < cap).update(
+            {MusicSourceBudget.used: MusicSourceBudget.used + 1, MusicSourceBudget.updated_at: now()},
+            synchronize_session=False)
+        used = budget.with_entities(MusicSourceBudget.used).scalar()
+        db.session.commit()
+        return bool(n), used
 
 
 def load_budgets(egress):
@@ -307,6 +338,9 @@ def flush_budgets():
                         state = dict(used=src.used, errors=src.errors, slow=src.slow, last_error=src.last_error,
                                      paused_until=datetime.fromtimestamp(src.paused_until, timezone.utc)
                                      if src.paused_until > time.time() else None)
+                        if src.daily_setting:
+                            # Only _reserve_budget owns the shared slot count.
+                            del state['used']
                         day = src.day
                         src.dirty = False
                         flushed.append(src)

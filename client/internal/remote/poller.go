@@ -40,7 +40,17 @@ type Poller struct {
 }
 
 func NewPoller(tree *Tree) *Poller {
-	return &Poller{tree: tree, nudge: make(chan struct{}, 1), lastActivity: time.Now(), online: true}
+	p := &Poller{tree: tree, nudge: make(chan struct{}, 1), lastActivity: time.Now(), online: true}
+	// Any runner can consume the shared feed before the next poll.
+	tree.onApplied = func() {
+		p.mu.Lock()
+		p.lastActivity = time.Now()
+		p.mu.Unlock()
+		if p.OnApplied != nil {
+			p.OnApplied()
+		}
+	}
+	return p
 }
 
 // Nudge polls now and counts as activity.
@@ -154,16 +164,7 @@ func (p *Poller) poll(ctx context.Context) {
 	}
 	seq, newETag, changedOnServer, err := c.Cursor(ctx, etag)
 	if err == nil && (cur == nil || (changedOnServer && seq != *cur)) {
-		var applied bool
-		applied, err = p.tree.Sync(ctx)
-		if err == nil && applied {
-			p.mu.Lock()
-			p.lastActivity = time.Now()
-			p.mu.Unlock()
-			if p.OnApplied != nil {
-				p.OnApplied()
-			}
-		}
+		_, err = p.tree.Sync(ctx)
 	}
 	if err == nil {
 		p.mu.Lock()

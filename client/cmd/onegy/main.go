@@ -501,7 +501,11 @@ func main() {
 	skipUpdate := false
 	allowLegacyV1 := false
 	filtered := make([]string, 0, len(args))
-	for _, arg := range args {
+	for i, arg := range args {
+		if arg == "--" {
+			filtered = append(filtered, args[i:]...)
+			break
+		}
 		switch arg {
 		case "--insecure", "-k":
 			insecure = true

@@ -774,7 +774,7 @@ def _run_post_schema_data_migrations():
             except Exception as e:
                 print(f'[DB] Failed to load thumbnail-checksum batch at {batch_start}: {e}')
                 continue
-            batch_changed = False
+            batch_changed = 0
             for tf in batch:
                 # Only the thumbnail type that matches the file's mode exists.
                 _is_e2e = bool(tf.is_e2e_encrypted)
@@ -801,13 +801,13 @@ def _run_post_schema_data_migrations():
                               f'local bytes disagree with the replica on node {_disagree.node_id}')
                         continue
                     setattr(tf, _attr, _local_sum)
-                    batch_changed = True
-                    thumb_csum_filled += 1
+                    batch_changed += 1
                 except Exception as e:
                     print(f'[DB] Thumbnail checksum backfill failed for {tf.id}{_ext}: {e}')
             if batch_changed:
                 try:
                     db.session.commit()
+                    thumb_csum_filled += batch_changed
                 except Exception as e:
                     print(f'[DB] Failed to commit thumbnail-checksum batch: {e}')
                     db.session.rollback()
@@ -948,24 +948,24 @@ def _staged_note_metadata_matches(note_id, staged_path, meta_path):
         return False
     if data.get('note_id') and data.get('note_id') != note_id:
         return False
-    note_obj = db.session.get(Note, note_id)
-    if not note_obj:
+    row = _committed_note_row(note_id)
+    if not row or not row.content_checksum:
         return False
+    # Metadata-only edits also advance content_version. An older stage is
+    # still current if both it and its metadata match the committed bytes.
     try:
-        expected_size = note_obj.size if note_obj.size is not None else data.get('size')
-        if expected_size is not None and os.path.getsize(staged_path) != int(expected_size):
+        version = int(data.get('content_version', row.content_version))
+        if version < 1 or version > row.content_version:
+            return False
+        if version < row.content_version and (row.size is None or data.get('size') is None
+                                              or not data.get('content_checksum')):
             return False
     except (TypeError, ValueError):
         return False
-    checksum = note_obj.content_checksum or data.get('content_checksum')
-    if not checksum or storage._sha256_file(staged_path) != checksum:
-        return False
-    checks = (
-        ('size', note_obj.size),
-        ('content_version', note_obj.content_version),
-        ('content_checksum', note_obj.content_checksum),
-    )
-    return all(_staged_meta_matches_value(actual, data.get(key)) for key, actual in checks)
+    return (_staged_meta_matches_value(row.size, data.get('size'))
+            and _staged_meta_matches_value(row.content_checksum, data.get('content_checksum'))
+            and (row.size is None or os.path.getsize(staged_path) == row.size)
+            and storage._sha256_file(staged_path) == row.content_checksum)
 
 
 def _staged_note_marker_has_live_row(note_id, marker_path):
@@ -982,22 +982,25 @@ STARTUP_RECONCILE_MAX_ROWS = 2000
 
 
 def _startup_cursor_resume(query, ts_col, id_col, key, cursor_epoch):
-    """Continue a capped cold pass strictly after the last (timestamp, id) it
+    """Continue a capped pass strictly after the last (timestamp, id) it
     processed; a timestamp alone never steps past >MAX rows sharing one value.
     Falls back to the legacy inclusive timestamp cursor when no position exists."""
     try:
         row = db.session.get(AppSetting, key + '_pos')
         pos = json.loads(row.value)
+        if pos['ts'] is None:
+            return query.filter(db.or_(ts_col.isnot(None), id_col > pos['id']))
         ts = datetime.fromisoformat(pos['ts'])
         return query.filter(db.or_(ts_col > ts, db.and_(ts_col == ts, id_col > pos['id'])))
     except Exception:
         return query.filter(ts_col >= datetime.fromtimestamp(cursor_epoch, tz=timezone.utc))
 
 
-def _persist_startup_cursor(key, last_ts, last_id):
-    # Exact DB value (not a float epoch) so the equality branch above matches.
-    _stage_setting(key, _utc_aware(last_ts).timestamp())
-    _stage_setting(key + '_pos', json.dumps({'ts': last_ts.isoformat(), 'id': last_id}))
+def _persist_startup_cursor(key, last_ts, last_id, started_at):
+    # Retain the first page's cutoff: a row already visited may change between boots.
+    _stage_setting(key + '_start', started_at)
+    _stage_setting(key, max(1, _utc_aware(last_ts).timestamp()) if last_ts else 1)
+    _stage_setting(key + '_pos', json.dumps({'ts': last_ts.isoformat() if last_ts else None, 'id': last_id}))
     db.session.commit()
 # Re-examine a small window below the watermark so a row written in the same
 # second the previous pass finished cannot slip through unreconciled.

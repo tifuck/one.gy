@@ -570,6 +570,15 @@ def _release_trashed_folder_dedupe_tokens(user_id, parent_id, client_token):
 def _create_folder_once(user, parent_id, folder_name, folder_is_e2e,
                         encrypted_fields, client_token):
     """Create or reuse one live sibling while holding its placement scope."""
+    def reuse(winner):
+        if (bool(winner.is_e2e) != folder_is_e2e
+                or bool(winner.encrypted_name) != bool(encrypted_fields)
+                or (encrypted_fields and any(getattr(winner, k) != v for k, v in encrypted_fields.items()))
+                or (not encrypted_fields and _normalize_plaintext_folder_name(winner.name)
+                    != _normalize_plaintext_folder_name(folder_name))):
+            return None, False, 'folder_conflict'
+        return winner, True, None
+
     creation_lock = _acquire_folder_creation_lock(user.id, parent_id)
     lifecycle_lock = None
     try:
@@ -584,7 +593,7 @@ def _create_folder_once(user, parent_id, folder_name, folder_is_e2e,
         winner = _find_live_folder_creation_winner(
             user.id, parent_id, client_token, plaintext_name)
         if winner:
-            return winner, True, None
+            return reuse(winner)
 
         folder = Folder(
             name=folder_name,
@@ -625,7 +634,7 @@ def _create_folder_once(user, parent_id, folder_name, folder_is_e2e,
                     winner = _find_live_folder_creation_winner(user.id, parent_id, client_token, plaintext_name)
             if winner:
                 print(f'[FOLDER] Reused existing folder {winner.id} for dedupe token after DB unique backstop')
-                return winner, True, None
+                return reuse(winner)
             raise
         return folder, False, None
     finally:
@@ -732,6 +741,8 @@ def create_folder():
     except RuntimeError as e:
         print(f'[FOLDER] Folder creation lock unavailable for user {user.id}: {e}')
         return jsonify({'error': 'Folder creation is busy. Please try again.'}), 503
+    if create_error == 'folder_conflict':
+        return jsonify({'error': 'Folder already exists with different metadata.'}), 409
     if create_error == 'parent_not_found':
         return jsonify({'error': 'Parent folder not found'}), 404
     if existing:
@@ -750,7 +761,7 @@ def create_folder():
 _MAX_FOLDER_TREE_NODES = 200000
 _MAX_FOLDER_WALK_STEPS = 10000
 
-def _bfs_folder_ids(start_id, children_map):
+def _bfs_folder_ids(start_id, children_map, require_complete=False):
     """BFS a prebuilt {parent_id: [child_id, ...]} map with cycle + size guards.
     Returns the visited folder ids (start_id first), never repeating an id."""
     ordered = []
@@ -763,6 +774,10 @@ def _bfs_folder_ids(start_id, children_map):
         visited.add(fid)
         ordered.append(fid)
         if len(ordered) > _MAX_FOLDER_TREE_NODES:
+            if require_complete:
+                # A bulk request may have already changed earlier roots.
+                db.session.rollback()
+                abort(make_response(jsonify({'error': 'Folder tree too large. Process smaller subfolders first.'}), 409))
             print(f'[WARNING] Folder subtree walk from {start_id} exceeded {_MAX_FOLDER_TREE_NODES} nodes; truncating walk')
             break
         stack.extend(children_map.get(fid, []))
@@ -934,7 +949,7 @@ def trash_folder_recursive(folder_id, trashed_at=None, user_folders=None):
 
     # BFS to collect all descendant folder IDs (including root).
     # AUDIT FIX D3: cycle/size guarded -- this runs inside the cleanup scheduler.
-    all_folder_ids = _bfs_folder_ids(folder_id, children_map)
+    all_folder_ids = _bfs_folder_ids(folder_id, children_map, require_complete=True)
 
     # Bulk-update files in all affected folders.
     # AUDIT FIX (finding 8): owner-filter the mutation -- a STALE folder_id

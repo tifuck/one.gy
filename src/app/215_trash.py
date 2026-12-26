@@ -332,7 +332,7 @@ def restore_folder_recursive(folder_id, user_folders=None):
         folder_map[fld.id] = fld
 
     # AUDIT FIX D3: cycle/size guarded BFS (was a bare stack.extend loop).
-    all_folder_ids = _bfs_folder_ids(folder_id, children_map)
+    all_folder_ids = _bfs_folder_ids(folder_id, children_map, require_complete=True)
 
     # Bulk-restore files in all affected folders. Membership is decided BEFORE
     # the folders' trashed_at is cleared below: the legacy (NULL marker) branch

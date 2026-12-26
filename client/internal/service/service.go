@@ -52,8 +52,10 @@ type Service struct {
 	senv   *syncer.Env
 	mgr    *syncer.Manager
 
-	keysMu sync.Mutex // one key-tree maintenance at a time
-	pathMu sync.Mutex // one remote_path resolution at a time (folders are created once)
+	settingsMu sync.Mutex // serialize settings patches through persistence and side effects
+	createMu   sync.Mutex // validate roots and install their setup files one sync at a time
+	keysMu     sync.Mutex // one key-tree maintenance at a time
+	pathMu     sync.Mutex // one remote_path resolution at a time (folders are created once)
 
 	mu         sync.Mutex
 	cfg        Settings
@@ -415,7 +417,7 @@ func (s *Service) onAccountChange() {
 }
 
 // overall computes the status event's state.
-func (s *Service) overall(ctx context.Context) string {
+func (s *Service) overall(ctx context.Context, busy bool) string {
 	a := s.acct.Account()
 	if a == nil || !a.SignedIn {
 		return "signed_out"
@@ -440,7 +442,7 @@ func (s *Service) overall(ctx context.Context) string {
 	if paused {
 		return "paused"
 	}
-	if _, busy := s.mgr.Busy(); busy || len(s.pool.List(exec.TActive)) > 0 {
+	if busy {
 		return "syncing"
 	}
 	return "up_to_date"
@@ -448,10 +450,12 @@ func (s *Service) overall(ctx context.Context) string {
 
 // status is the status event's data.
 func (s *Service) status(ctx context.Context) map[string]any {
-	pending, _ := s.mgr.Busy()
+	pending, busy := s.mgr.Busy()
+	busy = busy || len(s.pool.List(exec.TActive)) > 0
 	up, down := s.pool.Rates()
 	pausedUp, pausedDown := s.pool.Paused()
-	return map[string]any{"state": s.overall(ctx), "pending": pending, "bps_up": up, "bps_down": down, "paused_up": pausedUp, "paused_down": pausedDown}
+	return map[string]any{"state": s.overall(ctx, busy), "busy": busy, "pending": pending,
+		"bps_up": up, "bps_down": down, "paused_up": pausedUp, "paused_down": pausedDown}
 }
 
 // publishStatus broadcasts a status event when anything in it changed.

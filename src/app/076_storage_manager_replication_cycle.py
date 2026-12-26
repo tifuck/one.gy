@@ -242,7 +242,13 @@ class _StorageManagerReplicationCycle:
         _cycle_start = _time.monotonic()
         # AUDIT FIX (remote I/O under the state lock): note reconciliation can
         # download a remote copy, so it runs before Phase A takes the lock.
+        self._check_backends_freshness()
         _healed_note_ids = self._reconcile_notes_unlocked()
+        try:
+            self._retry_missing_files_unlocked()
+        except Exception as e:
+            db.session.rollback()
+            print(f'[REPLICATION] Missing file recovery failed: {type(e).__name__}')
         self._state_lock.acquire()
         _lock_held = True
         try:
@@ -379,7 +385,12 @@ class _StorageManagerReplicationCycle:
         db_node_ids = {n.id for n in enabled_nodes}
         cycle_backends, cycle_local_backend, cycle_local_node_id, _cycle_version = self._backend_state_snapshot()
         mem_node_ids = set(cycle_backends.keys())
-        if db_node_ids != mem_node_ids:
+        if (_cycle_version != self._read_backends_version() or any(
+                getattr(cycle_backends.get(n.id), '_node_generation', None) not in (None, self._node_generation(n))
+                for n in enabled_nodes)):
+            self.refresh_backends()
+            cycle_backends, cycle_local_backend, cycle_local_node_id, _cycle_version = self._backend_state_snapshot()
+        elif db_node_ids != mem_node_ids:
             _mismatch = (frozenset(db_node_ids), frozenset(mem_node_ids))
             _last_refresh = getattr(self, '_stale_backend_refresh', None)
             if (_last_refresh is None or _last_refresh[0] != _mismatch
@@ -690,6 +701,73 @@ class _StorageManagerReplicationCycle:
         return _reverse_orphan_check_refused(
             f'{kind} replica', len(to_missing), sum(1 for r in rows if r.status == 'error'))
 
+    def _retry_missing_files_unlocked(self):
+        """Rediscover restored remote sources without downloading or trusting size alone."""
+        now = datetime.now(timezone.utc)
+        backends, local, local_id, epoch = self._backend_state_snapshot()
+        _, preset = self._get_replication_preset()
+        due = db.session.query(
+            FileReplica.id, FileReplica.node_id, FileReplica.file_id, FileReplica.verified_at,
+            StorageNode.config_json, File.content_version, File.disk_size, File.payload_checksum,
+        ).join(StorageNode, StorageNode.id == FileReplica.node_id).join(File, File.id == FileReplica.file_id).filter(
+            self._missing_retry_due(FileReplica, now), StorageNode.node_type != 'local',
+            StorageNode.id.in_(list(backends)), StorageNode.is_enabled == True,
+            StorageNode.status.notin_(('offline', 'error', 'draining')),
+            File.disk_size.isnot(None), File.payload_checksum.isnot(None),
+            ~File.id.in_(db.session.query(FileReplica.file_id).filter(
+                FileReplica.status == 'synced', FileReplica.node_id.in_(list(backends)))),
+            ~db.session.query(PendingRemoteDelete.id).filter(
+                PendingRemoteDelete.category == 'files', db.or_(PendingRemoteDelete.file_id == File.id,
+                                                               PendingRemoteDelete.file_id == File.id + '.enc')).exists(),
+        ).order_by(FileReplica.verified_at, FileReplica.id).limit(min(preset['batch'], 10)).all()
+        db.session.rollback()
+        for target in due:
+            disk_id = f'{target.file_id}.enc'
+            backend = backends[target.node_id]
+            if target.node_id == local_id or self._is_inflight_write('files', disk_id, target.node_id):
+                continue
+            if local and local.exists('files', disk_id):
+                continue  # standard triage can already retry from local disk
+            verified = False
+            try:
+                info = self._remote_stat(backend, 'files', disk_id, want_checksum=True)
+                if info['exists'] and info['size'] == target.disk_size:
+                    digest = info['checksum'] if isinstance(backend, _S3Backend) else self._remote_checksum_hex(
+                        backend, 'files', disk_id)
+                    verified = bool(digest and len(digest) == 64 and digest == target.payload_checksum)
+            except Exception as e:
+                print(f'[REPLICATION] File probe unavailable for {disk_id}: {type(e).__name__}')
+            lock = _acquire_file_rewrite_lock(target.file_id)
+            try:
+                if self._read_backends_version() != epoch or self._backend_state_snapshot()[3] != epoch:
+                    return
+                node = db.session.get(StorageNode, target.node_id, populate_existing=True, with_for_update=True)
+                if (not node or not node.is_enabled or node.status in ('offline', 'error', 'draining')
+                        or node.config_json != target.config_json
+                        or getattr(backend, '_node_generation', None) not in (None, self._node_generation(node))):
+                    continue
+                if PendingRemoteDelete.query.filter(
+                    PendingRemoteDelete.category == 'files',
+                    PendingRemoteDelete.file_id.in_((target.file_id, disk_id)),
+                ).with_for_update().first():
+                    continue
+                row = FileReplica.query.filter_by(
+                    id=target.id, file_id=target.file_id, node_id=target.node_id,
+                    status='missing', verified_at=target.verified_at,
+                ).with_for_update().first()
+                if not row or self._replication_generation('files', target.file_id) != (
+                        target.payload_checksum, target.content_version, target.disk_size):
+                    continue
+                row.verified_at = now
+                if verified:
+                    row.status, row.checksum_verified = 'synced', True
+                    row.checksum, row.size_bytes = target.payload_checksum, target.disk_size
+                    row.error_count, row.last_error = 0, None
+                db.session.commit()
+            finally:
+                db.session.rollback()
+                _release_file_rewrite_lock(lock)
+
     def _triage_error_file_replicas(self, cycle_local_backend, _now, _error_cooldown):
         """Retryable error file replicas (and missing ones past their cooldown) go
         back to pending when a source exists, else to missing.
@@ -743,7 +821,7 @@ class _StorageManagerReplicationCycle:
                     # once in _update_replica_status if the transfer fails.
                     # Cooldown spacing is enforced via verified_at above.
                 elif r.status == 'missing':
-                    r.verified_at = _now
+                    continue  # only the bounded probe starts a new cooldown
                 elif filename in _local_files_set:
                     continue  # condemned local copy, no other source: stays 'error'
                 else:
@@ -1003,6 +1081,16 @@ class _StorageManagerReplicationCycle:
             if not self._try_acquire_inflight_write(category, disk_id, node_id):
                 return (replica_id, category, {'status': 'deferred', 'node_id': node_id})
             try:
+                # The reservation started a fresh transaction. Pin the checked
+                # snapshot through the put, including a same-id config change.
+                state = self._backend_state_snapshot()
+                backend = state[0].get(node_id)
+                node = db.session.get(StorageNode, node_id)
+                if not backend or not node or state[3] != self._read_backends_version():
+                    return replica_id, category, {'status': 'deferred', 'node_id': node_id}
+                generation = self._node_generation(node)
+                if getattr(backend, '_node_generation', generation) != generation:
+                    return replica_id, category, {'status': 'deferred', 'node_id': node_id}
                 # item_id for _replicate_single_item: file_id for files, note_id for notes, disk_id for thumbnails
                 if category in ('files', 'notes'):
                     repl_item_id = item_id
@@ -1011,8 +1099,9 @@ class _StorageManagerReplicationCycle:
                 res = self._replicate_single_item(
                     replica_id, category, repl_item_id, node_id,
                     _source_mode, _primary_id, _verify_checksum, use_threads=_use_threads,
-                    expected_version=expected_version, expected_checksum=expected_checksum,
+                    expected_version=expected_version, expected_checksum=expected_checksum, backend_state=state,
                 )
+                res['backend_generation'] = (state[3], generation)
             finally:
                 self._release_inflight_write(category, disk_id, node_id)
             return (replica_id, category, res)
@@ -1021,8 +1110,17 @@ class _StorageManagerReplicationCycle:
         """Update replica status in the main thread by re-querying from DB.
         Returns True if a target node accepted a write (for online promotion)."""
         model = self._REPLICA_MODELS[category]
+        if 'backend_generation' in res:
+            # Serialize even late results with admin moves until the replica
+            # commit. A stale put cannot vouch for the new destination.
+            db.session.rollback()
+            node = db.session.get(StorageNode, res['node_id'], with_for_update=True)
+            if (not node or not node.is_enabled or node.status == 'draining' or
+                    res['backend_generation'] != (self._read_backends_version(), self._node_generation(node))):
+                res = {'status': 'deferred', 'node_id': res['node_id']}
         replica = db.session.get(model, replica_id)
-        if not replica:
+        if not replica or ('node_id' in res and replica.node_id != res['node_id']):
+            db.session.rollback()
             return False
         if res.get('status') == 'deferred':
             # AUDIT FIX (in-flight write guard): another worker still owns
@@ -1034,7 +1132,7 @@ class _StorageManagerReplicationCycle:
                     model.id == replica_id,
                     model.status == 'syncing',
                 ).update({model.status: 'pending'}, synchronize_session=False)
-                db.session.commit()
+            db.session.commit()
             return False
         if category == 'notes':
             note_result = self._apply_note_replication_result(

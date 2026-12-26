@@ -55,8 +55,8 @@ window.MuCatalog = function (M) {
     return LABEL[st] ? '<span class="mu-cat-state">' + LABEL[st] + (extra || '') + '</span>' : ''
   }
   // The one button of a new item: + (level 'add') or Request
-  function addButton (kind, dz, big) {
-    var label = kind === 'artist' ? 'Add artist' : 'Add to library'
+  function addButton (kind, dz, big, partial) {
+    var label = kind === 'artist' ? 'Add artist' : partial ? 'Add the rest' : 'Add to library'
     if (level === 'add') {
       return big ? '<button type="button" class="mu-cat-btn" data-cat-act="' + kind + '" data-dz="' + dz + '">' + ICON_PLUS + label + '</button>'
         : '<button type="button" class="mu-cat-act" data-cat-act="' + kind + '" data-dz="' + dz + '" aria-label="' + label + '" title="' + label + '">' + ICON_PLUS + '</button>'
@@ -375,7 +375,7 @@ window.MuCatalog = function (M) {
     var adding = page.ids.some(function (id) { return stateOf(id) === 'adding' })
     var progress = adding ? ' · ' + ready + ' of ' + total + ' ready' : ''
     if (page.kind === 'album' && total && ready === total) st = 'ready'
-    if (st === 'new') return addButton(page.kind, page.dz, true)
+    if (st === 'new') return addButton(page.kind, page.dz, true, page.kind === 'album' && ready > 0)
     if (st === 'following') {
       return '<button type="button" class="mu-cat-btn is-on" data-cat-act="unfollow" data-dz="' + page.dz + '" aria-pressed="true" title="Unfollow">Following</button>' +
         (adding ? stateHtml('adding', progress) : '')

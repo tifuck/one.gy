@@ -17,7 +17,7 @@ def retry_delay(attempts):
 REVIVABLE = ('blocked', 'unwanted')
 
 
-def jobs_upsert(rows):
+def jobs_upsert(rows, create_only=False):
     """Queue wanted songs. rows: dicts with dedupe_key, norm_key, artist_dz,
     src_dz (optional), payload, bucket, priority. A finished key keeps its state;
     an open job takes the new score; a job skipped because it was blocked or no
@@ -29,7 +29,7 @@ def jobs_upsert(rows):
         existing = {}
         keys = [r['dedupe_key'] for r in rows]
         for start in range(0, len(keys), 500):
-            for job in MusicJob.query.filter(MusicJob.dedupe_key.in_(keys[start:start + 500])).all():
+            for job in MusicJob.query.filter(MusicJob.dedupe_key.in_(keys[start:start + 500])).with_for_update().all():
                 existing[job.dedupe_key] = job
         created = 0
         t = now()
@@ -43,6 +43,8 @@ def jobs_upsert(rows):
                 db.session.add(job)
                 existing[row['dedupe_key']] = job
                 created += 1
+                continue
+            if create_only:
                 continue
             revive = job.state == 'skipped' and job.error_code in REVIVABLE
             if not revive and job.state not in OPEN_STATES:
@@ -63,7 +65,7 @@ def jobs_upsert(rows):
         return created
 
 
-def jobs_open(artist_ids):
+def jobs_open(artist_ids, with_isrc=False):
     """{norm_key: [(job id, duration s, src_dz)]} of the open jobs of these artists."""
     found = {}
     ids = [int(a) for a in artist_ids]
@@ -73,8 +75,9 @@ def jobs_open(artist_ids):
                                                     MusicJob.payload).filter(
                     MusicJob.artist_dz.in_(ids[start:start + 500]), MusicJob.state.in_(OPEN_STATES)):
                 if job.norm_key:
-                    duration = json.loads(job.payload).get('duration') or 0
-                    found.setdefault(job.norm_key, []).append((job.id, duration, job.src_dz or job.artist_dz))
+                    payload = json.loads(job.payload)
+                    key = (job.norm_key, payload.get('isrc')) if with_isrc else job.norm_key
+                    found.setdefault(key, []).append((job.id, payload.get('duration') or 0, job.src_dz or job.artist_dz))
     return found
 
 
@@ -98,7 +101,7 @@ def jobs_refresh(updates, cfg, weights):
         ids = list(updates)
         for start in range(0, len(ids), 500):
             for job in MusicJob.query.filter(MusicJob.id.in_(ids[start:start + 500]), MusicJob.state.in_(OPEN_STATES),
-                                             MusicJob.bucket > 0):
+                                             MusicJob.bucket > 0).with_for_update():
                 payload = merge_score(json.loads(job.payload), updates[job.id], cfg)
                 job.payload = json.dumps(payload)
                 job.bucket, job.priority = job_score(payload, weights.get(job.src_dz or job.artist_dz, 1.0), cfg, today)
@@ -124,15 +127,28 @@ def jobs_skip(job_ids, code, requests=False):
     return n
 
 
-def jobs_lease(limit=1, requests_only=False):
+_LEASE_PREFIX = secrets.token_hex(12) + ':'
+
+
+class _LeasedId(int):
+    """Numeric job id carrying this acquisition's fence, never a process-wide lookup."""
+    def __new__(cls, value):
+        job_id = super().__new__(cls, value)
+        job_id.owner = _LEASE_PREFIX + secrets.token_hex(16)
+        return job_id
+
+
+def jobs_lease(limit=1, requests_only=False, dedupe_key=None):
     """Lease up to `limit` ready acquire jobs, highest score first; only user
     requests (bucket 0) with requests_only."""
     with app.app_context():
         t = now()
-        query = MusicJob.query.filter(
-            MusicJob.state == 'ready', MusicJob.kind == 'acquire',
-            db.or_(MusicJob.run_after.is_(None), MusicJob.run_after <= t),
-        )
+        query = MusicJob.query.filter_by(state='ready', kind='acquire')
+        if dedupe_key is None:
+            query = query.filter(db.or_(MusicJob.run_after.is_(None), MusicJob.run_after <= t))
+        else:
+            # A manual acquire can retry its own key early, never a live lease.
+            query = query.filter_by(dedupe_key=dedupe_key)
         if requests_only:
             query = query.filter(MusicJob.bucket == 0)
         query = query.order_by(MusicJob.priority.desc(), MusicJob.id.desc()).limit(limit)  # id desc: ix_music_job_lease serves the order
@@ -140,14 +156,22 @@ def jobs_lease(limit=1, requests_only=False):
             query = query.with_for_update(skip_locked=True)
         leased = []
         for job in query.all():
-            job.state = 'leased'
-            job.lease_owner = WORKER_ID
-            job.lease_expires = t + timedelta(seconds=LEASE_SECONDS)
-            job.updated_at = t
-            leased.append({'id': job.id, 'bucket': job.bucket, 'attempts': job.attempts,
+            job_id = _LeasedId(job.id)
+            claimed = MusicJob.query.filter_by(id=job.id, state='ready').update(
+                {MusicJob.state: 'leased', MusicJob.lease_owner: job_id.owner,
+                 MusicJob.lease_expires: t + timedelta(seconds=LEASE_SECONDS), MusicJob.updated_at: t},
+                synchronize_session=False)
+            if not claimed:
+                continue
+            leased.append({'id': job_id, 'bucket': job.bucket, 'attempts': job.attempts,
                            'payload': json.loads(job.payload)})
         db.session.commit()
         return leased
+
+
+def _live_lease(job_id):
+    return MusicJob.query.filter(MusicJob.id == int(job_id), MusicJob.state == 'leased',
+                                 MusicJob.lease_owner == job_id.owner, MusicJob.lease_expires > now())
 
 
 def _job_update(job_id, **fields):
@@ -156,8 +180,7 @@ def _job_update(job_id, **fields):
     values = {getattr(MusicJob, key): value for key, value in fields.items()}
     values.update({MusicJob.lease_owner: None, MusicJob.lease_expires: None, MusicJob.updated_at: now()})
     with app.app_context():
-        n = MusicJob.query.filter(MusicJob.id == job_id, MusicJob.state == 'leased',
-                                  MusicJob.lease_owner == WORKER_ID).update(values, synchronize_session=False)
+        n = _live_lease(job_id).update(values, synchronize_session=False)
         db.session.commit()
     if not n:
         log(f'job {job_id}: lease lost; result dropped ({fields.get("state")} {fields.get("error_code") or ""})')
@@ -167,8 +190,7 @@ def _job_update(job_id, **fields):
 def job_renew(job_id):
     """Extend this worker's lease on a job; False when the lease was lost."""
     with app.app_context():
-        n = MusicJob.query.filter(MusicJob.id == job_id, MusicJob.state == 'leased',
-                                  MusicJob.lease_owner == WORKER_ID).update(
+        n = _live_lease(job_id).update(
             {MusicJob.lease_expires: now() + timedelta(seconds=LEASE_SECONDS)}, synchronize_session=False)
         db.session.commit()
     if not n:
@@ -201,7 +223,7 @@ def job_park(job_id, until_ts, code='rate_limited'):
 def jobs_reap():
     """Return leases that outlived their holder."""
     with app.app_context():
-        n = MusicJob.query.filter(MusicJob.state == 'leased', MusicJob.lease_expires < now()).update(
+        n = MusicJob.query.filter(MusicJob.state == 'leased', MusicJob.lease_expires <= now()).update(
             {MusicJob.state: 'ready', MusicJob.error_code: 'lease_expired',
              MusicJob.lease_owner: None, MusicJob.lease_expires: None}, synchronize_session=False)
         db.session.commit()
@@ -210,7 +232,7 @@ def jobs_reap():
 
 def jobs_release_mine():
     with app.app_context():
-        MusicJob.query.filter(MusicJob.state == 'leased', MusicJob.lease_owner == WORKER_ID).update(
+        MusicJob.query.filter(MusicJob.state == 'leased', MusicJob.lease_owner.startswith(_LEASE_PREFIX)).update(
             {MusicJob.state: 'ready', MusicJob.lease_owner: None, MusicJob.lease_expires: None},
             synchronize_session=False)
         db.session.commit()

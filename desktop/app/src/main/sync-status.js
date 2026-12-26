@@ -112,6 +112,10 @@ class SyncStatus extends EventEmitter {
     return this.issues.size;
   }
 
+  get busy() {
+    return Boolean(this.status && (this.status.busy || this.status.state === 'syncing'));
+  }
+
   authorized() {
     return Boolean(this.account && this.account.signed_in);
   }

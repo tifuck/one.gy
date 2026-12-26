@@ -71,6 +71,10 @@ def parse_issues(text):
     return issues
 
 
+class MetricsFailure(dict):
+    """The application issue set is unknown, not empty."""
+
+
 def fetch_issues(url, token):
     req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
     ctx = None
@@ -84,12 +88,12 @@ def fetch_issues(url, token):
             text = resp.read().decode('utf-8', 'replace')
     except Exception as e:
         code, summary = fetch_failure(e)
-        return {f'{code}:': {'severity': 'critical', 'summary': summary}}
+        return MetricsFailure({f'{code}:': {'severity': 'critical', 'summary': summary}})
     # AUDIT FIX: /metrics always emits onegy_issues per severity; a 200 without
     # them (proxy page, truncated body) is not "all clear".
     if not {'critical', 'warning'} <= set(_ISSUES_SENTINEL_RE.findall(text)):
-        return {'metrics_malformed:': {'severity': 'critical',
-                                       'summary': 'App /metrics response has no onegy_issues counters (not ONE.GY metrics or truncated)'}}
+        return MetricsFailure({'metrics_malformed:': {'severity': 'critical',
+                                       'summary': 'App /metrics response has no onegy_issues counters (not ONE.GY metrics or truncated)'}})
     return parse_issues(text)
 
 
@@ -150,6 +154,9 @@ def main():
         state = {}
     previous = state.get('issues', {})
     current = fetch_issues(url, token)
+    unavailable = isinstance(current, MetricsFailure)
+    if unavailable:
+        current = {**state.get('last_known', previous), **current}
     now = time.time()
 
     changed = set(current) != set(previous)
@@ -168,6 +175,10 @@ def main():
         else:
             state['notified_at'] = now
     # Keep the old issue set after a failed post so the change is announced again next run.
+    if unavailable:
+        state.setdefault('last_known', previous)
+    elif delivered:
+        state['last_known'] = current
     state['issues'] = current if delivered else previous
     state['checked_at'] = now
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)

@@ -59,6 +59,9 @@ func (r *run) decideBase(it *item) {
 		r.remoteGone(it, lc || ltype, lm)
 	case ltype || n.Kind != it.kind:
 		r.typeChange(it)
+	case it.replaced && file && n.SHA256 != "" && n.SHA256 == it.l.SHA256:
+		r.add(Op{Kind: Link, Path: r.lp(it.lpath), EntryKind: it.kind, RemoteID: n.ID, RemoteName: n.Name, Local: expect(it.l), Base: b,
+			Size: it.l.Size, SHA256: it.l.SHA256, ContentVersion: n.ContentVersion, Reason: "same content re-created on one.gy"})
 	case it.replaced && !file:
 		r.add(Op{Kind: Link, Path: r.lp(it.lpath), EntryKind: it.kind, RemoteID: n.ID, RemoteName: n.Name, Local: expect(it.l), Base: b,
 			Reason: "folder re-created on one.gy"})
@@ -157,9 +160,9 @@ func (r *run) create(e *localEntry, p, name string, b *stateRow, reason string) 
 	r.add(o)
 }
 
-func (r *run) upload(it *item, p string, cas int64, reason string) {
+func (r *run) upload(it *item, p string, requireSnapshot bool, reason string) {
 	e := it.l
-	r.add(Op{Kind: Upload, Path: p, EntryKind: localfs.KindFile, RemoteID: it.rn.ID, RemoteName: it.rn.Name, ContentVersion: cas,
+	r.add(Op{Kind: Upload, Path: p, EntryKind: localfs.KindFile, RemoteID: it.rn.ID, RemoteName: it.rn.Name, ContentVersion: it.rn.ContentVersion, RequireSnapshot: requireSnapshot,
 		Size: e.Size, SHA256: e.SHA256, Mode: e.Mode, Local: expect(e), Base: it.b, Reason: reason})
 }
 
@@ -205,7 +208,7 @@ func (r *run) twoWay(it *item, lc, rc, lm, rm bool) {
 	case lc && rc:
 		r.contentConflict(it, final)
 	case lc: // !rc: the one.gy content is the base content, maybe under a newer version
-		r.upload(it, final, n.ContentVersion, "changed on this computer")
+		r.upload(it, final, false, "changed on this computer")
 	case rc:
 		r.download(n, final, expect(it.l), it.b, "changed on one.gy")
 	default:
@@ -247,7 +250,7 @@ func (r *run) contentConflict(it *item, p string) {
 	case "prefer_remote":
 		r.download(n, p, expect(e), it.b, "conflict: one.gy preferred")
 	case "prefer_local":
-		r.upload(it, p, n.ContentVersion, "conflict: this computer preferred")
+		r.upload(it, p, true, "conflict: this computer preferred")
 	default:
 		r.conflictCopy(e, n, p, it.b, "changed on both sides")
 	}
@@ -321,13 +324,13 @@ func (r *run) upOnly(it *item, lc, rc, lm, rm bool) {
 	}
 	switch {
 	case rc && r.cfg.Versioning:
-		r.upload(it, final, n.ContentVersion, "upload-only sync: replaces the one.gy change (kept as a version)")
+		r.upload(it, final, true, "upload-only sync: replaces the one.gy change (kept as a version)")
 	case rc:
 		r.issues = append(r.issues, Issue{Kind: "conflict", Path: final, Message: "Changed on one.gy, but this sync only uploads.",
 			Review: ReviewKey(it.l, n.RemoteNode, it.b), Actions: []string{"keep_local", "keep_remote", "ignore"}})
 		r.stallPath(final)
 	case lc:
-		r.upload(it, final, n.ContentVersion, "changed on this computer")
+		r.upload(it, final, false, "changed on this computer")
 	default:
 		r.modes(it, final)
 	}

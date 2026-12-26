@@ -31,6 +31,7 @@ export function treePicker({ mode = 'folder', onChange = () => {}, e2ee = true }
   const pathOf = () => `/${trail.slice(1).map((t) => t.name).join('/')}`;
 
   function selection() {
+    if (!listing || newFolder.disabled) return null;
     return mode === 'folder'
       ? { id: current().id, path: pathOf() }
       : { ids: [...ticked.keys()], items: [...ticked.values()] };
@@ -38,21 +39,24 @@ export function treePicker({ mode = 'folder', onChange = () => {}, e2ee = true }
 
   async function load(id) {
     const mine = ++loadSeq;
+    listing = null;
+    newFolder.disabled = true;
+    onChange(null);
     status.textContent = 'Loading…';
     clear(list);
-    let next;
-    let failed = '';
-    try {
-      next = await rpc('remote.list', { folder_id: id });
-    } catch (err) {
-      next = { folders: [], files: [] };
-      failed = err.message;
-    }
-    // Another folder was opened meanwhile: its listing is the one to show.
-    if (mine !== loadSeq) return;
-    listing = next;
-    status.textContent = failed;
     renderCrumbs();
+    try {
+      const next = await rpc('remote.list', { folder_id: id });
+      if (mine !== loadSeq) return;
+      listing = next;
+    } catch (err) {
+      if (mine !== loadSeq) return;
+      status.textContent = err.message;
+      append(status, h('button', { type: 'button', class: 'rd-btn rd-btn-ghost rd-btn-sm', onclick: () => load(id) }, 'Retry'));
+      return;
+    }
+    newFolder.disabled = false;
+    status.textContent = '';
     renderList();
     onChange(selection());
   }
@@ -118,13 +122,19 @@ export function treePicker({ mode = 'folder', onChange = () => {}, e2ee = true }
   }
 
   async function createFolder() {
+    const mine = loadSeq;
     const name = await promptDialog({ title: 'New folder', label: 'Folder name', confirmLabel: 'Create' });
-    if (!name) return;
+    if (!name || mine !== loadSeq) return;
+    newFolder.disabled = true;
+    onChange(null);
     try {
       const folder = await rpc('remote.createFolder', { parent_id: current().id, name, e2ee });
-      enter(folder);
+      if (mine === loadSeq) enter(folder);
     } catch (err) {
+      if (mine !== loadSeq) return;
+      newFolder.disabled = false;
       status.textContent = err.message;
+      onChange(selection());
     }
   }
 
@@ -149,7 +159,8 @@ export function pickRemote({ title, mode = 'folder', confirmLabel = 'Choose' }) 
           label: confirmLabel,
           kind: 'primary',
           run: () => {
-            if (mode === 'items' && (!sel || !sel.ids.length)) throw new Error('Tick at least one item.');
+            if (!sel) throw new Error('Wait for the folder to load.');
+            if (mode === 'items' && !sel.ids.length) throw new Error('Tick at least one item.');
             result = sel;
           },
         },

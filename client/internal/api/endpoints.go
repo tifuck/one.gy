@@ -307,7 +307,7 @@ func (c *Client) TrashFolder(ctx context.Context, id int64, ifSeq *int64) (*Node
 	return c.mutate(ctx, "folders", strconv.FormatInt(id, 10), "trash", ifSeqBody{ifSeq})
 }
 
-// TrashEmptyFolder only removes an empty duplicate left by a merge.
+// TrashEmptyFolder refuses to delete any live descendants.
 func (c *Client) TrashEmptyFolder(ctx context.Context, id int64, ifSeq *int64) (*Node, error) {
 	return c.mutate(ctx, "folders", strconv.FormatInt(id, 10), "trash", map[string]any{"if_seq": ifSeq, "if_empty": true})
 }

@@ -818,7 +818,12 @@ func (x *Executor) startManualDownload(ctx context.Context, n *state.RemoteNode,
 			var got *fetched
 			if got, err = x.fetch(t.Observe(tctx), n, tmp+".enc", tmp+".plain", t, true); err == nil {
 				x.finishPlain(tmp+".plain", got.meta)
-				err = placeFree(tmp+".plain", localDir, local)
+				var name string
+				if name, err = placeFree(tmp+".plain", localDir, local); err == nil {
+					t.pool.mu.Lock()
+					t.path = name
+					t.pool.mu.Unlock()
+				}
 			}
 		}
 	}()
@@ -826,7 +831,7 @@ func (x *Executor) startManualDownload(ctx context.Context, n *state.RemoteNode,
 }
 
 // placeFree renames src to dir/name, or "name (2)", "name (3)", ... when taken.
-func placeFree(src, dir, name string) error {
+func placeFree(src, dir, name string) (string, error) {
 	for i := 1; i < 10000; i++ {
 		cand := name
 		if i > 1 {
@@ -834,8 +839,8 @@ func placeFree(src, dir, name string) error {
 		}
 		err := localfs.RenameNoReplace(src, filepath.Join(dir, cand))
 		if !errors.Is(err, os.ErrExist) {
-			return err
+			return cand, err
 		}
 	}
-	return fmt.Errorf("no free name for %s", name)
+	return "", fmt.Errorf("no free name for %s", name)
 }

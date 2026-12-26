@@ -26,7 +26,7 @@ from app import (app, db, get_setting, get_numeric_setting, get_float_setting, g
                  MusicJob, MusicArtist, MusicGenreRule, MusicSourceBudget, MusicAlbumMatch,
                  MusicWorker, MusicLike, MusicPlaylistSong, MusicAffinity,
                  MusicRequest, MusicArtistFollow,
-                 fold, split_title, classify, norm_title, identity_tags, song_norm_key, same_length, similarity,
+                 fold, split_title, classify, norm_title, recording_title, identity_tags, song_norm_key, same_length, similarity,
                  album_kind, ORIGINAL_VERSIONS)
 
 WORKER_VERSION = '1.0.0'

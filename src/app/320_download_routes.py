@@ -676,9 +676,10 @@ def download_folder_logic(share_token):
     # Pass owner status and folder public status to file collection for authorization
     # A child reached through a public ancestor inherits its public grant,
     # exactly as when the same tree is zipped through the ancestor's token.
+    folder_parents = {}
     files_to_zip = _collect_shared_folder_zip_files(
         folder, pre_skipped,
-        folder.id, parent_is_owner=is_owner,
+        folder.id, parent_is_owner=is_owner, folder_parents=folder_parents,
         folder_is_public=bool(folder.is_public or is_folder_in_public_ancestor(folder, require_password=False)))
     print(f'[FOLDER DOWNLOAD] Total files to zip: {len(files_to_zip)} ({len(pre_skipped)} pre-skipped)')
     
@@ -705,15 +706,13 @@ def download_folder_logic(share_token):
     safe_folder_name = secure_filename(folder.name)
     zip_filename = f'{safe_folder_name}.zip'
     # The slot now belongs to the response (released when the stream ends).
-    response = _zip_stream_response(files_to_zip, pre_skipped, zip_filename, '[FOLDER DOWNLOAD]', zip_reservation)
+    response = _zip_stream_response(files_to_zip, pre_skipped, zip_filename, '[FOLDER DOWNLOAD]', zip_reservation,
+                                    folder.id, folder_parents)
     # AUDIT FIX H5: do not return a ZIP with zero real files as a clean 200.
     if response is None:
         raise RuntimeError('NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
 
     print(f'[FOLDER DOWNLOAD] Downloading folder: {_log_safe(folder.name)} ({len(files_to_zip)} files)')
-
-    # Track folder + sub-folder download counts (cascading)
-    increment_folder_download_counts(folder.id)
     return response
 
 
@@ -743,7 +742,7 @@ def _render_shared_folder_browse(folder, is_owner, share_token):
 
 
 def _collect_shared_folder_zip_files(folder, pre_skipped, folder_id, path_prefix='', parent_is_owner=False,
-                                     folder_is_public=False):
+                                     folder_is_public=False, folder_parents=None):
     """
     Collect [(zip_path, File)] from the folder tree (depth-first, iterative so a
     deep tree cannot hit the recursion limit), checking individual file permissions.
@@ -779,6 +778,8 @@ def _collect_shared_folder_zip_files(folder, pre_skipped, folder_id, path_prefix
                     pre_skipped.append(_zip_skip_entry(os.path.join(unwalked_prefix, ''), 'FOLDER LIMIT REACHED'))
             break
         visited.add(folder_obj.id)
+        if folder_parents is not None:
+            folder_parents[folder_obj.id] = folder_obj.parent_id
         walked.append((folder_obj, path_prefix))
         # Queue non-trashed subfolders (parent ownership carries down)
         for subfolder in reversed(children_map.get(folder_obj.id, [])):

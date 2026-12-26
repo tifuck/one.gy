@@ -289,13 +289,7 @@ class _StorageManagerReplication:
             expected_size = int(note_obj.size) if note_obj.size is not None else None
             expected_checksum = note_obj.content_checksum
             if not expected_checksum:
-                try:
-                    local_path = local_backend.get_path('notes', disk_id)
-                    if os.path.isfile(local_path):
-                        expected_checksum = self._sha256_file(local_path)
-                        note_obj.content_checksum = expected_checksum
-                except Exception:
-                    expected_checksum = None
+                return False
         else:
             disk_id = f'{item_id}.{"e2e" if thumb_type == "e2e" else "jpg"}'
             expected_size = self._thumbnail_size_bytes(item_id, thumb_type or 'jpg')
@@ -653,7 +647,19 @@ class _StorageManagerReplication:
                 'per_node': [],
             }
 
-    def _compute_single_copy_snapshot(self):
+    @staticmethod
+    def _aged_single_copy_count(kind, single, cutoff, record_at):
+        observed = SingleCopyObservation
+        current = db.session.query(single.c.rid)
+        if record_at is not None:
+            observed.query.filter(observed.kind == kind, ~observed.item_id.in_(current)).delete(synchronize_session=False)
+            first_seen = db.select(db.literal(kind), single.c.rid, db.literal(record_at)).select_from(single).outerjoin(
+                observed, db.and_(observed.kind == kind, observed.item_id == single.c.rid)
+            ).where(observed.id.is_(None))
+            db.session.execute(observed.__table__.insert().from_select(['kind', 'item_id', 'since'], first_seen))
+        return observed.query.filter(observed.kind == kind, observed.item_id.in_(current), observed.since <= cutoff).count()
+
+    def _compute_single_copy_snapshot(self, record_at=None):
         """Count payloads that currently have fewer than TWO synced copies.
 
         AUDIT FIX (single-copy residency was invisible): a payload with one
@@ -676,11 +682,7 @@ class _StorageManagerReplication:
         try:
             enabled_nodes = StorageNode.query.filter_by(is_enabled=True).all()
             enabled_node_ids = [n.id for n in enabled_nodes]
-            if len(enabled_node_ids) < 2:
-                # Single-node deployment: "one copy" is the configured topology,
-                # not a replication failure. Nothing to alert on.
-                return result
-            result['multi_node'] = True
+            result['multi_node'] = len(enabled_node_ids) >= 2
             try:
                 alert_after = max(0, get_numeric_setting('single_copy_alert_seconds',
                                                          default=self.SINGLE_COPY_ALERT_AFTER_SECONDS))
@@ -698,12 +700,6 @@ class _StorageManagerReplication:
             ).group_by(FileReplica.file_id).having(
                 db.func.count(db.distinct(FileReplica.node_id)) < 2
             ).subquery()
-            result['single_copy_files'] = db.session.query(db.func.count()).select_from(file_sub).scalar() or 0
-            result['aged_single_copy_files'] = File.query.filter(
-                File.id.in_(db.session.query(file_sub.c.rid)),
-                File.upload_time.isnot(None),
-                File.upload_time < cutoff,
-            ).count()
             local_tracked = any(self._is_local_node(n) for n in enabled_nodes)
             result['zero_copy_files'] = File.query.filter(
                 db.true() if local_tracked else backup_clause == 1,
@@ -719,18 +715,20 @@ class _StorageManagerReplication:
             ).group_by(NoteReplica.note_id).having(
                 db.func.count(db.distinct(NoteReplica.node_id)) < 2
             ).subquery()
-            result['single_copy_notes'] = db.session.query(db.func.count()).select_from(note_sub).scalar() or 0
-            result['aged_single_copy_notes'] = Note.query.filter(
-                Note.id.in_(db.session.query(note_sub.c.rid)),
-                Note.updated_at.isnot(None),
-                Note.updated_at < cutoff,
-            ).count()
             result['zero_copy_notes'] = Note.query.filter(
                 ~Note.id.in_(db.session.query(NoteReplica.note_id).filter(
                     NoteReplica.status == 'synced',
                     NoteReplica.node_id.in_(enabled_node_ids),
                 ))
             ).count()
+
+            if not result['multi_node']:
+                if record_at is not None:
+                    SingleCopyObservation.query.delete(synchronize_session=False)
+                return result
+            for kind, single in (('file', file_sub), ('note', note_sub)):
+                result[f'single_copy_{kind}s'] = db.session.query(db.func.count()).select_from(single).scalar() or 0
+                result[f'aged_single_copy_{kind}s'] = self._aged_single_copy_count(kind, single, cutoff, record_at)
 
             thumb_sub = db.session.query(
                 ThumbnailReplica.file_id, ThumbnailReplica.thumb_type
@@ -775,7 +773,7 @@ class _StorageManagerReplication:
         self._single_copy_audit_at = now
         try:
             snap = self._single_copy_snapshot(force=True)
-            if not snap.get('multi_node'):
+            if snap.get('status_unavailable'):
                 return
             zero_total = snap.get('zero_copy_files', 0) + snap.get('zero_copy_notes', 0)
             if zero_total:
@@ -999,7 +997,7 @@ class _StorageManagerReplication:
 
     def _replicate_single_item(self, replica_id, category, item_id, target_node_id,
                                source_mode, primary_id, verify_checksum, use_threads=False,
-                               expected_version=None, expected_checksum=None):
+                               expected_version=None, expected_checksum=None, backend_state=None):
         """Replicate a single file/note/thumbnail to a target node.
         Designed to be called from a thread pool for parallel replication.
         Returns a dict with 'status' ('ok', 'error', 'missing', 'ineligible', ...), 'node_id', and optional 'checksum'.
@@ -1026,7 +1024,7 @@ class _StorageManagerReplication:
             'expected_checksum': expected_checksum,
         }
         try:
-            backends, local_backend, _local_node_id, _version = self._backend_state_snapshot()
+            backends, local_backend, _local_node_id, _version = backend_state or self._backend_state_snapshot()
             target_backend = backends.get(target_node_id)
             if not target_backend:
                 print(f'[REPLICATION] No backend for {self._node_name(target_node_id)}, skipping {category}/{item_id}')
@@ -1343,6 +1341,9 @@ class _StorageManagerReplication:
             result['error'] = f'{category.upper()} CHECKSUM ADVANCED DURING REPLICATION: {item_id}'
             return None
         if category == 'notes':
+            if not current_checksum:
+                result['error'] = 'NOTE CHECKSUM NOT YET CORROBORATED'
+                return None
             if expected_version is None:
                 expected_version = current_version
                 result['expected_version'] = expected_version

@@ -382,18 +382,22 @@ def _want(wants, track, album, reason, mode, fresh_until=None, ref=0):
     artist = track.get('artist') or {}
     if not artist.get('id') or not track.get('id'):
         return None
-    key = song_norm_key(artist['id'], track['title'], version)
-    payload = {'track_id': track['id'], 'title': track['title'], 'artist': artist.get('name'),
+    title = recording_title(track)
+    key = song_norm_key(artist['id'], title, version)
+    payload = {'track_id': track['id'], 'title': title, 'artist': artist.get('name'),
                'artist_dz': artist['id'], 'album_id': album.get('id'), 'album_title': album.get('title'),
                'duration': duration, 'explicit': bool(track.get('explicit_lyrics')), 'version': version,
                'rank': track.get('rank') or 0, 'reason': reason}
+    if track.get('isrc'):
+        payload['isrc'] = track['isrc'].upper()
     if fresh_until:
         payload.update(fresh_until=fresh_until, ref=ref)
     # Better copy: explicit over clean, album over single, earliest release.
     order = (not payload['explicit'], {'album': 0, 'ep': 1, 'single': 2}.get(album.get('record_type'), 3),
              album.get('release_date') or '9999')
     slots = wants.setdefault(key, [])
-    entry = next((e for e in slots if same_length(e['payload']['duration'], duration)), None)
+    entry = next((e for e in slots if e['payload'].get('isrc') == payload.get('isrc')
+                  and same_length(e['payload']['duration'], duration)), None)
     if entry is None:
         entry = {'key': key, 'order': order, 'payload': payload}
         slots.append(entry)
@@ -460,14 +464,15 @@ def _queue(entries, src_dz, cfg, weights, blocked, own):
     entries = [e for e in entries if int(e['payload']['artist_dz']) not in blocked]
     artists = {int(e['payload']['artist_dz']) for e in entries}
     held = {a: lib_norm_keys(a) for a in artists}
-    queued = jobs_open(artists)
+    queued = jobs_open(artists, with_isrc=True)
     rows, refresh = [], {}
     for entry in entries:
         payload, key = entry['payload'], entry['key']
         artist_dz, duration = int(payload['artist_dz']), payload['duration']
-        if any(same_length(d, duration) for d in held[artist_dz].get(key, [])):
+        isrc = payload.get('isrc')
+        if any((not isrc or isrc == code) and same_length(d, duration) for d, code in held[artist_dz].get(key, [])):
             continue
-        job = next((j for j in queued.get(key, []) if same_length(j[1], duration)), None)
+        job = next((j for j in queued.get((key, isrc), []) if same_length(j[1], duration)), None)
         fields = {k: payload[k] for k in SCORE_FIELDS if k in payload}
         if job:
             fields['own'] = own and job[2] == src_dz
@@ -702,6 +707,7 @@ def _chart_track(artist_name, title):
     for hit in dz_search_track(first_artist, split_title(title)[0]):
         if fold(hit['artist']['name']) == fold(first_artist) and similarity(hit['title'], title) >= 0.85 \
                 and classify(hit['title'], hit.get('title_version', ''), (hit.get('album') or {}).get('title', '')) == version \
+                and identity_tags(recording_title(hit)) == identity_tags(title) \
                 and (best is None or (hit.get('rank') or 0) > (best.get('rank') or 0)):
             best = hit
     return best

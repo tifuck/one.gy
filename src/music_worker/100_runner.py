@@ -391,14 +391,12 @@ def main():
         elif command == 'acquire' and len(args) >= 2:
             key = f'dz:{int(args[1])}'
             jobs_upsert([{'dedupe_key': key, 'norm_key': None, 'artist_dz': None, 'bucket': 0, 'priority': 1e9,
-                          'payload': {'track_id': int(args[1]), 'version': None}}])
+                          'payload': {'track_id': int(args[1]), 'version': None}}], create_only=True)
             with app.app_context():
                 job = MusicJob.query.filter_by(dedupe_key=key).first()
                 if job.state not in OPEN_STATES:
                     raise SystemExit(f'track already handled: {job.state} {job.song_id or ""} {job.error_code or ""}')
-                job.state, job.run_after = 'ready', None
-                db.session.commit()
-            leased = [j for j in jobs_lease(5) if j['payload'].get('track_id') == int(args[1])]
+            leased = jobs_lease(dedupe_key=key)
             if not leased:
                 raise SystemExit('could not lease the job (another worker has it?)')
             acquire(leased[0])
@@ -410,5 +408,6 @@ def main():
             _out(__doc__)
             raise SystemExit(2)
     finally:
-        jobs_release_mine()
+        if command == 'run':
+            jobs_release_mine()
         flush_budgets()

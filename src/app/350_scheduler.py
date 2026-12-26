@@ -6,6 +6,7 @@ def _run_isolated_task(prefix, name, task_fn):
     later sub-tasks in the same scheduler tick still run."""
     try:
         task_fn()
+        return True
     except Exception as e:
         try:
             db.session.rollback()
@@ -14,6 +15,7 @@ def _run_isolated_task(prefix, name, task_fn):
         import traceback
         trace = traceback.format_exc().rstrip().replace('\n', f'\n[{prefix}] ')
         print(f'[{prefix}] Sub-task {name!r} failed: {type(e).__name__}: {e}\n[{prefix}] {trace}')
+        return False
 
 def _skip_if_already_running(job_fn):
     """Skip a job invocation while a previous run of it is still executing.
@@ -55,6 +57,7 @@ def cleanup_job():
             print('[CLEANUP] Skipping cycle: another cleanup run is still in progress')
             return
         try:
+            failed = []
             for name, fn in (
                 ('expired_files',          cleanup_expired_files),
                 ('orphaned_files',         cleanup_orphaned_files),
@@ -92,10 +95,14 @@ def cleanup_job():
                 if not _scheduler_owns_lease():
                     print(f'[CLEANUP] Aborting cycle before {name!r}: scheduler lease lost mid-run')
                     break
-                _run_isolated_task('CLEANUP', name, fn)
+                if not _run_isolated_task('CLEANUP', name, fn):
+                    failed.append(name)
             else:
-                # AUDIT FIX E3: monitoring raises job_overdue when this stops advancing.
-                _persist_job_timestamp('last_cleanup_at', time.time())
+                if failed:
+                    print(f'[CLEANUP] Cycle incomplete: {", ".join(failed)}')
+                    _persist_job_timestamp('last_cleanup_failure_at', time.time())
+                else:
+                    _persist_job_timestamp('last_cleanup_at', time.time())
         finally:
             _release_cleanup_run_lock(run_lock)
             # Ensure no half-applied session state leaks into the next tick.

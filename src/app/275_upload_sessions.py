@@ -128,14 +128,76 @@ def _upload_built_bytes(row):
     return min(built, _upload_stored_size(row.mode, row.cipher_size))
 
 
-def _upload_disk_error(needed, guest=False, writing_id=None):
+def _oneshot_claim_dir():
+    path = os.path.join(app.instance_path, 'upload_claims')
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _oneshot_disk_claims(reap=False):
+    """A worker owns its claim until close, even across a long body read.
+    Only reap abandoned claims while holding the disk admission lock."""
+    claimed = 0
+    with os.scandir(_oneshot_claim_dir()) as entries:
+        for entry in entries:
+            if not entry.name.endswith('.claim'):
+                continue
+            try:
+                with open(entry.path, 'rb') as claim:
+                    fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if reap:
+                        os.unlink(entry.path)
+            except FileNotFoundError:
+                continue
+            except BlockingIOError:
+                claimed += int(entry.name.split('_', 1)[0])
+    return claimed
+
+
+def _reserve_account_oneshot_disk(limit):
+    """Budget the spool, saved parts, ZIP and Fernet payload before parsing.
+    Keep a conservative peak claim; do not hold admission across the transfer."""
+    cap = limit + _UPLOAD_MULTIPART_OVERHEAD_BYTES
+    size = request.content_length or min(cap, app.config.get('MAX_CONTENT_LENGTH') or cap)
+    needed = 3 * size + _upload_stored_size('standard', size)
+    lock = _acquire_upload_disk_lock()
+    if lock is None:
+        return None, _sync_busy()
+    try:
+        error = _upload_disk_error(needed, reap=True)
+        if error is not None:
+            return None, error
+        claim = tempfile.NamedTemporaryFile(prefix=f'{needed}_', suffix='.claim', dir=_oneshot_claim_dir(),
+                                            delete=False)
+        try:
+            fcntl.flock(claim, fcntl.LOCK_EX)
+        except BaseException:
+            claim.close()
+            raise
+        return claim, None
+    finally:
+        _release_scoped_lock(lock)
+
+
+def _release_oneshot_claim(claim):
+    if claim is not None:
+        # Unlink before unlocking so another admission cannot race this close.
+        try:
+            os.unlink(claim.name)
+        except OSError as error:
+            print(f'[UPLOAD] Disk claim left for next admission: {error}')
+        finally:
+            claim.close()
+
+
+def _upload_disk_error(needed, guest=False, writing_id=None, reap=False):
     """507 when needed bytes (for a session: its parts plus the finished file built
     next to them) do not fit besides what the open sessions still have to write.
     guest: for a guest. writing_id: a guest session admitted earlier wants to write
     needed bytes now; besides accounts only guest files being built go first.
     shortcut: guest parts in flight (64 MiB per request thread) are not counted;
     upload_min_free_gb covers them, and a full disk answers a retryable 507."""
-    claimed = 0
+    claimed = _oneshot_disk_claims(reap)
     for model in (SyncUploadSession, UploadSession):
         for row in _open_upload_sessions(model):
             received = sum(size for _sha, size in (_sync_parts(row) or {}).values())
@@ -1128,6 +1190,11 @@ def _upload_commit_file(row, payload_path, sums, thumb_part, thumb_nonce):
     user = db.session.get(User, row.user_id) if row.user_id is not None else None
     if row.user_id is not None and user is None:
         return _sync_error(404, 'not_found', 'User not found'), None
+    # Each attempt gets a fresh id. Hold its rewrite lock against orphan cleanup.
+    file_id = str(uuid.uuid4())
+    publication_lock = _acquire_file_rewrite_lock(file_id, timeout=0)
+    if publication_lock is None:
+        return _sync_busy(), None
     quota_lock = None
     try:
         if user is not None:
@@ -1141,9 +1208,7 @@ def _upload_commit_file(row, payload_path, sums, thumb_part, thumb_nonce):
         # A guest session has held its share of the guest cap since create.
         if user is not None and not user.has_storage_available(disk_size):
             return _sync_error(413, 'quota_exceeded', 'Not enough storage left for this upload.'), None
-        # A new id for every attempt: an earlier one may have left a payload or a
-        # remote-delete tombstone under its id. Recorded before it is used.
-        file_id = str(uuid.uuid4())
+        # Record the id before publication.
         UploadSession.query.filter_by(id=row.id).update({'file_id': file_id}, synchronize_session=False)
         db.session.commit()
         file_record = File(
@@ -1182,6 +1247,7 @@ def _upload_commit_file(row, payload_path, sums, thumb_part, thumb_nonce):
             thumbnail_part=thumb_part, thumbnail_nonce=thumb_nonce, log_prefix='UPLOAD-SESSION')
     finally:
         _release_user_quota_lock(quota_lock)
+        _release_file_rewrite_lock(publication_lock)
     if outcome == 'folder_missing':
         return _sync_error(404, 'not_found', 'Folder not found'), None
     if outcome in ('db_error', 'lock_lost'):

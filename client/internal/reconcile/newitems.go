@@ -2,7 +2,6 @@ package reconcile
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/tifuck/one.gy/client/internal/localfs"
 )
@@ -69,7 +68,7 @@ func (r *run) newPair(it *item) {
 	case r.initial() == "local_source":
 		r.replaceRemote(it, p)
 	case !r.k.down && r.cfg.Versioning:
-		r.upload(it, p, n.ContentVersion, "upload-only sync: replaces the one.gy file (kept as a version)")
+		r.upload(it, p, true, "upload-only sync: replaces the one.gy file (kept as a version)")
 	case !r.k.down:
 		r.issues = append(r.issues, Issue{Kind: "conflict", Path: p, Message: "A different file with this name is already on one.gy, but this sync only uploads.",
 			Review: ReviewKey(e, n.RemoteNode, nil), Actions: []string{"keep_local", "keep_remote", "ignore"}})
@@ -85,7 +84,7 @@ func (r *run) newPair(it *item) {
 // versions the old file goes to the one.gy trash instead of being overwritten.
 func (r *run) replaceRemote(it *item, p string) {
 	if r.cfg.Versioning {
-		r.upload(it, p, it.rn.ContentVersion, "this computer is the source (old version kept)")
+		r.upload(it, p, true, "this computer is the source (old version kept)")
 		return
 	}
 	r.create(it.l, p, it.rn.Name, nil, "this computer is the source")
@@ -116,19 +115,11 @@ func (r *run) remoteOnly(rn *rnode) {
 	if r.isStalled(rn.path) { // e.g. a name collision waiting for the user
 		return
 	}
-	for _, t := range r.trashedNew {
-		if strings.HasPrefix(rn.path, t+"/") {
-			return
-		}
-	}
 	switch {
 	case r.k.up && r.initial() == "local_source" && r.cfg.Type != "archive" && !rn.readOnly:
 		r.newDeletes[len(r.ops)] = true
 		r.add(Op{Kind: TrashRemote, Path: rn.path, EntryKind: rn.Kind, RemoteID: rn.ID, RemoteSeq: rn.Seq, Size: rn.Size,
 			Reason: "this computer is the source (moved to the one.gy trash)"})
-		if rn.Kind == localfs.KindDir {
-			r.trashedNew = append(r.trashedNew, rn.path)
-		}
 		return
 	case !r.k.down:
 		return

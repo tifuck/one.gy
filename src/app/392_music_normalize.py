@@ -91,15 +91,25 @@ def norm_title(title):
     return fold(base) or fold(title)
 
 
+def recording_title(track):
+    """Retain a version supplied separately, e.g. a named remix on a short title."""
+    title = track.get('title') or ''
+    extra = (track.get('title_version') or '').strip(' ()[]')
+    if extra and fold(extra) not in {fold(t) for t in split_title(title)[1]}:
+        return f'{title} ({extra})'
+    return title
+
+
 def identity_tags(title):
-    """Folded tags of a title that make it a different track: 'part 2', 'reprise'."""
+    """Tags naming a track or a particular version, not just its class."""
     found = []
     for tag in split_title(title)[1]:
+        version = tag_version(tag)
         tag = fold(tag)
         match = _IDENTITY_TAG_RE.search(tag)
         if match and match.group(1):
             tag = f'part {_ROMAN.get(match.group(2), match.group(2))}'
-        if match:
+        if match or (version and version != 'original' and tag != version.replace('_', ' ')):
             found.append(tag)
     return found
 
@@ -108,7 +118,9 @@ def song_norm_key(artist_dz, title, version):
     """Identity candidate key: same artist, same base title (plus tags such as
     'Part 2' that name another track), same version."""
     base = ' '.join([norm_title(title)] + identity_tags(title))
-    return f'{int(artist_dz)}:{base[:150]}:{version}'
+    if len(base) > 150:
+        base = base[:133] + ' ' + hashlib.sha256(base.encode()).hexdigest()[:16]
+    return f'{int(artist_dz)}:{base}:{version}'
 
 
 def same_length(a, b):

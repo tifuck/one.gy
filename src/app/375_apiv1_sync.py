@@ -1227,11 +1227,15 @@ def apiv1_sync_folder_trash(folder_id):
             return _backup_read_only_error()
         parent_id_before = folder.parent_id
         subtree_ids = list(_collect_descendant_folder_ids([folder.id], include_roots=True))
-        files_in_subtree = _sync_owned_files_query(uid).filter(
-            File.folder_id.in_(subtree_ids), File.is_trashed == False).all()
-        # A child may have arrived after the device planned a duplicate-folder merge.
-        if if_empty and (len(subtree_ids) > 1 or files_in_subtree):
-            return _sync_error(412, 'precondition_failed', 'Folder is not empty', current=_sync_folder_node(folder))
+        if if_empty:
+            # Check all live children, including rows excluded from the sync feed.
+            if len(subtree_ids) > 1 or db.session.query(File.id).filter(
+                    File.folder_id == folder.id, File.is_trashed == False).first():
+                return _sync_error(412, 'precondition_failed', 'Folder is not empty', current=_sync_folder_node(folder))
+            files_in_subtree = []
+        else:
+            files_in_subtree = _sync_owned_files_query(uid).filter(
+                File.folder_id.in_(subtree_ids), File.is_trashed == False).all()
         trash_folder_recursive(folder.id)
         for file in files_in_subtree:
             if file.is_trashed:

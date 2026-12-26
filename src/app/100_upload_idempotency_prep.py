@@ -240,7 +240,7 @@ def _commit_new_upload(file_record, staged_path, owner_id, key_scope,
     """Publish a staged payload and commit its new File row. Shared by /upload
     and the desktop sync uploads (376_apiv1_sync_uploads.py).
 
-    The caller holds the upload-key locks and, for a registered owner, the quota
+    The caller holds the upload-key and target rewrite locks and, for a registered owner, the quota
     lock with the authoritative quota check done. This takes the owner's
     lifecycle lock for the publish + commit window (before the INSERT can
     autoflush parent-folder row locks). key_scope holds the owner kwargs of
@@ -832,7 +832,8 @@ def _zip_stream_chunks(members, skipped_names, state, log_prefix):
         yield data
 
 
-def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zip_reservation):
+def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zip_reservation,
+                         folder_id=None, folder_parents=None):
     """Reserve the members of [(zip_path, File)] and stream them as a ZIP.
 
     Takes ownership of zip_reservation: it is held until the stream ends (AUDIT
@@ -844,6 +845,8 @@ def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zi
     state = {'pending': {}, 'delivered': []}
     handed_off = False
     try:
+        # Capture placement before reservation commits expire the ORM objects.
+        placement = {f.id: f.folder_id for _, f in files_to_zip} if folder_id is not None else {}
         members = _reserve_zip_members(files_to_zip, skipped_names)
         state['pending'] = {member['id']: reservation for _p, member, reservation in members}
         if not members:
@@ -856,6 +859,20 @@ def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zi
                 client_sock.settimeout(_ZIP_STREAM_STALL_SECONDS)
             except Exception as e:
                 print(f'{log_prefix} Warning: could not set ZIP stream stall timeout: {e}')
+
+        def _count_folders():
+            # Only the requested root and paths that contributed delivered members.
+            # Overlapping selections share ancestors; count each once per archive.
+            counted = {folder_id}
+            for reservation in state['delivered']:
+                fid = placement[reservation['file_id']]
+                while fid in folder_parents and fid not in counted:
+                    counted.add(fid)
+                    fid = folder_parents[fid]
+            Folder.query.filter(Folder.id.in_(counted), Folder.is_trashed == False).update(
+                {Folder.download_count: db.func.coalesce(Folder.download_count, 0) + 1},
+                synchronize_session=False)
+            db.session.commit()
 
         def _finalize(completed):
             # AUDIT FIX P11: the ZIP slot is released only once the stream has
@@ -882,6 +899,7 @@ def _zip_stream_response(files_to_zip, pre_skipped, zip_filename, log_prefix, zi
             disposition='attachment',
             filename=zip_filename,
             headers=extra_headers,
+            on_success=_count_folders if placement else None,
             on_finalize=_finalize
         )
         handed_off = True

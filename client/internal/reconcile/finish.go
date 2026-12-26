@@ -1,6 +1,8 @@
 package reconcile
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -16,8 +18,9 @@ func isDelete(k OpKind) bool { return k == DeleteLocal || k == TrashRemote || k 
 func (r *run) finish() {
 	r.readOnly()
 	r.survivors()
+	r.guardRemoteFolders()
+	r.massDelete() // before collapsing subtrees: review every descendant
 	r.suppressSubtreeDeletes()
-	r.massDelete()
 	ops := r.ops[:0]
 	for _, o := range r.ops {
 		if o.Kind != "" {
@@ -125,15 +128,44 @@ func (r *run) survivors() {
 	}
 }
 
-// suppressSubtreeDeletes drops deletes under a folder that is deleted as a
-// whole on the same side (the folder op covers them, rows included).
+// Keep a remote folder if even one child is excluded, stalled, or otherwise
+// outside the delete set. The server rechecks emptiness after the child ops.
+func (r *run) guardRemoteFolders() {
+	deleting := map[string]*Op{}
+	for i := range r.ops {
+		o := &r.ops[i]
+		if o.Kind == TrashRemote {
+			deleting[o.RemoteID] = o
+			o.RequireEmpty = o.EntryKind == localfs.KindDir
+		}
+	}
+	for parent, kids := range r.kids {
+		for _, child := range kids {
+			if deleting[child.ID] != nil {
+				continue
+			}
+			for id := parent; deleting[id] != nil; {
+				deleting[id].Kind = ""
+				delete(deleting, id)
+				n := r.remote[id]
+				if n == nil {
+					break
+				}
+				id = n.ParentID
+			}
+			break
+		}
+	}
+}
+
+// Group subtree deletes by their top folder, retaining remote preconditions.
 func (r *run) suppressSubtreeDeletes() {
 	local, remote := map[string]*Op{}, map[string]*Op{}
 	for i := range r.ops {
 		o := &r.ops[i]
 		if o.EntryKind == localfs.KindDir && o.Kind == DeleteLocal {
 			local[o.Path] = o
-		} else if o.EntryKind == localfs.KindDir && o.Kind == TrashRemote {
+		} else if o.EntryKind == localfs.KindDir && o.Kind == TrashRemote && (o.Base != nil || r.newDeletes[i]) {
 			remote[o.Path] = o
 		}
 	}
@@ -160,7 +192,8 @@ func (r *run) suppressSubtreeDeletes() {
 				o.Kind = ""
 			}
 		case TrashRemote:
-			if o.Base != nil && ancestor(remote, o.Path) != nil {
+			if dir := ancestor(remote, o.Path); dir != nil && (o.Base != nil || r.newDeletes[i]) {
+				dir.RemoteDeletes = append(dir.RemoteDeletes, *o)
 				o.Kind = ""
 			}
 		case Forget:
@@ -177,23 +210,6 @@ func (r *run) suppressSubtreeDeletes() {
 // row covers (mirror reverts, initial source) count too; on a first run the
 // percentage is of the items on the side being deleted.
 func (r *run) massDelete() {
-	sorted := func(ps []string) []string { sort.Strings(ps); return ps }
-	var basePaths, localPaths, remotePaths []string
-	for _, b := range r.base {
-		basePaths = append(basePaths, b.RelPath)
-	}
-	for p := range r.local.Entries {
-		localPaths = append(localPaths, p)
-	}
-	for _, rn := range r.remote {
-		remotePaths = append(remotePaths, rn.path)
-	}
-	basePaths, localPaths, remotePaths = sorted(basePaths), sorted(localPaths), sorted(remotePaths)
-	below := func(paths []string, p string) int {
-		i := sort.SearchStrings(paths, p+"/")
-		j := sort.SearchStrings(paths, p+"0") // '0' follows '/'
-		return j - i
-	}
 	counted := func(o *Op, i int, kind OpKind) bool {
 		return o.Kind == kind && (kind == DeleteLocal || o.Base != nil || r.newDeletes[i])
 	}
@@ -202,12 +218,12 @@ func (r *run) massDelete() {
 		name, ans string
 		msg, new  string
 		actions   []string
-		paths     []string // the items on the side the deletes happen
+		total     int // the items on the side the deletes happen
 	}{
 		{TrashRemote, "local", r.cfg.MassDeleteLocal, "%d items were deleted on this computer. Delete them on one.gy too?",
-			"%d items on one.gy are not on this computer. Move them to the one.gy trash?", []string{"keep_local", "keep_remote", "open"}, remotePaths},
+			"%d items on one.gy are not on this computer. Move them to the one.gy trash?", []string{"keep_local", "keep_remote", "open"}, len(r.remote)},
 		{DeleteLocal, "remote", r.cfg.MassDeleteRemote, "%d items were deleted on one.gy. Delete them on this computer too?",
-			"%d items on this computer are not on one.gy. Delete them here?", []string{"keep_remote", "keep_local", "open"}, localPaths},
+			"%d items on this computer are not on one.gy. Delete them here?", []string{"keep_remote", "keep_local", "open"}, len(r.local.Entries)},
 	} {
 		n, nNew := 0, 0
 		for i := range r.ops {
@@ -215,22 +231,14 @@ func (r *run) massDelete() {
 			if !counted(o, i, side.kind) {
 				continue
 			}
-			c := 1
-			if o.EntryKind == localfs.KindDir {
-				if o.Base != nil {
-					c += below(basePaths, o.Path)
-				} else {
-					c += below(side.paths, o.Path)
-				}
-			}
-			n += c
+			n++
 			if o.Base == nil {
-				nNew += c
+				nNew++
 			}
 		}
 		total := len(r.base)
 		if total == 0 {
-			total = len(side.paths)
+			total = side.total
 		}
 		if side.ans == "restore" { // decide restored what it could; nothing counted is deleted (a mirror cannot write to one.gy)
 			for i := range r.ops {
@@ -243,8 +251,12 @@ func (r *run) massDelete() {
 		if side.ans == "apply" || n <= r.cfg.MassDeleteCount || n*100 <= r.cfg.MassDeletePercent*total {
 			continue
 		}
+		review := sha256.New()
+		enc := json.NewEncoder(review)
 		for i := range r.ops {
 			if o := &r.ops[i]; counted(o, i, side.kind) {
+				// Base and new items are both visited in stable path order.
+				enc.Encode([]any{o.Kind, o.Path, o.Base, o.Local, r.local.Entries[o.Path], r.remote[o.RemoteID]})
 				o.Kind = ""
 			}
 		}
@@ -252,7 +264,7 @@ func (r *run) massDelete() {
 		if nNew == n {
 			msg = side.new
 		}
-		r.issues = append(r.issues, Issue{Kind: "mass_delete", Message: fmt.Sprintf(msg, n), Actions: side.actions,
+		r.issues = append(r.issues, Issue{Kind: "mass_delete", Review: fmt.Sprintf("%x", review.Sum(nil)), Message: fmt.Sprintf(msg, n), Actions: side.actions,
 			Detail: map[string]any{"side": side.name, "count": n}})
 	}
 }

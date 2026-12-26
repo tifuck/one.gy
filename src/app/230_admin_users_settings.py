@@ -814,6 +814,8 @@ def admin_api_settings_update():
                 rejections[key] = 'MUST BE 0 OR AT LEAST 0.01'
                 continue
             prepared.append((key, round(float_val, 2)))
+        else:
+            rejections[key] = 'UNKNOWN SETTING'
 
     if rejections:
         # M8: nothing has been written -- fail the whole request (all or

@@ -170,7 +170,7 @@ function start() {
   const notify = createNotifier({ show: showNotification, isEnabled: (kind) => settings.get().notify[kind] !== false });
 
   const updatePowerSave = () => {
-    const busy = Boolean(sync.status && sync.status.state === 'syncing') && settings.get().prevent_sleep;
+    const busy = sync.busy && settings.get().prevent_sleep;
     if (busy && state.blocker === null) state.blocker = powerSaveBlocker.start('prevent-app-suspension');
     if (!busy && state.blocker !== null) {
       powerSaveBlocker.stop(state.blocker);
@@ -548,7 +548,7 @@ function start() {
         window.setUpdate(s);
         window.send({ type: 'app:update', data: s });
       },
-      canAutoRestart: async () => !win.isDestroyed() && !(sync.status && sync.status.state === 'syncing')
+      canAutoRestart: async () => !win.isDestroyed() && !sync.busy
         // 'unknown' (no idle detection on this desktop) is not idle.
         && (!win.isVisible() || win.isMinimized() || ['idle', 'locked'].includes(powerMonitor.getSystemIdleState(UPDATE_IDLE_S)))
         && !(await window.siteBusy()),

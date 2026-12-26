@@ -626,6 +626,12 @@ class _StorageManagerInit:
             session.rollback()
             print(f'[STORAGE] Failed to seed local thumbnail replicas: {e}')
 
+    @staticmethod
+    def _node_generation(node):
+        # Config commits and the shared version bump are separate transactions.
+        # Bind a backend to the exact node row it was actually built from.
+        return hashlib.sha256(repr((node.node_type, node.created_at, node.config_json)).encode()).hexdigest()
+
     def _create_backend(self, node):
         if node.node_type == 'local':
             # AUDIT FIX (finding 1): a config 'path' on a local node used to be
@@ -644,11 +650,13 @@ class _StorageManagerInit:
             _backends, local_backend, _local_node_id, _version = self._backend_state_snapshot()
             return local_backend
         elif node.node_type == 'ssh':
-            return _SSHBackend(node.get_config())
+            backend = _SSHBackend(node.get_config())
         elif node.node_type == 's3':
-            return _S3Backend(node.get_config())
+            backend = _S3Backend(node.get_config())
         else:
             raise ValueError(f'Unknown node type: {node.node_type}')
+        backend._node_generation = self._node_generation(node)
+        return backend
 
     def refresh_backends(self):
         # A build is valid only for the DB generation observed before it began.

@@ -1634,6 +1634,8 @@
 
   // Rename (E2E-aware)
   function renameItem (item, isFolder) {
+    // A preview save can rotate the listing's key while the rename dialog is open.
+    if (!isFolder) item = Object.assign({}, item)
     var cur = displayName(item, isFolder)
     openNameModal(isFolder ? 'Rename folder' : 'Rename file', cur, 'Save', async function (newName) {
       // Zero-knowledge invariant: sending a plaintext `name` for an E2EE item
@@ -1651,10 +1653,15 @@
           } else {
             var fk = item._fileKey || await OneGyCrypto.unwrapFileKeyWithMasterKey(item.encrypted_file_key, item.file_key_nonce, masterKey)
             var enf = await OneGyCrypto.encryptFileName(newName, fk)
+            fd.append('expected_encrypted_file_key', item.encrypted_file_key || '')
+            fd.append('expected_name_nonce', item.name_nonce || '')
             fd.append('name', 'encrypted'); fd.append('encrypted_name', enf.encryptedName); fd.append('name_nonce', enf.nameNonce)
             fd.append('stored_extension', OneGyCrypto.extractExtension(newName))
           }
-        } else { fd.append('name', newName) }
+        } else {
+          if (!isFolder) fd.append('expected_name', item.name)
+          fd.append('name', newName)
+        }
         var url = isFolder ? ('/folder/' + item.id + '/rename') : ('/file/' + item.id + '/rename')
         var r = await fetch(url, { method: 'POST', body: fd, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
         if (!r.ok) throw new Error(await errText(r))
@@ -1664,8 +1671,10 @@
   }
 
   // New folder (E2E-aware)
+  // Navigation starts before the new listing replaces S.folderId. A null target means root.
+  function destinationFolderId () { return S.searchQ || S.navFolderId === undefined ? S.folderId : S.navFolderId }
   function newFolder (parentId, explicitParent) {
-    var parent = explicitParent ? parentId : ((parentId != null) ? parentId : S.folderId)
+    var parent = explicitParent ? parentId : ((parentId != null) ? parentId : destinationFolderId())
     // Zero-knowledge: a folder name is never sent in the clear. Same UX as upload.
     if (!haveKeys()) {
       var lb = $('fxLockBar'); if (lb) lb.hidden = false
@@ -1714,7 +1723,7 @@
     // Capture the destination ONCE. Encrypting a multi-GB file easily outlives
     // a folder navigation, and reading S.folderId at send time filed the upload
     // into whatever folder happened to be on screen when it finished.
-    var destFolderId = dest === undefined ? S.folderId : dest
+    var destFolderId = dest === undefined ? destinationFolderId() : dest
     var jobs = await planUpload(files, destFolderId)
     if (jobs) await runUploads(jobs, destFolderId)
   }
@@ -1817,7 +1826,7 @@
     // Only refresh if the user is still looking at the folder we uploaded into
     // (or at its parent, whose tile shows the item count).
     var isChild = S.folders.some(function (f) { return String(f.id) === String(destFolderId) })
-    if (!S.trashMode && (S.searchQ || String(S.folderId) === String(destFolderId) || isChild)) reload({ keepSel: true })
+    if (!S.trashMode && (S.searchQ || String(destinationFolderId()) === String(destFolderId) || isChild)) reload({ keepSel: true })
   }
 
   // ---- Upload tray rows ----------------------------------------------------
@@ -2585,7 +2594,7 @@
     // Must wrap: assigning newFolder directly passes the click PointerEvent as
     // `parentId`, which is non-null, so it is sent as parent_id and the server
     // rejects the request with 400 "Invalid parent folder". Call it with no
-    // arguments so it falls back to S.folderId, matching the context-menu path.
+    // arguments so it falls back to the navigation target, matching the context-menu path.
     $('fxNewFolder').onclick = function () { newFolder() }
     $('fxUploadBtn').onclick = function () { $('fxFileInput').click() }
     $('fxFileInput').onchange = function () { uploadFiles(this.files); this.value = '' }
@@ -2834,7 +2843,7 @@
         if (S.trashMode) return
         e.preventDefault(); e.dataTransfer.dropEffect = 'copy'
         overlay.classList.toggle('is-on-folder', !!t)
-        $('fxDropTitle').textContent = 'Upload to ' + folderLabel(t ? t.id : S.folderId)
+        $('fxDropTitle').textContent = 'Upload to ' + folderLabel(t ? t.id : destinationFolderId())
         return
       }
       if (t) { e.preventDefault(); e.dataTransfer.dropEffect = 'move' }

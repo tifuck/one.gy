@@ -322,6 +322,8 @@ def storage_remote_cleanup(node_ids, apply):
     )
     if not apply:
         print('[STORAGE] DRY RUN ONLY — re-run with --apply to execute the cleanup')
+    if totals['errors']:
+        raise click.ClickException('Remote cleanup incomplete; see the node errors above')
 
 @app.cli.command('purge')
 @with_appcontext
@@ -348,32 +350,28 @@ def purge():
     # rest of the schema (and _remote_delete_target_node_ids() reads StorageNode,
     # which would be gone too). So the remote objects are deleted directly here.
     # File payloads and both thumbnail variants get the same treatment.
-    _remote_keys = []
-    try:
-        for file_id, filename in db.session.query(File.id, File.filename).all():
-            _remote_keys.append(('files', filename))
-            _remote_keys.extend(('thumbnails', f'{file_id}{ext}') for ext in ('.jpg', '.e2e'))
-    except Exception as e:
-        print(f'[PURGE] Could not enumerate files for remote wipe: {e}')
-    try:
-        _remote_keys.extend(('notes', row[0]) for row in db.session.query(Note.id).all())
-    except Exception as e:
-        print(f'[PURGE] Could not enumerate notes for remote wipe: {e}')
-    if _remote_keys:
-        _remote_backends = [
-            (nid, backend) for nid, backend in getattr(storage, '_backends', {}).items()
-            if nid != getattr(storage, '_local_node_id', None)
-        ]
-        _remote_removed = 0
-        for category, object_id in _remote_keys:
-            for nid, backend in _remote_backends:
+    if PendingRemoteDelete.query.first() is not None:
+        raise click.ClickException('Cannot purge while deferred remote deletions remain; tracking must be retained')
+    storage.init()
+    backends, _, _, _ = storage._backend_state_snapshot()
+    remotes = storage._remote_delete_target_node_ids()
+    if any(nid not in backends for nid in remotes):
+        raise click.ClickException('Cannot purge: disabled or unavailable remote storage; database retained')
+    if remotes:
+        keys = []
+        for file_id, filename in db.session.query(File.id, File.filename):
+            keys.append(('files', filename))
+            keys.extend(('thumbnails', f'{file_id}{ext}') for ext in ('.jpg', '.e2e'))
+        keys.extend(('notes', row[0]) for row in db.session.query(Note.id))
+        for category, object_id in keys:
+            for nid in remotes:
+                backend = backends[nid]
                 try:
-                    backend.delete(category, object_id)
-                    _remote_removed += 1
+                    if backend.delete(category, object_id) is False or backend.exists_verified(category, object_id):
+                        raise OSError('deletion not confirmed')
                 except Exception as e:
-                    print(f'[PURGE] Failed to remove {category}/{object_id} from node {nid}: {e}')
-        if _remote_backends:
-            print(f'[PURGE] Removed {_remote_removed} remote object(s) (files, thumbnails, notes) across {len(_remote_backends)} node(s)')
+                    raise click.ClickException(f'Cannot confirm deletion on node {nid}; database retained') from e
+        print(f'[PURGE] Verified removal of {len(keys)} remote keys across {len(remotes)} node(s)')
 
     db.session.remove()
     db.engine.dispose()

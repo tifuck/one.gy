@@ -204,7 +204,11 @@
       var err = new Error(body.error || ('HTTP ' + r.status)); err.status = r.status; err.body = body
       throw err
     }
-    return r.json().catch(function () { return {} })
+    var data = await r.json()
+    var creating = m === 'POST' && (u === '/notes/api/notes' || u === '/notes/api/notebooks')
+    if (!data || (creating ? !data.id : data.success !== true)) throw new Error('WRITE NOT CONFIRMED')
+    if (b && b.expected_content_version != null && (!Number.isSafeInteger(data.content_version) || data.content_version !== b.expected_content_version + 1)) throw new Error('INVALID NOTE VERSION')
+    return data
   }
 
   async function masterKey () { try { return await OneGyCrypto.getMasterKeyFromSession() } catch (e) { return null } }
@@ -212,7 +216,7 @@
   // ---- Crypto (reuse) ------------------------------------------------------
   // Tags: an encrypted JSON array of {name}, under the note key like the title.
   async function decTags (n, nk) {
-    try { var list = JSON.parse(await OneGyCrypto.decryptFileName(n.encrypted_tags, n.tags_nonce, nk)); return Array.isArray(list) ? list.map(function (t) { return String((t && t.name) || '').slice(0, 40) }).filter(Boolean).slice(0, 20) : [] } catch (e) { return [] }
+    try { var list = JSON.parse(await OneGyCrypto.decryptFileName(n.encrypted_tags, n.tags_nonce, nk)); return Array.isArray(list) ? list.map(function (t) { return String((t && t.name) || '').slice(0, 40) }).filter(Boolean).slice(0, 20) : null } catch (e) { return null }
   }
   // Unwrapped note keys and decrypted titles and tags, by note id and the ciphertext they came from: a list reload
   // only decrypts what changed (memory only, like everything else decrypted here).
@@ -228,7 +232,7 @@
   async function decTitle (n, mk) {
     var sig = n.encrypted_note_key + '|' + (n.encrypted_title || '') + '|' + (n.encrypted_tags || ''), hit = titleCache.get(n.id)
     if (hit && hit.sig === sig) { n._tags = hit.tags; return hit.title }
-    n._tags = []
+    n._tags = n.encrypted_tags ? null : []
     try {
       var nk = await noteKeyOf(n, mk)
       if (n.encrypted_tags && n.tags_nonce) n._tags = await decTags(n, nk)
@@ -341,6 +345,7 @@
       loadedView = S.view
       lsSet(LS_VIEW, String(S.view))
       renderList(null, fresh)
+      if (S.query.trim().length > 1) indexBodies()
       if (!S.noteId && (!editorEl.firstElementChild || editorEl.querySelector('.nt-empty-editor, .nt-ed-skel'))) editorEl.innerHTML = emptyEditor()
     } catch (e) { if (seq === loadNotesSeq) { clearEditorSkeleton(); listItemsEl().innerHTML = errState('Could not load notes.') } }
   }
@@ -553,7 +558,7 @@
     S.dirty = false
     destroyCanvas()
     S.noteKey = null; S.meta = null; S.ver = null; S.currentType = null; S.editorReady = false
-    if (editorEl) editorEl.innerHTML = html == null ? '' : html
+    if (editorEl) { editorEl.inert = false; editorEl.innerHTML = html == null ? '' : html }
   }
 
   // ---- Opened notes, kept in memory ------------------------------------------
@@ -651,6 +656,9 @@
         if (seq !== S.openSeq) return
         if (freshTitle) { S.titles[id] = freshTitle; n._title = freshTitle }
       }
+      // Pair editable tags with the same revision and key as the body, even if the list is stale.
+      d._tags = d.encrypted_tags ? await decTags(d, noteKey) : []
+      if (seq !== S.openSeq) return
       var content = got.content
       if (content == null) {
         content = d.encrypted_content ? await decContent(d.encrypted_content, noteKey) : ''
@@ -659,6 +667,10 @@
       }
       if (d.note_type === 'canvas') await (engine || loadCanvasEngine().catch(function () {})) // renderCanvasNote reports a failed load
       if (seq !== S.openSeq || S.pendingOpenId !== id) return
+      if (n.content_version < d.content_version) {
+        Object.assign(n, d)
+        patchRow(n)
+      }
       S.noteKey = noteKey; S.meta = d; S.ver = d.content_version || 1; S.saveBytes = (d.encrypted_content || '').length || d.size || 0
       if (d.note_type === 'canvas') {
         var canvasData
@@ -874,7 +886,7 @@
     $('ntBody').addEventListener('dragend', function () { ownDrag = false })
     $('ntBody').addEventListener('dragover', function (event) { event.preventDefault() })
     $('ntBody').addEventListener('drop', documentDrop)
-    $('ntImageInput').onchange = function () { insertDocumentImages(imageFiles(this.files)); this.value = '' }
+    $('ntImageInput').onchange = function () { if (this.isConnected) insertDocumentImages(imageFiles(this.files)); this.value = '' }
     S.editorReady = true
   }
   // ---- Document editing behaviour ------------------------------------------
@@ -1303,18 +1315,21 @@
   function documentInlineSize () { var el = $('ntBody'); return el ? (el.innerHTML || '').length : 0 }
   function budgetToast () { toast('Note is full (limit ' + mbLabel(NOTES_INLINE_BUDGET_BYTES) + '). Remove an image first', 'error') }
   // One after the other, so several pictures land in the order they were picked.
-  async function insertDocumentImages (files) { for (var i = 0; i < files.length; i++) await insertDocumentImage(files[i]) }
-  async function insertDocumentImage (file) {
-    if (!file || file.size > NOTES_IMAGE_MAX_BYTES) { toast('Image too large (max ' + mbLabel(NOTES_IMAGE_MAX_BYTES) + ')', 'error'); return }
-    var sourceId = S.noteId, sourceSeq = S.openSeq, sourceBody = $('ntBody'), dataUrl = ''
-    // Shrunk first (FxCanvas.shrinkImage): the picture is stored in the note body, which every save uploads whole.
-    try { dataUrl = await (await loadCanvasEngine()).shrinkImage(file) } catch (e) {}
-    if (S.noteId !== sourceId || S.openSeq !== sourceSeq || !sourceBody || !sourceBody.isConnected || sourceBody !== $('ntBody')) return
-    if (!dataUrl) { toast('Could not read image', 'error'); return }
-    // A per-image cap with no total budget lets a note grow past the server
-    // limit one image at a time, and every save after that is a hard 413.
-    if (documentInlineSize() + dataUrl.length > NOTES_INLINE_BUDGET_BYTES) { budgetToast(); return }
-    insertSanitizedHtml('<img src="' + esc(dataUrl) + '" alt="' + esc(file.name || 'Image') + '">'); markDirty()
+  async function insertDocumentImages (files) {
+    var sourceId = S.noteId, sourceSeq = S.openSeq, sourceBody = $('ntBody')
+    function current () { return S.noteId === sourceId && S.openSeq === sourceSeq && sourceBody && sourceBody.isConnected && sourceBody === $('ntBody') && !editorEl.inert }
+    for (var i = 0; i < files.length && current(); i++) {
+      var file = files[i], dataUrl = ''
+      if (!file || file.size > NOTES_IMAGE_MAX_BYTES) { toast('Image too large (max ' + mbLabel(NOTES_IMAGE_MAX_BYTES) + ')', 'error'); continue }
+      // Shrunk first (FxCanvas.shrinkImage): the picture is stored in the note body, which every save uploads whole.
+      try { dataUrl = await (await loadCanvasEngine()).shrinkImage(file) } catch (e) {}
+      if (!current()) return
+      if (!dataUrl) { toast('Could not read image', 'error'); continue }
+      // A per-image cap with no total budget lets a note grow past the server
+      // limit one image at a time, and every save after that is a hard 413.
+      if (documentInlineSize() + dataUrl.length > NOTES_INLINE_BUDGET_BYTES) { budgetToast(); continue }
+      insertSanitizedHtml('<img src="' + esc(dataUrl) + '" alt="' + esc(file.name || 'Image') + '">'); markDirty()
+    }
   }
   // Through execCommand, so a paste or drop is one undo step (direct DOM edits
   // are invisible to the browser's undo stack and corrupt it).
@@ -1527,7 +1542,7 @@
         var r = await apiSend('PUT', '/notes/api/notes/' + encodeURIComponent(snap.id), fields)
         // Inside the queue, so the next queued write already sends this version.
         cacheNoteWrite(snap.id, fields, r, body)
-        applyMetadataVersion(snap.id, { content_version: r.content_version || (snap.ver + 1) })
+        applyMetadataVersion(snap.id, r)
         return r
       })
       if (!resp) { S.saveAgain = true; setSaveState('Unsaved'); return }
@@ -1675,18 +1690,22 @@
   // The open note can be outside the list on screen (another notebook's view): its fetched copy stands in.
   function noteById (id) { return S.notes.filter(function (x) { return x.id === id })[0] || (S.meta && S.meta.id === id ? S.meta : null) }
 
-  function noteVersion (id) {
+  function noteVersion (id, row) {
     if (S.noteId === id && S.ver) return S.ver
-    var n = noteById(id)
-    return (n && n.content_version) || 1
+    var n = noteById(id) || row
+    if (!n || !n.content_version) throw new Error('MISSING NOTE VERSION')
+    return n.content_version
   }
 
   // Waits its turn behind any in-flight save and only then reads the version.
-  function putMetadata (id, payload) {
+  function putMetadata (id, payload, row) {
+    // A move can remove the row from the list while an earlier write is still queued.
+    row = row || noteById(id)
     return queueWrite(async function () {
-      payload.expected_content_version = noteVersion(id)
+      payload.expected_content_version = noteVersion(id, row)
       var resp = await apiSend('PUT', '/notes/api/notes/' + encodeURIComponent(id), payload)
       cacheNoteWrite(id, payload, resp)
+      if (row && row.content_version === payload.expected_content_version) row.content_version = resp.content_version
       // A note opened during this PUT may have a different body from the list version we pinned.
       if (S.noteId !== id || S.ver === payload.expected_content_version) applyMetadataVersion(id, resp)
       return resp
@@ -1716,8 +1735,9 @@
 
   // Trashing the open note while it has unsaved edits would silently lose them.
   async function flushIfOpen (id) {
-    if (S.noteId !== id || !S.dirty) return true
+    if (S.noteId !== id) return true
     if (S.canvas && S.canvas.flush) S.canvas.flush()
+    if (!S.dirty) return true
     await saveNote()
     return !S.dirty
   }
@@ -1769,8 +1789,9 @@
   }
 
   async function editTagsById (id) {
-    var n = noteById(id); if (!n) return
+    var n = S.noteId === id ? S.meta : noteById(id); if (!n) return
     var mk = await masterKey(); if (!mk) { toast('Unlock your keys first', 'error'); return }
+    if (n.encrypted_tags && !n._tags) { toast('Could not decrypt tags', 'error'); return }
     var typed = await openPrompt('Tags (separate with commas)', 'work, ideas, to read', (n._tags || []).join(', ')); if (typed == null) return
     var tags = typed.split(',').map(function (tag) { return tag.trim().replace(/^#/, '').slice(0, 40) }).filter(function (tag, i, all) { return tag && all.indexOf(tag) === i }).slice(0, 20)
     var was = n._tags || [], applied = false
@@ -1977,22 +1998,30 @@
     if (!inView(n)) dropFromList(id)
     renderList()
     try {
-      await putMetadata(id, { notebook_id: notebookId })
+      await putMetadata(id, { notebook_id: notebookId }, n)
       toast('Note moved', 'success')
     } catch (e) { setNoteField(n, 'notebook_id', from); undo(); toast('Could not move note', 'error') }
   }
 
   async function trashNoteById (id) {
     var n = noteById(id); if (!n) return
-    if (!(await flushIfOpen(id))) { toast('Save the note before moving it to trash', 'error'); return }
+    if (!(await flushIfOpen(id)) || (S.noteId === id && S.dirty)) { toast('Save the note before moving it to trash', 'error'); return }
+    if (S.noteId === id) editorEl.inert = true
     var undo = listSnapshot()
     dropFromList(id); S.trashCount++; nbCount(n.notebook_id, -1)
     renderList()
     try {
       await apiSend('DELETE', '/notes/api/notes/' + encodeURIComponent(id), null)
       toast('Moved to trash', 'success')
-      clearEditorIfOpen(id); dropCachedNote(id)
-    } catch (e) { undo(); toast('Could not delete note', 'error') }
+      dropCachedNote(id)
+      if (S.noteId === id && S.dirty) {
+        clearTimeout(S.saveTimer); S.saveBlocked = true
+        showBlockedState('Note moved to trash. Keep a copy of your edits.'); return
+      }
+      clearEditorIfOpen(id)
+    } catch (e) { undo(); toast('Could not delete note', 'error') } finally {
+      if (S.noteId === id) editorEl.inert = false
+    }
   }
 
   function confirmDanger (title, message, action) {

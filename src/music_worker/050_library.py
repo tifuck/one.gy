@@ -3,7 +3,7 @@
 # identity (song_isrcs, song_aliases) and inventory (files) tables. v8 re-keys
 # songs.norm_key with the tags that name another track (song_norm_key).
 
-LIB_SCHEMA_VERSION = '8'
+LIB_SCHEMA_VERSION = '9'
 LIB_LOCK = threading.Lock()
 
 _LIB_TABLES = '''
@@ -88,16 +88,21 @@ def lib_init():
     with LIB_LOCK:
         conn = lib_connect()
         try:
-            conn.executescript(_LIB_TABLES)
+            # Readers switch from scanning disk to files as soon as that table
+            # is visible. Keep its creation and the legacy inventory atomic.
+            conn.executescript('BEGIN IMMEDIATE;\n' + _LIB_TABLES)
             for table, columns in _LIB_NEW_COLUMNS.items():
                 have = {row['name'] for row in conn.execute(f'PRAGMA table_info({table})')}
                 for column, kind in columns.items():
                     if column not in have:
                         conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {kind}')
-            conn.executescript(_LIB_INDEXES)
-            conn.executescript(_LIB_CATALOG_TRIGGERS)
+            # executescript would first commit the open transaction.
+            for statement in (_LIB_INDEXES + _LIB_CATALOG_TRIGGERS).splitlines():
+                if statement.strip():
+                    conn.execute(statement)
             old = conn.execute("SELECT value FROM _meta WHERE key = 'schema_version'").fetchone()
-            if old and old['value'] == '7':
+            if not old or old['value'] != LIB_SCHEMA_VERSION:
+                _lib_inventory(conn)
                 _lib_rekey(conn)
             conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES ('schema_version', ?)", [LIB_SCHEMA_VERSION])
             conn.commit()
@@ -105,8 +110,32 @@ def lib_init():
             conn.close()
 
 
+def _lib_inventory(conn):
+    """Backfill playable legacy songs, including libraries already upgraded empty."""
+    import stat
+    missing = {r['id']: r['duration_ms'] for r in conn.execute('''
+        SELECT id, duration_ms FROM songs WHERE NOT EXISTS
+        (SELECT 1 FROM files WHERE files.song_id = songs.id)''')}
+    if not missing:
+        return
+    with os.scandir(SONGS_DIR) as entries:
+        for entry in entries:
+            if entry.name not in missing or not entry.is_dir(follow_symlinks=False):
+                continue
+            for ext in ('opus', 'm4a'):
+                rel = f'songs/{entry.name}/audio.{ext}'
+                try:
+                    info = os.stat(os.path.join(LIB_DIR, rel), follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_size:
+                    conn.execute('INSERT INTO files (song_id, path, duration_ms, size, source) VALUES (?, ?, ?, ?, ?)',
+                                 [entry.name, rel, missing[entry.name], info.st_size, 'legacy'])
+                    break
+
+
 def _lib_rekey(conn):
-    """v7 -> v8: recompute every identity key; the artist part is kept."""
+    """Recompute every identity key; the artist part is kept."""
     changed = 0
     for row in conn.execute('SELECT id, title, version_type, norm_key FROM songs WHERE norm_key IS NOT NULL').fetchall():
         key = song_norm_key(int(row['norm_key'].split(':', 1)[0]), row['title'], row['version_type'] or 'original')
@@ -169,16 +198,16 @@ def lib_songs_by_norm(norm_key):
 
 
 def lib_norm_keys(artist_dz):
-    """{identity key: [duration s]} of every song held for one artist."""
+    """{identity key: [(duration s, ISRC)]} of every song held for one artist."""
     if not os.path.isfile(LIB_DB):
         return {}
     conn = lib_connect()
     try:
         prefix = f'{int(artist_dz)}:'
         held = {}
-        for r in conn.execute("SELECT norm_key, duration_ms FROM songs WHERE norm_key >= ? AND norm_key < ?",
+        for r in conn.execute("SELECT norm_key, duration_ms, isrc FROM songs WHERE norm_key >= ? AND norm_key < ?",
                               [prefix, prefix + '\uffff']):
-            held.setdefault(r['norm_key'], []).append((r['duration_ms'] or 0) / 1000)
+            held.setdefault(r['norm_key'], []).append(((r['duration_ms'] or 0) / 1000, r['isrc']))
         return held
     finally:
         conn.close()

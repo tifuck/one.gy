@@ -105,13 +105,18 @@ def _sync_parse_spec(data):
     folder_id, error = _sync_int_field(data, 'folder_id')
     if error:
         return None, error
-    base_version, error = _sync_int_field(data, 'base_content_version')
+    require_snapshot = 'snapshot_base_content_version' in data
+    if require_snapshot and ('base_content_version' in data or not data.get('replace_file_id')):
+        return None, _sync_error(400, 'bad_request', 'Expected a guarded replace', field='snapshot_base_content_version')
+    base_version, error = _sync_int_field(data, 'snapshot_base_content_version' if require_snapshot else 'base_content_version')
     if error:
         return None, error
     _wrap, error = _sync_folder_link_wrap(data)
     if error:
         return None, error
     spec = {key: data.get(key) or None for key in _SYNC_META_KEYS}
+    if require_snapshot:
+        spec['require_snapshot'] = True
     spec.update(upload_id=upload_id, mode=mode, folder_id=folder_id or None,
                 replace_file_id=data.get('replace_file_id') or None,
                 base_content_version=base_version, file_id=data.get('file_id') or None)
@@ -444,6 +449,8 @@ def _sync_replace_file(spec, payload_path, sums, thumbnail_part, thumbnail_nonce
         if delta > 0 and not db.session.get(User, uid).has_storage_available(delta):
             return _sync_error(413, 'quota_exceeded', 'Storage limit exceeded'), None
         version = _snapshot_file_version(file, disk_size)
+        if version is None and spec.get('require_snapshot'):
+            return _sync_error(409, 'snapshot_unavailable', 'Cannot retain the previous version'), None
         filename = file.filename
         try:
             storage.store_file_staged(filename, payload_path)
@@ -809,7 +816,7 @@ def apiv1_sync_upload_session_create():
                 file_id=spec['file_id'] or str(uuid.uuid4()), folder_id=spec['folder_id'],
                 replace_file_id=spec['replace_file_id'], base_content_version=spec['base_content_version'],
                 mode=spec['mode'], chunk_count=chunk_count, cipher_size=cipher_size, cipher_sha256=cipher_sha256,
-                header_b64=header_b64, meta_json=json.dumps({key: spec[key] for key in _SYNC_META_KEYS}),
+                header_b64=header_b64, meta_json=json.dumps({key: spec[key] for key in _SYNC_META_KEYS + ('require_snapshot',) if key in spec}),
                 parts_received='[]', expires_at=_sync_session_expiry(), state='open')
             db.session.add(session)
             db.session.commit()

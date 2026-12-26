@@ -214,10 +214,14 @@ func (r *Runner) Resolve(ctx context.Context, row *state.IssueRow, act, name str
 		return nil // the app shows the items
 	case v.Kind == "mass_delete":
 		side, _ := v.Detail["side"].(string)
+		if v.review == "" || (side != "local" && side != "remote") {
+			return ErrBadAction
+		}
 		ans := "restore"
 		if (side == "local") == (alias == "keep_local") {
 			ans = "apply" // that side's state wins: propagate its deletes
 		}
+		ans += ":" + v.review
 		r.mu.Lock()
 		if side == "local" {
 			r.massLocal = ans
@@ -368,6 +372,34 @@ func (r *Runner) ResolveAll(ctx context.Context) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// reviewedPlan first reconstructs the questions without answers. Only an
+// exact match authorizes applying a decision, including a restore.
+func reviewedPlan(in *reconcile.Input) *reconcile.Plan {
+	cfg := in.Config
+	if cfg.MassDeleteLocal == "" && cfg.MassDeleteRemote == "" {
+		return reconcile.Reconcile(in)
+	}
+	check := *in
+	check.Config.MassDeleteLocal, check.Config.MassDeleteRemote = "", ""
+	plan := reconcile.Reconcile(&check)
+	for _, is := range plan.Issues {
+		if is.Kind != "mass_delete" || is.Review == "" {
+			continue
+		}
+		if is.Detail["side"] == "local" {
+			if action, review, ok := strings.Cut(cfg.MassDeleteLocal, ":"); ok && review == is.Review {
+				check.Config.MassDeleteLocal = action
+			}
+		} else if action, review, ok := strings.Cut(cfg.MassDeleteRemote, ":"); ok && review == is.Review {
+			check.Config.MassDeleteRemote = action
+		}
+	}
+	if check.Config.MassDeleteLocal == "" && check.Config.MassDeleteRemote == "" {
+		return plan
+	}
+	return reconcile.Reconcile(&check)
 }
 
 // applyActions runs the queued keep_* decisions against the current state.

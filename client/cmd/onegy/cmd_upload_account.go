@@ -75,7 +75,7 @@ func signedInUpload(a cliArgs) (bool, error) {
 // file it points to, under its own name.
 func uploadPaths(files []string) (paths, names []string, err error) {
 	for _, f := range files {
-		p, err := filepath.Abs(f)
+		p, err := uploadPath(f)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -286,9 +286,13 @@ func reportTransfer(t transferView) bool {
 	name := sanitizeTerminalText(t.Path)
 	switch {
 	case t.State == "done" && t.Result != nil:
-		fmt.Printf("Uploaded: %s\n", sanitizeTerminalText(t.Result.Path))
+		msg := fmt.Sprintf("Uploaded: %s\n", sanitizeTerminalText(t.Result.Path))
 		if s := backupText(t.Result.BackupStatus); s != "" {
-			fmt.Printf("Backup:   %s\n", s)
+			msg += fmt.Sprintf("Backup:   %s\n", s)
+		}
+		if _, err := fmt.Print(msg); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: could not print upload result: %v\n", err)
+			return false
 		}
 		return true
 	case t.State == "cancelled":

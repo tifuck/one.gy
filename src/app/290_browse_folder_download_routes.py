@@ -236,6 +236,8 @@ def browse_folder_download_subfolder(share_token, subfolder_id, foldername=None)
     # Bulk-load the folder subtree + all its files up front (O(depth)+2 queries
     # instead of 2 per folder), then walk the in-memory maps in the same DFS
     # order as the old recursive version.
+    folder_parents = {}
+
     def collect_subfolder_files(root_id):
         files_to_zip = []
         root_obj = db.session.get(Folder, root_id)
@@ -263,6 +265,7 @@ def browse_folder_download_subfolder(share_token, subfolder_id, foldername=None)
                 if fld_obj.id in seen:
                     continue
                 seen.add(fld_obj.id)
+                folder_parents[fld_obj.id] = fld_obj.parent_id
                 fld_e2e_boundary = _e2e_upload_boundary_for_folder(fld_obj)
                 for file in files_by_folder.get(fld_obj.id, []):
                     # AUDIT FIX P1: never ZIP an expired file through a folder token.
@@ -318,14 +321,12 @@ def browse_folder_download_subfolder(share_token, subfolder_id, foldername=None)
     safe_name = secure_filename(subfolder.name)
     zip_filename = f'{safe_name}.zip'
     # The slot now belongs to the response (released when the stream ends).
-    response = _zip_stream_response(files_to_zip, pre_skipped, zip_filename, '[BROWSE DOWNLOAD]', zip_reservation)
+    response = _zip_stream_response(files_to_zip, pre_skipped, zip_filename, '[BROWSE DOWNLOAD]', zip_reservation,
+                                    subfolder.id, folder_parents)
     # AUDIT FIX H5: a ZIP with zero real files must not be returned as a clean 200.
     if response is None:
         print('[BROWSE DOWNLOAD] Error creating subfolder ZIP: NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
         abort(500)
-
-    # Track subfolder + its sub-folder download counts (cascading)
-    increment_folder_download_counts(subfolder.id)
     return response
 
 def _client_zip_file_fields(f, is_owner, share_token):
@@ -394,6 +395,7 @@ def browse_folder_download_all(share_token):
                 queue.append(child.id)
 
     reachable_ids = list(path_prefixes.keys())
+    folder_parents = {fid: subtree_folder_map[fid].parent_id for fid in reachable_ids}
     all_files = File.query.filter(
         File.folder_id.in_(reachable_ids),
         File.is_temp_upload == False,
@@ -444,14 +446,12 @@ def browse_folder_download_all(share_token):
     safe_name = secure_filename(folder.name)
     zip_filename = f'{safe_name}.zip'
     # The slot now belongs to the response (released when the stream ends).
-    response = _zip_stream_response(files_to_zip, pre_skipped, zip_filename, '[BROWSE DOWNLOAD]', zip_reservation)
+    response = _zip_stream_response(files_to_zip, pre_skipped, zip_filename, '[BROWSE DOWNLOAD]', zip_reservation,
+                                    folder.id, folder_parents)
     # AUDIT FIX H5: a ZIP with zero real files must not be returned as a clean 200.
     if response is None:
         print('[BROWSE DOWNLOAD] Error creating download-all ZIP: NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
         abort(500)
-
-    # Track folder + sub-folder download counts (cascading)
-    increment_folder_download_counts(folder.id)
     return response
 
 @app.route('/f/<share_token>/track-folder-download', methods=['POST'])
@@ -578,6 +578,8 @@ def browse_folder_download_selected(share_token):
     # Bulk-load the subtree + files up front, then walk in-memory in the same
     # DFS order as the old recursive version (2 queries per folder -> 2 per
     # selected folder).
+    folder_parents = {}
+
     def collect_folder_files_for_zip(root_id, path_prefix=''):
         result = []
         root_obj = db.session.get(Folder, root_id)
@@ -605,6 +607,7 @@ def browse_folder_download_selected(share_token):
                 if fld_obj.id in seen:
                     continue
                 seen.add(fld_obj.id)
+                folder_parents[fld_obj.id] = fld_obj.parent_id
                 fld_e2e_boundary = _e2e_upload_boundary_for_folder(fld_obj)
                 for f in files_by_folder.get(fld_obj.id, []):
                     # AUDIT FIX P1: never ZIP an expired file through a folder token.
@@ -679,35 +682,10 @@ def browse_folder_download_selected(share_token):
     safe_name = secure_filename(folder.name)
     # The slot now belongs to the response (released when the stream ends).
     response = _zip_stream_response(files_to_download, pre_skipped, f'{safe_name}_selected.zip',
-                                    '[BROWSE DOWNLOAD]', zip_reservation)
+                                    '[BROWSE DOWNLOAD]', zip_reservation,
+                                    folder.id, folder_parents)
     # AUDIT FIX H5: do not return a ZIP with zero real files as a clean 200.
     if response is None:
         print('[BROWSE DOWNLOAD] ZIP error: NO FILES COULD BE ADDED TO THE DOWNLOAD ARCHIVE')
         abort(500)
-
-    # Track download counts: increment root folder + cascade each selected sub-folder
-    try:
-        # AUDIT FIX D8: atomic SQL increment (was a Python read-modify-write
-        # that lost concurrent updates).
-        Folder.query.filter(Folder.id == folder.id).update(
-            {Folder.download_count: db.func.coalesce(Folder.download_count, 0) + 1},
-            synchronize_session=False
-        )
-        db.session.commit()
-        print(f'[BROWSE DOWNLOAD] Incremented download count for root folder {folder.id} to {folder.download_count}')
-    except Exception as e:
-        db.session.rollback()
-        print(f'[BROWSE DOWNLOAD] Warning: Failed to increment root folder download count: {e}')
-    counted_folder_ids = set()
-    for fid in folder_ids:
-        try:
-            fid_int = int(fid)
-        except (ValueError, TypeError):
-            continue
-        if fid_int in counted_folder_ids:
-            continue
-        counted_folder_ids.add(fid_int)
-        # AUDIT FIX P2: only count folders that were actually downloadable.
-        if _shared_subfolder_available(fid_int, folder):
-            increment_folder_download_counts(fid_int)
     return response

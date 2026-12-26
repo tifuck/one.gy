@@ -93,8 +93,6 @@ function rowEl(direction, cls) {
 // settled: the row is drawn with the list (a new tab), not for a file that just started.
 function transferRow(t, wake, settled) {
   const r = rowEl(t.direction);
-  r.name.textContent = basename(t.path);
-  r.name.title = t.path;
   let actKey = null;
   let shown = { text: null, state: null, at: 0 };
   let born = settled ? -Infinity : null; // when the row first showed the transfer running
@@ -108,6 +106,8 @@ function transferRow(t, wake, settled) {
     if (young) wake(SETTLE - (now - born));
     const plain = young && v.state === 'active' && !transferWaits(v);
     r.el.classList.toggle('is-young', plain);
+    set(r.name, basename(v.path));
+    if (r.name.title !== v.path) r.name.title = v.path;
     set(r.where, whereOf(v));
     set(r.amount, live && !plain ? `${Math.floor(pct)}% of ${bytes(v.size)}` : bytes(v.size));
     r.bar.style.transform = `scaleX(${v.state === 'done' ? 1 : pct / 100})`;

@@ -186,7 +186,7 @@ class _StorageManagerScrub:
                     PendingRemoteDelete.last_attempt < _now - self.DEFERRED_DELETE_RETRY_COOLDOWN,
                 ),
             )
-            .values(last_attempt=_now)
+            .values(last_attempt=_now.replace(microsecond=0))
             # The default 'auto' session sync re-evaluates this WHERE
             # in Python against loaded rows (naive DB datetimes vs the
             # aware _now) and raises, failing every retried tombstone.
@@ -203,6 +203,7 @@ class _StorageManagerScrub:
             'category': item.category,
             'file_id': item.file_id,
             'generation': item.generation,
+            'claim': _now.replace(microsecond=0),
             'target': set(target_node_ids),
             'deleted': set(deleted_node_ids),
             'vanished': vanished,
@@ -210,6 +211,15 @@ class _StorageManagerScrub:
             'attempt_nodes': attempt_nodes,
             'unreachable_nodes': set(unreachable_node_ids),
         })
+
+    def _claimed_remote_delete(self, entry, for_update=False):
+        query = PendingRemoteDelete.query.filter_by(
+            id=entry['id'], category=entry['category'], file_id=entry['file_id'],
+            generation=entry['generation'], last_attempt=entry['claim'],
+            target_node_ids=json.dumps(sorted(entry['target'])))
+        if for_update:
+            query = query.with_for_update()
+        return query.populate_existing().first()
 
     def _attempt_pending_remote_delete(self, entry, backends_snapshot):
         """Phase B (UNLOCKED): delete one tombstone's object on its target nodes. Returns the backend error count."""
@@ -235,36 +245,6 @@ class _StorageManagerScrub:
         # leaving the scrub's 7-day reverify floor to self-heal very slowly).
         # Drop the stale tombstone instead of deleting. NULL generation =
         # legacy tombstone: keep the old delete-anyway behavior.
-        if entry.get('generation'):
-            _stale = False
-            try:
-                with db.session.no_autoflush:
-                    _live = self._current_delete_generation(entry['category'], entry['file_id'])
-                if _live is not None and _live != entry['generation']:
-                    _stale = True
-            except Exception as _gen_err:
-                # AUDIT FIX (finding 9): a generation-lookup ERROR used to
-                # fail open ('proceeding with delete') — an unknown DB
-                # state authorised deleting remote bytes, which could
-                # destroy a re-created object's only copies. Fail closed:
-                # defer this cycle without burning retry budget; the next
-                # cycle re-checks with a healthy DB.
-                print(f'[STORAGE] Generation check failed for {entry["category"]}/{entry["file_id"]}; '
-                      f'DEFERRING remote delete this cycle (fail-closed): {_gen_err}')
-                entry['generation_check_failed'] = True
-                entry['newly_deleted'] = set()
-                entry['attempt_error_count'] = 0
-                entry['attempt_unreachable_count'] = 0
-                return errors
-            if _stale:
-                print(f'[STORAGE] AUDIT FIX H4: skipping deferred delete for '
-                      f"{entry['category']}/{entry['file_id']}: live row generation differs from the "
-                      f'tombstone (object re-created after delete); dropping stale tombstone')
-                entry['stale_tombstone'] = True
-                entry['newly_deleted'] = set()
-                entry['attempt_error_count'] = 0
-                entry['attempt_unreachable_count'] = 0
-                return errors
         for nid in entry['attempt_nodes']:
             backend = backends_snapshot.get(nid)
             if not backend:
@@ -277,6 +257,26 @@ class _StorageManagerScrub:
                 if not acquired:
                     attempt_deferred_count += 1
                     continue
+                # Reservation refreshed the DB snapshot. Re-creation can cancel
+                # even a NULL-generation tombstone or restore identical bytes.
+                try:
+                    db.session.rollback()
+                    item = self._claimed_remote_delete(entry)
+                    if not item or nid in (self._decode_pending_remote_delete_node_ids(item.deleted_node_ids) or set()):
+                        attempt_deferred_count += 1
+                        continue
+                    if item.generation:
+                        live = self._current_delete_generation(item.category, item.file_id)
+                        if live is not None and live != item.generation:
+                            print(f'[STORAGE] Skipping deferred delete for {disk_id}: live generation changed')
+                            entry['stale_tombstone'] = True
+                            break
+                except Exception as e:
+                    entry['generation_check_failed'] = True
+                    print(f'[STORAGE] Deferring remote delete: claim recheck failed for {disk_id}: {e}')
+                    break
+                finally:
+                    db.session.rollback()
                 backend.delete(entry['category'], entry['file_id'])
                 newly_deleted.add(nid)
             except Exception as e:
@@ -307,7 +307,7 @@ class _StorageManagerScrub:
             try:
                 _now2 = datetime.now(timezone.utc)
                 for entry in work:
-                    item = db.session.get(PendingRemoteDelete, entry['id'])
+                    item = self._claimed_remote_delete(entry, for_update=True)
                     if item is None:
                         continue  # removed concurrently — nothing to persist
                     if entry.get('stale_tombstone'):

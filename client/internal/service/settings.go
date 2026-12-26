@@ -183,6 +183,8 @@ func (s *Service) settingsSet(ctx context.Context, params json.RawMessage) (any,
 	if err := ipc.Params(params, &in); err != nil {
 		return nil, err
 	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 	cur := s.settings()
 	next := cur
 	if err := applyPatch(cur, in.Patch, &next); err != nil {

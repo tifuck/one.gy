@@ -23,7 +23,7 @@ def regenerate_file_link(file_id):
         return _backup_read_only_error()
 
     rewrite_lock = _acquire_file_rewrite_lock(file.id)
-    lifecycle_lock = work_dir = None
+    lifecycle_lock = publication_lock = work_dir = None
     try:
         # Copy the payload under the rewrite lock alone: copying a large file
         # while holding the owner's lifecycle lock stalled every upload, move
@@ -59,6 +59,10 @@ def regenerate_file_link(file_id):
             print(f'[ERROR] [FILE] Checksum mismatch on {staged[0]} during regenerate; refused')
             return jsonify({'error': 'FAILED TO REGENERATE LINK: FILE DATA UNAVAILABLE'}), 500
 
+        new_id = str(uuid.uuid4())
+        publication_lock = _acquire_file_rewrite_lock(new_id, timeout=0)
+        if publication_lock is None:
+            return _sync_busy()
         lifecycle_lock = _acquire_file_lifecycle_lock(file)
         # Fresh snapshot under the locks: a concurrent trash/delete must not
         # race the PK rotation below, and the staged copy must still be the
@@ -77,7 +81,6 @@ def regenerate_file_link(file_id):
         old_id = file.id
         old_filename = file.filename
         old_code = file.short_code
-        new_id = str(uuid.uuid4())
         new_filename = f'{new_id}.enc'
         new_short_code = generate_short_code() if file.short_code else None
 
@@ -223,6 +226,7 @@ def regenerate_file_link(file_id):
             return jsonify({'error': 'FAILED TO REGENERATE LINK: DATABASE ERROR'}), 500
     finally:
         _release_lifecycle_lock(lifecycle_lock)
+        _release_file_rewrite_lock(publication_lock)
         _release_file_rewrite_lock(rewrite_lock)
         if work_dir:
             shutil.rmtree(work_dir, ignore_errors=True)

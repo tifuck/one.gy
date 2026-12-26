@@ -45,6 +45,8 @@ class User(db.Model):
     sync_min_seq = db.Column(db.BigInteger, nullable=False, default=0, server_default='0')
     # Keep the previous payload as a hidden version on every content replace (377_file_versions.py).
     keep_file_versions = db.Column(db.Boolean, nullable=False, default=True, server_default='1')
+    # Milliseconds, like the player's started_at; only loaded during listen ingestion or clear.
+    music_history_cleared_ms = db.deferred(db.Column(db.BigInteger, nullable=True))
     
     def get_storage_used(self):
         """Calculate total storage used by this user in bytes: files and notes
@@ -1729,6 +1731,15 @@ class DownloadTotal(db.Model):
     """Singleton: completed transfers survive deletion of their File rows."""
     id = db.Column(db.Integer, primary_key=True)
     completed = db.Column(db.BigInteger, nullable=False, default=0)
+
+
+class SingleCopyObservation(db.Model):
+    """First consecutive monitoring sample with only one synced destination."""
+    id = db.Column(db.Integer, primary_key=True)
+    kind = db.Column(db.String(8), nullable=False)
+    item_id = db.Column(db.String(36), nullable=False)
+    since = db.Column(db.DateTime, nullable=False)
+    __table_args__ = (db.UniqueConstraint('kind', 'item_id', name='uq_single_copy_item'),)
 
 
 class SystemMetricSnapshot(db.Model):

@@ -982,7 +982,12 @@
   // order, so names and skips come out as they did one by one.
   var ZIP_POOL = 3
   var LIST_POOL = 4
-  async function clientZip (files, zipName, ticket, subfolderId, folderNames) {
+  function clientZip (files, zipName, ticket, subfolderId, folderNames) {
+    // Keep the page through CRC calculation and archive assembly, not just the fetches.
+    var job = buildClientZip(files, zipName, ticket, subfolderId, folderNames)
+    return typeof OneGyUpdate !== 'undefined' ? OneGyUpdate.hold(job) : job
+  }
+  async function buildClientZip (files, zipName, ticket, subfolderId, folderNames) {
     if (!files.length) { toast('No downloadable files', 'error'); return }
     prog.open(zipName || 'download.zip')
     var entries = []

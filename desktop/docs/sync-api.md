@@ -259,7 +259,10 @@ included, `is_trashed: true`), plus tombstones for hard deletes, ordered by `seq
 the oldest retained tombstone, or newer than the server's current seq (server
 restored or wiped) → `410 cursor_expired`. All items of one seq are always in
 the same page; one seq larger than `limit` (e.g. a big folder trash) is sent
-whole. Rows that predate the feed have `seq: 0` and only appear in `/tree`.
+whole. If a page exceeds the 64 MiB decode limit the engine takes a new
+paged `/tree` snapshot instead of advancing past a partial sequence. Rows that
+predate the feed have `seq: 0` and only appear in `/tree`. The engine sends
+`if_seq` even for zero when moving, renaming or trashing a node.
 
 Ordering guarantee: seqs are allocated under a per-user row lock held to
 commit, so a seq never becomes visible after a higher one.
@@ -294,7 +297,7 @@ current `seq` differs → `412` with `current`.
 | `POST /apiv1/sync/folders/<id>/move` | `{"parent_id": 3 or null, "if_seq"}` (no cycles → `400`; plaintext name already used in the target → `409 conflict`) |
 | `POST /apiv1/sync/folders/<id>/rename` | E2EE `{"encrypted_name", "name_nonce", "if_seq"}` (name key unchanged); standard `{"name", "if_seq"}` |
 | `POST /apiv1/sync/files/<id>/trash` | `{"if_seq"}` → soft delete, `trashed_by_device_id` set |
-| `POST /apiv1/sync/folders/<id>/trash` | `{"if_seq", "if_empty"?}` → soft delete of the subtree. With `if_empty: true` (duplicate-folder cleanup), live children cause `412 precondition_failed` instead. |
+| `POST /apiv1/sync/folders/<id>/trash` | `{"if_seq", "if_empty"?}` → soft delete of the subtree. With `if_empty: true` (all engine folder trashes, after individually sequence-checked child deletes), live children cause `412 precondition_failed` instead. |
 | `POST /apiv1/sync/files/<id>/restore` | `{}` (not in the trash → `404`) |
 | `POST /apiv1/sync/folders/<id>/restore` | `{}`; brings back what was trashed with the folder (not in the trash → `404`) |
 | `POST /apiv1/sync/files/<id>/meta` | `{"encrypted_meta", "meta_nonce", "if_content_version"}` (required; mismatch → `412`; E2EE files only) |
@@ -315,6 +318,14 @@ Upload answers (`node`) also carry `backup_status`: `pending`, `backed_up`, `fai
 `size` (above `remote_backup_max_gb`) or `unavailable`; other node lists do not.
 `encrypted_meta` + `meta_nonce` are optional but go together. Writes into a
 backup folder of another device → `403 read_only`.
+
+For both upload forms, a replace that must preserve the existing content
+sends `snapshot_base_content_version` **instead of** `base_content_version`.
+The version check is the same. If the previous payload cannot be kept (e.g.
+quota, cache miss or versioning disabled), the server refuses the swap with
+`409 snapshot_unavailable`. Sessions retain this requirement through commit.
+Older servers reject the missing ordinary version field; never retry a
+guarded replace as an ordinary one.
 
 ### `POST /apiv1/sync/files` (multipart, container ≤ `small_upload_max`)
 Fields: `upload_id`, `file_id`?, `folder_id` (empty = root), `mode`
@@ -444,7 +455,8 @@ When the owner keeps versions, every content replace (sync replace, website
 edit, version restore) keeps the previous content as a version. Versions are
 never nodes: they are not in `/tree`, `/changes`, listings, search or the trash.
 The live node's `content_version` / `seq` change as for any replace. Versions
-count toward quota (a version is skipped, not the replace, when it would not fit).
+count toward quota. An ordinary rewrite may skip a version when out of space
+or the previous payload is not cached; a guarded replace cannot.
 The server deletes versions beyond `file_version_retention_count` per file
 (default 10), older than `file_version_retention_days` (default 90), and those
 of hard-deleted files.

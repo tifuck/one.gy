@@ -762,45 +762,20 @@ def notes_create_note():
         try:
             _clear_pending_remote_deletes_for('notes', [n.id])
         except Exception:
-            storage.delete_note(n.id)
-            created_id = None
             return jsonify({'error': 'FAILED TO CREATE NOTE'}), 500
         repaired = storage.reconcile_note_to_local(n.id, verified_at=datetime.now(timezone.utc))
         if not repaired:
-            db.session.rollback()
-            storage.delete_note(n.id)
-            created_id = None
             return jsonify({'error': 'FAILED TO TRACK NOTE REPLICATION'}), 500
         if not _lock_live_notebook_for_placement(notebook_id, user_id):
-            db.session.rollback()
-            _release_lifecycle_lock(lifecycle_lock)
-            lifecycle_lock = None
-            storage.delete_note(n.id)
-            created_id = None
             return jsonify({'error': 'NOTEBOOK NOT FOUND'}), 404
-        try:
-            db.session.commit()
-            committed = True
-        except Exception:
-            db.session.rollback()
-            storage.delete_note(n.id)
-            created_id = None
-            raise
+        db.session.commit()
+        committed = True
         print(f'[NOTES] User {user_id} created note {n.id} (type={note_type}, size={content_size})')
         return jsonify({'id': n.id, 'note_type': note_type, 'created_at': _utc_aware(n.created_at).isoformat(), 'updated_at': _utc_aware(n.updated_at).isoformat(), 'size': n.size or 0, 'content_version': int(n.content_version or 1),
                         'etag': _notes_etag_header(_notes_etag(1, content_checksum, False, notebook_id, position))}), 201
-    except Exception:
-        if created_id and not committed:
-            try:
-                db.session.rollback()
-            except Exception:
-                pass
-            try:
-                storage.delete_note(created_id)
-            except Exception:
-                pass
-        raise
     finally:
+        if created_id and not committed:
+            _rollback_note_write(created_id)
         _release_lifecycle_lock(lifecycle_lock)
         _release_user_quota_lock(quota_lock)
 
@@ -853,8 +828,6 @@ def notes_update_note(note_id):
 
     content_update = 'encrypted_content' in data
     content_size = n.size or 0
-    content_staged = False
-    staging_id = None
 
     if content_update:
         try:
@@ -870,21 +843,18 @@ def notes_update_note(note_id):
         # Stage content to a per-request path so concurrent saves cannot share
         # the same .new file.
         staging_id = uuid.uuid4().hex
-        try:
-            storage.write_note_staged(n.id, encrypted_content, staging_id=staging_id)
-            content_staged = True
-        except Exception as e:
-            print(f'[NOTES] Error writing note file {n.id}: {e}')
-            return jsonify({'error': 'FAILED TO SAVE NOTE CONTENT'}), 500
-
         # Publication lock precedes quota everywhere: note rewrite -> quota.
-        # Staging is request-unique and may happen unlocked, but the DB generation
-        # change and final rename must be indivisible from local purge's view.
+        # Cover staging too: recovery must never discard an in-flight .new.
         note_lock = _acquire_note_rewrite_lock(note_id)
         quota_lock = None
         lifecycle_lock = None
         db_committed = False
         try:
+            try:
+                storage.write_note_staged(note_id, encrypted_content, staging_id=staging_id)
+            except Exception as e:
+                print(f'[NOTES] Error writing note file {note_id}: {e}')
+                return jsonify({'error': 'FAILED TO SAVE NOTE CONTENT'}), 500
             quota_lock = _acquire_user_quota_lock(user_id)
             _refresh_quota_snapshot()
             lifecycle_lock = _acquire_user_lifecycle_lock(user_id)
@@ -979,8 +949,7 @@ def notes_update_note(note_id):
             db.session.commit()
             db_committed = True
         except Exception:
-            db.session.rollback()
-            storage.rollback_staged_note(note_id, staging_id=staging_id)
+            _rollback_note_write(note_id, staging_id, content_checksum)
             raise
         finally:
             if not db_committed:
@@ -1557,22 +1526,13 @@ def notes_accept_pending(pending_id):
             db.session.rollback()
             return jsonify({'error': 'NOTEBOOK NOT FOUND'}), 404
         db.session.delete(pending)
-        try:
-            db.session.commit()
-        except Exception:
-            db.session.rollback()
-            raise
+        db.session.commit()
         payload_needs_cleanup = False
         print(f'[NOTES] User {user_id} accepted pending note {pending_id} -> note {n.id} from {pending.sender_username}')
         return jsonify({'success': True, 'note_id': n.id}), 201
     finally:
         if payload_needs_cleanup and note_id:
-            db.session.rollback()
-            try:
-                if not storage.delete_note(note_id):
-                    print(f'[ERROR] Could not clean uncommitted accepted-note payload {note_id}')
-            except Exception as e:
-                print(f'[ERROR] Could not clean uncommitted accepted-note payload {note_id}: {e}')
+            _rollback_note_write(note_id)
         _release_lifecycle_lock(lifecycle_lock)
         _release_user_quota_lock(quota_lock)
         _release_scoped_lock(pending_lock)

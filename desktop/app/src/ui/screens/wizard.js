@@ -51,10 +51,31 @@ function messageList(kind, items) {
 }
 
 export function mount(container, params = {}) {
+  let closed = false;
+  let cleanup;
+  async function start() {
+    fill(container, h('p', { class: 'rd-field-hint' }, 'Loading sync settings…'));
+    try {
+      const settings = await rpc('settings.get');
+      if (closed) return;
+      clear(container);
+      cleanup = wizard(container, params, settings.defaults);
+    } catch (err) {
+      if (!closed) fill(container, callout('bad', 'alert', err.message),
+        h('button', { type: 'button', class: 'rd-btn rd-btn-ghost', onclick: start }, 'Try again'));
+    }
+  }
+  start();
+  return () => { closed = true; if (cleanup) cleanup(); };
+}
+
+function wizard(container, params, defaults) {
   const platform = (store.version && store.version.platform) || 'linux';
   const w = {
-    cfg: newSyncConfig((store.settings && store.settings.defaults) || {}, platform),
-    ignoreText: newRules(),
+    cfg: newSyncConfig(defaults, platform),
+    rulesRoot: null,
+    originalRules: null,
+    ignoreText: null,
     initial: 'merge',
     validation: null,
     preview: null,
@@ -281,8 +302,9 @@ export function mount(container, params = {}) {
   // ---- 4. Local folder ------------------------------------------------------------
   // null: a newer check started meanwhile (another folder was picked).
   let validateSeq = 0;
-  async function validate(withRemote) {
+  async function validate(withRemote, includeRules = false) {
     const req = { local_path: w.cfg.local_path, type: w.cfg.type };
+    if (includeRules) req.include_ignore_rules = true;
     if (withRemote) req.remote_folder_id = w.cfg.type === 'full' ? null : w.cfg.remote_folder_id;
     const mine = ++validateSeq;
     const v = await rpc('syncs.validate', req).catch((err) => { if (mine === validateSeq) throw err; });
@@ -321,8 +343,14 @@ export function mount(container, params = {}) {
       if (!w.cfg.local_path) return;
       append(result, h('p', { class: 'rd-field-hint' }, 'Checking the folder…'));
       try {
-        const v = await validate(full);
+        const v = await validate(full, true);
         if (!v || here !== stepSeq) return;
+        const rules = v.ignore_rules ?? newRules();
+        if (v.ok && (w.rulesRoot !== w.cfg.local_path || w.originalRules !== rules)) {
+          w.rulesRoot = w.cfg.local_path;
+          w.originalRules = rules;
+          w.ignoreText = rules;
+        }
         fill(result, validationView(v, full));
         setReady(Boolean(v.ok));
       } catch (err) {
@@ -385,17 +413,26 @@ export function mount(container, params = {}) {
     const useDefault = w.cfg.type === 'backup'
       ? h('button', { type: 'button', class: 'rd-btn rd-btn-ghost rd-btn-sm', onclick: () => { w.backupCustom = false; go(index); } }, 'Use the default backup folder')
       : null;
+    const selected = h('p', { class: 'dk-selected' });
     const picker = treePicker({
       mode: 'folder',
       e2ee: w.cfg.encryption === 'e2ee',
       onChange: (sel) => {
+        if (here !== stepSeq) return;
+        if (!sel) {
+          clearTimeout(timer);
+          validateSeq += 1;
+          setReady(false);
+          clear(result);
+          selected.textContent = '';
+          return;
+        }
         w.cfg.remote_folder_id = sel.id;
         w.cfg.remote_path = sel.path;
         selected.textContent = `Selected: one.gy${sel.path === '/' ? ' (top level)' : sel.path}`;
         check();
       },
     });
-    const selected = h('p', { class: 'dk-selected' });
     append(content, h('p', { class: 'dk-lead' }, hint), picker.el, selected, useDefault, result);
   }
 
@@ -414,9 +451,11 @@ export function mount(container, params = {}) {
       h('div', { class: 'dk-btn-row' },
         h('button', { type: 'button', class: 'rd-btn rd-btn-ghost', onclick: () => { w.backupCustom = true; go(index); } }, icon('folder'), 'Choose another folder…')),
       result);
+    const here = stepSeq;
     onNext = async () => {
       fill(result, h('p', { class: 'rd-field-hint' }, 'Preparing the backup folder…'));
       const t = await rpc('syncs.backupTarget', { local_path: w.cfg.local_path, create: true });
+      if (here !== stepSeq) return false;
       w.cfg.remote_folder_id = t.folder_id;
       w.cfg.remote_path = t.path;
       const v = await validate(true);
@@ -431,19 +470,27 @@ export function mount(container, params = {}) {
   function stepFilter() {
     title.textContent = 'What to sync';
     const t = w.cfg.type;
+    const here = stepSeq;
     const f = syncFilter({
       text: w.ignoreText,
       type: t,
       localPath: t === 'mirror' ? '' : w.cfg.local_path,
       remoteFolderId: ['backup', 'archive'].includes(t) ? undefined : w.cfg.remote_folder_id,
       includeHidden: w.cfg.include_hidden_system,
-      onChange: (text) => { w.ignoreText = text; },
+      onChange: (text) => { if (here === stepSeq) w.ignoreText = text; },
     });
     append(content, f.el);
   }
 
   // ---- 7. Review: name, encryption, options, what will happen, start --------------------
-  const engineConfig = () => ({ ...w.cfg, name: w.cfg.name.trim(), ignore_rules: w.ignoreText });
+  const engineConfig = () => {
+    const config = { ...w.cfg, name: w.cfg.name.trim() };
+    if (w.ignoreText !== w.originalRules) {
+      config.ignore_rules = w.ignoreText;
+      config.original_ignore_rules = w.originalRules;
+    }
+    return config;
+  };
 
   function stepReview() {
     title.textContent = 'Review and start';
@@ -560,5 +607,5 @@ export function mount(container, params = {}) {
   }
 
   go(index);
-  return () => {};
+  return () => { stepSeq += 1; };
 }

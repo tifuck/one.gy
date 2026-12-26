@@ -25,6 +25,67 @@ class _StorageManagerNodes:
         print(f'[STORAGE] Pinned SSH host key fingerprint for node {node.name}: {fingerprint}')
         return True
 
+    def _backfill_cached_replica(self, category, item_id, node_id, cache_path):
+        """Publish only current bytes, never replacing a concurrent canonical copy."""
+        disk_id = self._inflight_remote_disk_id(category, item_id)
+        canonical = self._local_backend.get_path(category, disk_id)
+        model = self._REPLICA_MODELS[category]
+        if category == 'thumbnails':
+            fid, _, variant = item_id.rpartition('.')
+            key = dict(file_id=fid, thumb_type=variant)
+        else:
+            key = {'file_id' if category == 'files' else 'note_id': item_id}
+        lock = self._acquire_object_rewrite_lock(category, item_id)
+        stage = None
+        try:
+            stage = _acquire_scoped_lock(cache_path, prefix='cache_stage', timeout=0)
+            if not lock or not stage or os.path.lexists(canonical):
+                return
+            db.session.rollback()
+            generation = self._replication_generation(category, item_id)
+            if not generation or model.query.filter_by(node_id=node_id, **key).first():
+                return
+            checksum, version = generation[:2]
+            if category == 'thumbnails':
+                if not generation[2] or variant != ('e2e' if generation[3] else 'jpg'):
+                    return
+                checksum = checksum or self._tracked_thumbnail_checksum_hex(fid, variant)
+                size = None
+            else:
+                size = generation[2]
+            # Size alone cannot distinguish two generations of the same length.
+            try:
+                signature = self._local_integrity_signature(os.stat(cache_path))
+                valid = checksum and self._cache_payload_valid(cache_path, size, checksum, f'backfill {category}/{disk_id}')
+                if signature != self._local_integrity_signature(os.stat(cache_path)):
+                    return
+            except FileNotFoundError:
+                return
+            db.session.rollback()
+            if (self._replication_generation(category, item_id) != generation
+                    or model.query.filter_by(node_id=node_id, **key).first() or os.path.lexists(canonical)):
+                return
+            if not valid:
+                if checksum:
+                    self._discard_cache_payload(cache_path)
+                return 'pending'
+            try:
+                os.link(cache_path, canonical)
+            except (FileExistsError, FileNotFoundError):
+                return
+            self._discard_cache_payload(cache_path)
+            if category == 'notes':
+                key.update(synced_version=version, target_version=version)
+            else:
+                key['size_bytes'] = os.path.getsize(canonical)
+            db.session.add(model(node_id=node_id, status='synced', verified_at=datetime.now(timezone.utc),
+                                 checksum=checksum, checksum_verified=True, **key))
+            db.session.commit()
+            return 'synced'
+        finally:
+            _release_scoped_lock(stage)
+            self._release_object_rewrite_lock(category, lock)
+
     def _backfill_node_replicas(self, node_id):
         node = db.session.get(StorageNode, node_id)
         if not node or not node.is_enabled:
@@ -63,34 +124,13 @@ class _StorageManagerNodes:
                     continue
                 cache_path = os.path.join(self._app.config['UPLOAD_FOLDER'], f'.cache_{filename}')
                 if os.path.isfile(cache_path):
-                    canonical_path = self._local_backend.get_path('files', filename)
-                    # AUDIT FIX P2-7: validate the cache file against the DB
-                    # payload_checksum/disk_size before promoting it to
-                    # canonical — a stale cache from a corrupt/older remote
-                    # fetch must not be blessed as a synced authoritative copy.
-                    _file_obj = db.session.get(File, fid)
-                    _exp_size = int(_file_obj.disk_size) if _file_obj and _file_obj.disk_size is not None else None
-                    _exp_checksum = _file_obj.payload_checksum if _file_obj else None
-                    # AUDIT FIX (unknown must not mean valid): with no
-                    # authoritative expectation the cached payload can neither be
-                    # promoted to canonical nor safely deleted -- leave it alone
-                    # and queue the object as pending instead.
-                    if not self._cache_expectations_known(_exp_size, _exp_checksum):
-                        print(f'[STORAGE] [WARNING] Not promoting cached files/{filename} during backfill: '
-                              f'no authoritative disk_size/payload_checksum to validate it against')
-                    elif self._cache_payload_valid(cache_path, _exp_size, _exp_checksum, f'backfill files/{filename}'):
-                        os.rename(cache_path, canonical_path)
-                        db.session.add(FileReplica(
-                            file_id=fid, node_id=node.id, status='synced',
-                            verified_at=now, size_bytes=os.path.getsize(canonical_path),
-                        ))
+                    _flush(force=True)
+                    publication = self._backfill_cached_replica('files', fid, node_id, cache_path)
+                    if publication == 'synced':
                         seeded += 1
                         promoted += 1
-                        changes_since_commit += 1
-                        _flush()
+                    if publication != 'pending':
                         continue
-                    else:
-                        self._discard_cache_payload(cache_path)
             db.session.add(FileReplica(file_id=fid, node_id=node.id, status='pending'))
             pending += 1
             changes_since_commit += 1
@@ -120,31 +160,13 @@ class _StorageManagerNodes:
                     continue
                 cache_path = os.path.join(NOTES_DIR, f'.cache_{nid}')
                 if os.path.isfile(cache_path):
-                    canonical_path = self._local_backend.get_path('notes', nid)
-                    # AUDIT FIX P2-7: validate note cache before promoting.
-                    _exp_size = int(note_obj.size) if note_obj and note_obj.size is not None else None
-                    # AUDIT FIX (unknown must not mean valid): see the file branch.
-                    if not self._cache_expectations_known(_exp_size, note_checksum):
-                        print(f'[STORAGE] [WARNING] Not promoting cached notes/{nid} during backfill: '
-                              f'no authoritative size/content_checksum to validate it against')
-                    elif self._cache_payload_valid(cache_path, _exp_size, note_checksum, f'backfill notes/{nid}'):
-                        os.rename(cache_path, canonical_path)
-                        db.session.add(NoteReplica(
-                            note_id=nid,
-                            node_id=node.id,
-                            status='synced',
-                            synced_version=note_version,
-                            target_version=note_version,
-                            checksum=note_checksum,
-                            verified_at=now,
-                        ))
+                    _flush(force=True)
+                    publication = self._backfill_cached_replica('notes', nid, node_id, cache_path)
+                    if publication == 'synced':
                         seeded += 1
                         promoted += 1
-                        changes_since_commit += 1
-                        _flush()
+                    if publication != 'pending':
                         continue
-                    else:
-                        self._discard_cache_payload(cache_path)
             db.session.add(NoteReplica(
                 note_id=nid,
                 node_id=node.id,
@@ -164,37 +186,13 @@ class _StorageManagerNodes:
                 if not has_source and is_local_node:
                     cache_path = os.path.join(THUMBNAILS_DIR, f'.cache_{thumb_id}')
                     if os.path.isfile(cache_path):
-                        # AUDIT FIX P2-2: validate the cache file against a recorded
-                        # sibling checksum/size before promoting it to canonical, so
-                        # a stale/corrupt cached thumbnail is not blessed as a synced
-                        # authoritative copy (mirrors the file/note backfill paths).
-                        _sib_thumb = ThumbnailReplica.query.filter(
-                            ThumbnailReplica.file_id == fid,
-                            ThumbnailReplica.thumb_type == thumb_type,
-                            ThumbnailReplica.status == 'synced',
-                            ThumbnailReplica.checksum.isnot(None),
-                        ).order_by(ThumbnailReplica.verified_at.desc()).first()
-                        _exp_thumb_cs = _sib_thumb.checksum if _sib_thumb else None
-                        if not _exp_thumb_cs:
-                            _exp_thumb_cs = self._tracked_thumbnail_checksum_hex(fid, thumb_type)
-                        _exp_thumb_sz = int(_sib_thumb.size_bytes) if (_sib_thumb and _sib_thumb.size_bytes is not None) else None
-                        # AUDIT FIX (unknown must not mean valid): previously a
-                        # missing sibling checksum SHORT-CIRCUITED validation
-                        # (`not _exp_thumb_cs or ...`) and promoted the cached
-                        # thumbnail to canonical unchecked. Promote only on proof;
-                        # discard only on disproof; otherwise leave it in place.
-                        if not self._cache_expectations_known(_exp_thumb_sz, _exp_thumb_cs):
-                            print(f'[STORAGE] [WARNING] Not promoting cached thumbnails/{thumb_id} during '
-                                  f'backfill: no authoritative size/checksum to validate it against')
-                        elif self._cache_payload_valid(
-                            cache_path, _exp_thumb_sz, _exp_thumb_cs, f'backfill thumbnails/{thumb_id}'
-                        ):
-                            canonical_path = self._local_backend.get_path('thumbnails', thumb_id)
-                            os.rename(cache_path, canonical_path)
-                            has_source = True
+                        _flush(force=True)
+                        publication = self._backfill_cached_replica('thumbnails', thumb_id, node_id, cache_path)
+                        if publication == 'synced':
+                            seeded += 1
                             promoted += 1
-                        else:
-                            self._discard_cache_payload(cache_path)
+                        if publication != 'pending':
+                            continue
                 if not has_source:
                     has_source = ThumbnailReplica.query.filter_by(file_id=fid, thumb_type=thumb_type, status='synced').first() is not None
                 if not has_source:
@@ -815,6 +813,72 @@ class _StorageManagerNodes:
             ))
         return result
 
+    def _removal_checkpoint(self, node_id, save=None):
+        # Shared by Gunicorn workers; the existing idle-lock reaper also drops
+        # abandoned checkpoints. An interrupted write only loses progress.
+        path = os.path.join(_advisory_lock_dir(), f'removal_{int(node_id)}.lock')
+        with _open_flock_exclusive(path) as checkpoint:
+            if save is not None:
+                checkpoint.truncate(0)
+                if save:
+                    json.dump(save, checkpoint)
+                return
+            checkpoint.seek(0)
+            try:
+                return json.load(checkpoint)
+            except ValueError:
+                return {}
+
+    def _removal_file_snapshot(self, node_id, local_backend, local_id, epoch, previous):
+        """Keep only proofs of the same file generation and the same survivor.
+        Local proofs additionally pin the inode signature; remote proofs pin
+        the verified replica row and its node configuration. Never resume from
+        the scrub's verified_at timestamp alone."""
+        files = {r.file_id: r for r in db.session.query(
+            FileReplica.file_id, FileReplica.id, File.upload_time, File.content_version,
+            File.disk_size, File.payload_checksum,
+        ).outerjoin(File, File.id == FileReplica.file_id).filter(
+            FileReplica.node_id == node_id, FileReplica.status == 'synced',
+        ).order_by(FileReplica.id).all()}
+        nodes = {n.id: self._node_generation(n) for n in StorageNode.query.filter(
+            db.or_(StorageNode.id == node_id, db.and_(StorageNode.is_enabled == True,
+                                                      StorageNode.status != 'draining'))).all()}
+        remote = {}
+        survivor_ids = {survivor for _, survivor, _ in previous.values() if survivor in nodes}
+        if survivor_ids:
+            for row in db.session.query(FileReplica.file_id, FileReplica.node_id, FileReplica.id,
+                                        FileReplica.checksum, FileReplica.size_bytes).filter(
+                    FileReplica.node_id.in_(survivor_ids), FileReplica.node_id != node_id,
+                    FileReplica.status == 'synced', FileReplica.checksum_verified == True):
+                remote[row.file_id, row.node_id] = (row.id, row.checksum, row.size_bytes)
+
+        def proof(fid, survivor, evidence):
+            state = (epoch, nodes.get(node_id), tuple(files[fid]), survivor, nodes.get(survivor), evidence)
+            return hashlib.sha256(repr(state).encode()).hexdigest()
+
+        valid = {}
+        now = time.time()
+        for fid, row in files.items():
+            if fid not in previous:
+                continue
+            stamp, survivor, digest = previous[fid]
+            if not 0 <= now - stamp < 3600:
+                continue
+            if survivor is None:
+                if local_id == node_id or not local_backend:
+                    continue
+                try:
+                    evidence = self._local_integrity_signature(os.stat(local_backend.get_path('files', f'{fid}.enc')))
+                except OSError:
+                    continue
+            else:
+                evidence = remote.get((fid, survivor))
+                if not evidence or evidence[1:] != (row.payload_checksum, row.disk_size):
+                    continue
+            if proof(fid, survivor, evidence) == digest:
+                valid[fid] = previous[fid]
+        return files, valid, proof
+
     def _verify_removal_redundancy(self, node_id, exclusive_file_ids, exclusive_note_ids,
                                    exclusive_thumb_keys, local_files_set, local_notes_set,
                                    local_thumbs_set, verify_limit=500, max_verify_seconds=120,
@@ -872,16 +936,16 @@ class _StorageManagerNodes:
         # Destructive removal needs current evidence for every file that loses
         # a copy. A recently verified row is not proof that the object still
         # exists, and a local filename is not proof that its bytes are intact.
-        losing_file_ids = [fid for (fid,) in db.session.query(FileReplica.file_id).filter(
-            FileReplica.node_id == node_id, FileReplica.status == 'synced'
-        ).distinct().all()]
-        for file_id in losing_file_ids:
+        files, proofs, proof = self._removal_file_snapshot(
+            node_id, local_backend, local_node_id, _version, self._removal_checkpoint(node_id))
+        for file_id, file_obj in files.items():
+            if file_id in proofs:
+                continue
             if checked >= verify_limit or (deadline is not None and time.monotonic() > deadline):
                 incomplete = True
                 break
-            file_obj = db.session.get(File, file_id)
-            expected_size = file_obj.disk_size if file_obj else None
-            expected_checksum = file_obj.payload_checksum if file_obj else None
+            expected_size = file_obj.disk_size
+            expected_checksum = file_obj.payload_checksum
             if expected_size is None or not expected_checksum:
                 failed += 1
                 continue
@@ -893,13 +957,16 @@ class _StorageManagerNodes:
                     if local_backend.exists('files', disk_id):
                         checked += 1
                         local_path = local_backend.get_path('files', disk_id)
+                        signature = self._local_integrity_signature(os.stat(local_path))
                         survivor_verified = (
-                            os.path.getsize(local_path) == int(expected_size)
+                            signature[2] == int(expected_size)
                             and self._sha256_file(local_path) == expected_checksum
+                            and self._local_integrity_signature(os.stat(local_path)) == signature
                         )
                         if not survivor_verified:
                             self._forget_local_integrity(local_path)
                         if survivor_verified:
+                            proofs[file_id] = (time.time(), None, proof(file_id, None, signature))
                             local_replica = FileReplica.query.filter_by(
                                 file_id=file_id, node_id=local_node_id).first()
                             if local_replica:
@@ -927,16 +994,22 @@ class _StorageManagerNodes:
                     backend = backends.get(replica.node_id)
                     if not backend:
                         continue
+                    generation = getattr(backend, '_node_generation', None)
+                    if generation and generation != self._node_generation(db.session.get(StorageNode, replica.node_id)):
+                        incomplete = True
+                        continue
                     checked += 1
                     if self._verify_remote_replica_payload(
                         replica, backend, 'files', disk_id,
                         expected_size, expected_checksum,
                         'NODE REMOVAL SAFETY CHECK', update_replica=True,
                     ):
+                        evidence = (replica.id, replica.checksum, replica.size_bytes)
+                        proofs[file_id] = (time.time(), replica.node_id, proof(file_id, replica.node_id, evidence))
                         survivor_verified = True
                         break
 
-            if not survivor_verified:
+            if not survivor_verified and not incomplete:
                 failed += 1
 
         # ── notes ──────────────────────────────────────────────────────────
@@ -1098,8 +1171,10 @@ class _StorageManagerNodes:
             except Exception:
                 pass
             print(f'[STORAGE] Failed to persist node-removal verification results: {e}')
+            proofs.clear()
             incomplete = True
 
+        self._removal_checkpoint(node_id, proofs if incomplete else {})
         if failed or incomplete:
             print(f'[STORAGE] [WARNING] Node {node_id} removal redundancy check: {checked} stale '
                   f'evidence row(s) re-verified, {failed} FAILED, incomplete={incomplete}')
@@ -1108,6 +1183,7 @@ class _StorageManagerNodes:
                   f'stale evidence row(s), all healthy')
         return {
             'verification_performed': True,
+            '_file_proofs': proofs,
             'stale_evidence_checked': checked,
             'stale_evidence_failed': failed,
             'verification_incomplete': incomplete,

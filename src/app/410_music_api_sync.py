@@ -28,15 +28,23 @@ def music_api_toggle_like(song_id):
     liked = _json_object_body().get('liked')
     if liked is not None and not isinstance(liked, bool):
         return jsonify({'error': 'LIKED MUST BE TRUE OR FALSE'}), 400
-    existing = MusicLike.query.filter_by(user_id=user_id, song_id=song_id).first()
+    # A stale tab may still hold dz:<id> after promotion rewrote the like.
+    canonical = None
+    if dz_id is not None:
+        if dz_id > 2**63 - 1:
+            return jsonify({'error': 'INVALID SONG ID'}), 400
+        canonical = _music_resolved([dz_id], strict=True).get(dz_id)
+    ids = [song_id, canonical] if canonical else [song_id]
+    matches = MusicLike.query.filter(MusicLike.user_id == user_id, MusicLike.song_id.in_(ids))
+    existing = {row.song_id for row in matches.all()}
     if liked is None:
-        liked = existing is None
+        liked = not existing
     if not liked:
-        if existing:
-            MusicLike.query.filter_by(user_id=user_id, song_id=song_id).delete(synchronize_session=False)
+        if existing and matches.delete(synchronize_session=False):
             db.session.commit()
-            print(f'[MUSIC] User {user_id} unliked song {_log_safe(song_id)}')
-            _music_taste_signal(user_id, song_id, 'unlike')
+            removed = canonical if canonical in existing else song_id
+            print(f'[MUSIC] User {user_id} unliked song {_log_safe(removed)}')
+            _music_taste_signal(user_id, removed, 'unlike')
         return jsonify({'liked': False})
     if not existing:
         if dz_id is not None:
@@ -361,9 +369,14 @@ def music_api_sync_push():
         return jsonify({'error': 'DEVICE ID REQUIRED'}), 400
     if state is not None and not isinstance(state, dict):
         return jsonify({'error': 'STATE MUST BE AN OBJECT'}), 400
+    accept = data.get('accept_transfer') is True
+    if accept and not (state and state.get('playlist') and state.get('isPlaying') is True):
+        return jsonify({'error': 'PLAYING STATE REQUIRED FOR TRANSFER'}), 400
     if state:
         if 'playlist' in state and not isinstance(state['playlist'], list):
             return jsonify({'error': 'STATE PLAYLIST MUST BE A LIST'}), 400
+        if 'listenContext' in state:
+            state['listenContext'] = _music_listen_context(state['listenContext']) or 'queue'
         try:
             # allow_nan=False: a stored NaN would be served as invalid JSON to every other device.
             state_size = len(json.dumps(state, separators=(',', ':'), allow_nan=False).encode('utf-8'))
@@ -413,9 +426,17 @@ def music_api_sync_push():
         if sync:
             current_active = sync.active_device_id
             updated = sync.updated_at.replace(tzinfo=timezone.utc) if sync.updated_at and sync.updated_at.tzinfo is None else sync.updated_at
-            is_stale = not updated or (now - updated).total_seconds() > _music_state_fresh_seconds(sync.state_playing, 15)
-            # This device can claim active if: it's already active, or the session is stale, or force flag
-            if current_active == device_id or is_stale or data.get('force_active'):
+            if sync.transfer_to and sync.transfer_to != device_id:
+                target = MusicDevice.query.filter_by(user_id=user_id, device_id=sync.transfer_to).first()
+                if not _music_device_online(target, now):
+                    sync.transfer_to = None
+            fresh = _music_state_fresh_seconds(sync.state_playing, 15, sync.transfer_to)
+            is_stale = not updated or (now - updated).total_seconds() > fresh
+            # A delayed handoff must not override a cancelled or superseded one.
+            can_take = sync.transfer_to == device_id if accept else (is_stale or data.get('force_active'))
+            if current_active == device_id or can_take:
+                if current_active != device_id or sync.transfer_to == device_id:
+                    sync.transfer_to = None
                 sync.active_device_id = device_id
                 state_json, queue_key, need_playlist = _music_prepare_sync_state(state, sync.state_json)
                 _music_set_sync_state(sync, state_json, state)
@@ -577,8 +598,7 @@ def music_api_sync_poll():
     is_stale = True
     if sync and sync.has_state and sync.updated_at:
         staleness = (now - _aware(sync.updated_at)).total_seconds()
-        # A paused state stays current for the online window (its device only heartbeats)
-        is_stale = staleness > _music_state_fresh_seconds(sync.state_playing, 10)
+        is_stale = staleness > _music_state_fresh_seconds(sync.state_playing, 10, sync.transfer_to)
         state_updated_at = _aware(sync.updated_at).isoformat()
         # Server-measured, so mirrors place the playhead without trusting their clock.
         state_age_ms = max(0, int(staleness * 1000))
@@ -647,7 +667,7 @@ def music_api_sync_transfer():
     if target_device_id and not _music_valid_device_id(target_device_id):
         return jsonify({'error': 'INVALID TARGET DEVICE ID'}), 400
 
-    sync = MusicSyncState.query.filter_by(user_id=user_id).first()
+    sync = MusicSyncState.query.filter_by(user_id=user_id).with_for_update().first()
     if not sync:
         return jsonify({'error': 'NO ACTIVE SYNC SESSION'}), 404
 
@@ -667,14 +687,15 @@ def music_api_sync_transfer():
         updated = sync.updated_at.replace(tzinfo=timezone.utc) if sync.updated_at and sync.updated_at.tzinfo is None else sync.updated_at
         if not sync.state_json or not updated or (now - updated) > _MUSIC_ONLINE_WINDOW:
             return jsonify({'error': 'NOTHING IS PLAYING'}), 409
-        # Request transfer to target device — also update active_device_id immediately
-        # so the target device's first force-push is accepted without delay
+        # The source keeps playing and updating the queue until the target's
+        # first successful playback push takes ownership and clears this request.
         sync.transfer_to = target_device_id
-        sync.active_device_id = target_device_id
-        sync.updated_at = datetime.now(timezone.utc)
+        sync.updated_at = now
         print(f'[MUSIC] User {user_id} requested transfer to device {_log_safe(target_device_id[:8])}')
     else:
-        # Clear transfer flag (called by accepting device after it takes over)
+        # A failed target may cancel only its own outstanding transfer.
+        if data.get('device_id') and data['device_id'] != sync.transfer_to:
+            return jsonify({'error': 'TRANSFER NO LONGER PENDING'}), 409
         sync.transfer_to = None
 
     db.session.commit()
@@ -712,6 +733,7 @@ def music_api_sync_command():
             return jsonify({'error': 'INVALID TRACKS'}), 400
         clean_command['tracks'] = tracks
         clean_command['index'] = index
+        clean_command['listenContext'] = _music_listen_context(command.get('listenContext')) or 'queue'
     elif action == 'shuffle':
         if not isinstance(command.get('on'), bool):
             return jsonify({'error': 'INVALID SHUFFLE'}), 400

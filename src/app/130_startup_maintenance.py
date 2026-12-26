@@ -180,50 +180,41 @@ def _startup_recover_staged_notes():
                 staged_note_path = os.path.join(NOTES_DIR, staged_note)
                 committed_note_path = os.path.join(NOTES_DIR, staged_base + '.committed')
                 meta_note_path = os.path.join(NOTES_DIR, staged_base + '.meta')
+                lock = _acquire_note_rewrite_lock(note_id)
                 try:
-                    staged_matches = _staged_note_metadata_matches(note_id, staged_note_path, meta_note_path)
-                except OSError as e:
-                    print(f'[ERROR] [STARTUP] Could not read staged note {note_id} ({e}); '
-                          f'keeping .new/.meta untouched, retrying next boot')
-                    continue
-                if staged_matches:
-                    final_note_path = os.path.join(NOTES_DIR, note_id)
                     try:
-                        os.replace(staged_note_path, final_note_path)
-                        note_staged_recovered += 1
-                        print(f'[STARTUP] Recovered staged note: {note_id} (metadata; finalized .new -> original)')
+                        staged_matches = _staged_note_metadata_matches(note_id, staged_note_path, meta_note_path)
                     except OSError as e:
-                        print(f'[ERROR] [STARTUP] Failed to recover staged note {note_id} ({e}); '
-                              f'keeping .new/.meta, retrying next boot')
+                        print(f'[ERROR] [STARTUP] Could not read staged note {note_id} ({e}); '
+                              f'keeping .new/.meta untouched, retrying next boot')
                         continue
-                    try:
-                        os.remove(committed_note_path)
-                    except OSError:
-                        pass
-                    try:
-                        if os.path.exists(meta_note_path):
-                            os.remove(meta_note_path)
-                    except OSError:
-                        pass
-                else:
-                    try:
-                        os.remove(staged_note_path)
-                        note_staged_discarded += 1
-                        print(f'[STARTUP] Discarded uncommitted staged note: {note_id} (no .committed marker)')
-                    except OSError as e:
-                        print(f'[STARTUP] Failed to discard staged note {note_id}: {e}')
-                    try:
-                        if os.path.exists(meta_note_path):
-                            os.remove(meta_note_path)
-                    except OSError:
-                        pass
-            elif staged_note.endswith('.committed'):
-                try:
-                    os.remove(os.path.join(NOTES_DIR, staged_note))
-                except OSError:
-                    pass
-            elif staged_note.endswith('.meta'):
-                staged_base = staged_note[:-5]
+                    if staged_matches:
+                        final_note_path = os.path.join(NOTES_DIR, note_id)
+                        try:
+                            os.replace(staged_note_path, final_note_path)
+                            note_staged_recovered += 1
+                            print(f'[STARTUP] Recovered staged note: {note_id} (metadata; finalized .new -> original)')
+                        except OSError as e:
+                            print(f'[ERROR] [STARTUP] Failed to recover staged note {note_id} ({e}); '
+                                  f'keeping .new/.meta, retrying next boot')
+                            continue
+                    else:
+                        try:
+                            os.remove(staged_note_path)
+                            note_staged_discarded += 1
+                            print(f'[STARTUP] Discarded staged note: {note_id} (not current)')
+                        except OSError as e:
+                            print(f'[STARTUP] Failed to discard staged note {note_id}: {e}')
+                            continue
+                    for path in (committed_note_path, meta_note_path):
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+                finally:
+                    _release_note_rewrite_lock(lock)
+            elif staged_note.endswith(('.committed', '.meta')):
+                staged_base = staged_note.rsplit('.', 1)[0]
                 if not os.path.exists(os.path.join(NOTES_DIR, staged_base + '.new')):
                     try:
                         os.remove(os.path.join(NOTES_DIR, staged_note))
@@ -234,7 +225,7 @@ def _startup_recover_staged_notes():
     if note_staged_recovered > 0:
         print(f'[STARTUP] Recovered {note_staged_recovered} interrupted staged note operation(s)')
     if note_staged_discarded > 0:
-        print(f'[STARTUP] Discarded {note_staged_discarded} uncommitted staged note(s) (DB commit had failed)')
+        print(f'[STARTUP] Discarded {note_staged_discarded} staged note(s) not matching current content')
 
 
 def _startup_reconcile_note_state():
@@ -271,7 +262,8 @@ def _startup_reconcile_note_state():
                 Note.size.is_(None),
                 Note.content_version < 1,
             ))
-        elif note_cursor_epoch > 0:
+        if note_cursor_epoch > 0:
+            note_pass_started_at = _load_job_timestamp('startup_note_reconcile_cursor_start') or note_pass_started_at
             # Cold start that was capped on a previous boot: resume where it
             # stopped so successive boots make guaranteed forward progress
             # instead of re-walking the same first N rows forever.
@@ -356,8 +348,8 @@ def _startup_reconcile_note_state():
             if note_cursor_epoch > 0:
                 _stage_setting('startup_note_reconcile_cursor', 0)
             db.session.commit()
-        elif last_note_created_at is not None:
-            _persist_startup_cursor('startup_note_reconcile_cursor', last_note_created_at, last_note_id)
+        elif last_note_id is not None:
+            _persist_startup_cursor('startup_note_reconcile_cursor', last_note_created_at, last_note_id, note_pass_started_at)
     except Exception as e:
         print(f'[DB] Note replication backfill failed (non-critical): {e}')
         try:
@@ -442,7 +434,8 @@ def _startup_reconcile_file_disk_state(file_replication_requeue_ids):
                 File.upload_time.is_(None),
                 File.upload_time >= file_watermark_dt,
             ))
-        elif file_cursor_epoch > 0:
+        if file_cursor_epoch > 0:
+            file_pass_started_at = _load_job_timestamp('startup_file_state_reconcile_cursor_start') or file_pass_started_at
             # Cold start resumed from where a previous capped boot stopped.
             payload_query = _startup_cursor_resume(
                 payload_query, File.upload_time, File.id, 'startup_file_state_reconcile_cursor', file_cursor_epoch)
@@ -509,8 +502,8 @@ def _startup_reconcile_file_disk_state(file_replication_requeue_ids):
             if file_cursor_epoch > 0:
                 _stage_setting('startup_file_state_reconcile_cursor', 0)
             db.session.commit()
-        elif last_upload_time is not None:
-            _persist_startup_cursor('startup_file_state_reconcile_cursor', last_upload_time, last_upload_id)
+        elif last_upload_id is not None:
+            _persist_startup_cursor('startup_file_state_reconcile_cursor', last_upload_time, last_upload_id, file_pass_started_at)
         if e2e_size_fixed > 0 or file_disk_state_fixed > 0:
             print(f'[DB] Fixed file disk state for {file_disk_state_fixed} file(s); file.size for {e2e_size_fixed} E2EE file(s)')
     except Exception as e:

@@ -49,7 +49,8 @@ type Tree struct {
 	// wraps (WrapsDue), so a poll that brought none skips the Backfill.
 	wrapsDue atomic.Bool
 
-	syncMu sync.Mutex
+	syncMu    sync.Mutex
+	onApplied func()
 }
 
 func New(db *state.DB, acct Keys) *Tree {
@@ -69,7 +70,12 @@ func (t *Tree) ResetKeys() { t.keys.clear() }
 // otherwise the change feed. changed reports whether anything was applied.
 func (t *Tree) Sync(ctx context.Context) (changed bool, err error) {
 	t.syncMu.Lock()
-	defer t.syncMu.Unlock()
+	defer func() {
+		t.syncMu.Unlock()
+		if changed && t.onApplied != nil {
+			t.onApplied()
+		}
+	}()
 	c, err := t.acct.Client()
 	if err != nil {
 		return false, err
@@ -78,10 +84,16 @@ func (t *Tree) Sync(ctx context.Context) (changed bool, err error) {
 	if err != nil || a == nil {
 		return false, err
 	}
-	if a.RemoteCursor == nil {
-		return true, t.snapshot(ctx, c)
+	if a.RemoteCursor != nil {
+		changed, err = t.catchUp(ctx, c, *a.RemoteCursor)
+		if !api.IsCode(err, "cursor_expired") && !errors.Is(err, api.ErrResponseTooLarge) {
+			return changed, err
+		}
+		// A sequence is indivisible. Recover with a paged tree, only once per Sync.
+		slog.Info("change page unavailable, taking a new snapshot", "cursor", *a.RemoteCursor)
 	}
-	return t.catchUp(ctx, c, *a.RemoteCursor)
+	err = t.snapshot(ctx, c)
+	return changed || err == nil, err
 }
 
 // Cursor returns the stored change-feed position (nil before the first snapshot).
@@ -102,6 +114,9 @@ func (t *Tree) snapshot(ctx context.Context, c *api.Client) error {
 	seen := map[string]bool{}
 	for page := 0; ; page++ {
 		tr, err := c.Tree(ctx, 0, token, 2000)
+		for limit := 1000; errors.Is(err, api.ErrResponseTooLarge) && limit > 0; limit /= 2 {
+			tr, err = c.Tree(ctx, 0, token, limit)
+		}
 		if err != nil {
 			return err
 		}
@@ -144,10 +159,6 @@ func (t *Tree) catchUp(ctx context.Context, c *api.Client, cursor int64) (bool, 
 	changed := false
 	for {
 		ch, err := c.Changes(ctx, cursor, 1000)
-		if api.IsCode(err, "cursor_expired") {
-			slog.Info("change cursor expired, taking a new snapshot", "cursor", cursor)
-			return true, t.snapshot(ctx, c)
-		}
 		if err != nil {
 			return changed, err
 		}
